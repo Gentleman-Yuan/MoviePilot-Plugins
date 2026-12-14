@@ -826,25 +826,33 @@ PANEL_QUIET_MAX = 0.70       # front-zone / spine-zone column-std
                              # ADN-091: 0.65 measured)
 
 
-def face_window(width, height, faces):
+def face_window(width, height, faces, zone=True):
     """Choose a poster crop window (x0, x1) that keeps faces whole.
 
     The window keeps the jacket's full height and is H*0.70 wide (the
-    physical front cover's ratio). Faces are first restricted to the
-    front panel's zone — centres left of it belong to back-cover
-    stills and must not drag the window. When the qualifying faces'
-    union fits the window, the window centres on the union; when it
-    does not fit but the faces reach the right edge, the window
-    widens to that edge (the front panel at its native ratio, faces
-    complete, at the cost of a wider-than-standard poster); otherwise
-    the window centres on the largest qualifying face. Returns None
-    when no face qualifies.
+    physical front cover's ratio). With ``zone`` (the jacket path),
+    faces are first restricted to the front panel's zone — centres
+    left of it belong to back-cover stills and must not drag the
+    window. A still (no wrap signature) has no front panel, so its
+    faces qualify wherever they sit (``zone=False``): restricting
+    them to the right zone discarded left-side performers and the
+    right-anchored fallback cropped empty scenery (SMBD-115,
+    2026-12-14). When the qualifying faces' union fits the window,
+    the window centres on the union; when it does not fit but the
+    faces reach the right edge, the window widens to that edge (the
+    front panel at its native ratio, faces complete, at the cost of
+    a wider-than-standard poster); otherwise the window centres on
+    the largest qualifying face. Returns None when no face qualifies.
     """
     target = round(height * POSTER_WINDOW_RATIO)
     if target >= width:
         return (0, width)
-    zone_left = max(0.45 * width, width - target - 0.10 * width)
-    candidates = [f for f in faces if f[0] + f[2] / 2 >= zone_left]
+    if zone:
+        zone_left = max(0.45 * width, width - target - 0.10 * width)
+        candidates = [f for f in faces
+                      if f[0] + f[2] / 2 >= zone_left]
+    else:
+        candidates = list(faces)
     if not candidates:
         return None
     union_left = min(f[0] for f in candidates)
@@ -1369,6 +1377,50 @@ def _veto_checked(poster, kind, window, detail):
     return None
 
 
+def _still_poster(rgb, data, code, faces, detail):
+    """Poster from a still: a landscape image with no wrap signature.
+
+    Seller covers are not all jackets — export-line titles get a
+    wide promotional still from JavDB, and preview stills are
+    photographs, not printed panels. Jacket geometry (front-panel
+    zone, right-anchored panel crop) applied to a still crops
+    whatever scenery sits on the right when the performer stands
+    on the left (SMBD-115, 2026-12-14). A still is therefore
+    cropped around its faces wherever they are; the FC2/amateur
+    centre composition keeps its centre crop; a still with no
+    detectable face is not cropped at all — the caller falls to
+    the preview rescue or a video frame instead of shipping a
+    guessed window.
+    """
+    import io
+
+    width, height = rgb.size
+    target = round(height * POSTER_WINDOW_RATIO)
+    if faces:
+        window = face_window(width, height, faces, zone=False)
+        if window is not None:
+            x0, x1 = window
+            out = io.BytesIO()
+            rgb.crop((x0, 0, x1, height)).save(
+                out, "JPEG", quality=88)
+            poster = out.getvalue()
+            kind = "face" if x1 - x0 == target else "face-wide"
+            if _poster_verified(poster, kind):
+                detail["window"] = [x0, x1]
+                return poster, kind, detail
+            return data, "original", detail
+    if poster_anchor(code) == "center":
+        left = max(0, (width - target) // 2)
+        out = io.BytesIO()
+        rgb.crop((left, 0, left + target, height)).save(
+            out, "JPEG", quality=88)
+        poster = out.getvalue()
+        if _poster_verified(poster):
+            detail["window"] = [left, left + target]
+            return poster, "center", detail
+    return data, "original", detail
+
+
 def build_poster_detail(data, code=None, faces=None):
     """build_poster with its geometry recorded (RT18 gate 4).
 
@@ -1385,7 +1437,7 @@ def build_poster_detail(data, code=None, faces=None):
     """
     detail = {"source_size": None, "window": None,
               "panel_left": None, "panel_confident": None,
-              "layout": None, "veto": None}
+              "layout": None, "veto": None, "image_class": None}
     try:
         import io
 
@@ -1416,6 +1468,24 @@ def build_poster_detail(data, code=None, faces=None):
                     return data, "original", detail
                 return poster, "center", detail
             layout = jacket_layout(rgb)
+            panel = front_panel_left(rgb)
+            # Classification first (2026-12-14): positive jacket
+            # evidence — a wrap signature or a confidently located
+            # front panel — keeps the panel geometry below. With
+            # no such evidence, faces that jacket windowing would
+            # discard wholesale (every face left of the front
+            # zone) prove this is a still, not a jacket: crop
+            # around the faces instead. A faceless image keeps
+            # legacy windowing either way — a real jacket's panel
+            # crop is right, and a faceless still cover is the
+            # caller's preview-rescue case, not a guessed window
+            # here.
+            jacket_evidence = layout is not None or (
+                panel is not None and panel[1])
+            detail["image_class"] = "jacket"
+            if not jacket_evidence and faces and face_window(
+                    width, height, faces) is None:
+                detail["image_class"] = "still"
             if layout is not None:
                 detail["layout"] = {
                     "suspect": bool(layout["suspect"]),
@@ -1424,7 +1494,8 @@ def build_poster_detail(data, code=None, faces=None):
                     "floor": layout["floor"]}
                 if layout["suspect"]:
                     return data, "nocrop", detail
-            panel = front_panel_left(rgb)
+            if detail["image_class"] == "still":
+                return _still_poster(rgb, data, code, faces, detail)
             floor = layout["floor"] if layout else None
             if panel is not None:
                 panel_left, confident = panel

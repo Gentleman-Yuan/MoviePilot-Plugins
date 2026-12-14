@@ -129,9 +129,22 @@ class AdultCoverMixin:
         direct path pins the connection to the DNS answer the SSRF
         check validated (review 2026-11-30 J-3); the proxied path
         resolves at the (trusted) proxy and cannot pin."""
-        return safe_fetch_cover(
-            url, self._jdb_request, proxies=proxies,
-            transport=None if proxies else "pinned")
+        try:
+            return safe_fetch_cover(
+                url, self._jdb_request, proxies=proxies,
+                transport=None if proxies else "pinned")
+        except CoverFetchError as exc:
+            if exc.status is not None:
+                raise
+            # Network-class failure (no HTTP answer): one retry on
+            # the same route. A single transient failure used to
+            # degrade the poster for the whole scrape — the AVE
+            # jacket for SMBD-115/LAFBD-41 on 2026-12-14 — while
+            # an origin 404 or a gate reject is a definitive
+            # answer and never retries.
+            return safe_fetch_cover(
+                url, self._jdb_request, proxies=proxies,
+                transport=None if proxies else "pinned")
 
     def _adult_fetch_cover(self, url):
         """Download only recognizable image content; never persist HTML as a poster."""
@@ -186,6 +199,14 @@ class AdultCoverMixin:
                 pass
         entry.update(detail)
         chain.append(entry)
+        # The chain used to live only in the entry meta, so a
+        # failed fetch left no trace in the log and a transient
+        # network failure was indistinguishable from a missing
+        # image (SMBD-115/LAFBD-41 AVE, 2026-12-14). Log every
+        # route outcome as it happens.
+        logger.info(
+            f"浣熊 封面来源 {route}: {result}"
+            + (f" size={entry['size']}" if "size" in entry else ""))
 
     def _adult_proportion_poster(self, data):
         """RT63 jacket v3, or an abstention for the untouched legacy chain.
@@ -385,7 +406,7 @@ class AdultCoverMixin:
         outcome = "error"
         rejected = None
         for url in urls:
-            for proxies in (None, self._dmm_proxies()):
+            for proxies in (self._dmm_proxies(), None):
                 try:
                     data = self._fetch_cover(url, proxies=proxies)
                 except CoverFetchError as exc:
@@ -572,15 +593,18 @@ class AdultCoverMixin:
             poster, kind, detail = build_poster_detail(data, code, faces)
             if kind in ("original", "nocrop"):
                 continue
-            if kind in ("face", "face-wide", "wrap"):
+            if kind != "asis":
+                # Every crop kind is face-checked, not only the
+                # face-guided ones: the rescue exists to ship a
+                # face-bearing poster, and a panel/centre crop of
+                # a still shipped empty scenery unchecked
+                # (SMBD-115, 2026-12-14). A still whose crop
+                # failed the re-check is not cut a second time
+                # (feng 2026-12-04) — the next still gets its
+                # turn, and when no still works the caller falls
+                # to a frame of the entry's own video.
                 poster_faces = detect_faces(poster)
                 if poster_faces is not None and not poster_faces:
-                    # feng 2026-12-04: a still whose face-guided
-                    # crop failed the re-check is not cut a second
-                    # time — the next still gets its turn, and when
-                    # no still works the caller falls to a frame
-                    # of the entry's own video instead of shipping
-                    # a re-cut of this one.
                     continue
             return poster, kind + "-preview", detail
         return None
