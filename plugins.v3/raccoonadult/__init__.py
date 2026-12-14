@@ -61,7 +61,7 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     plugin_name = "浣熊成人刮削"
     plugin_desc = "成人内容自动刮削入库，支持飞牛、Emby"
     plugin_icon = "raccoonadult.png"
-    plugin_version = "0.1.1"
+    plugin_version = "0.1.2"
     plugin_author = "feng & Muse"
     author_url = ""
     plugin_config_prefix = "raccoonadult_"
@@ -80,6 +80,7 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     _adult_javdb_user = ""
     _adult_javdb_password = ""
     _adult_javdb_accounts = []
+    _adult_javdb_token = ""
     _adult_tpdb_token = ""
     _adult_extra_domestic_prefixes = frozenset()
     _adult_extra_amateur_prefixes = frozenset()
@@ -370,6 +371,16 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             # JavDB 主线不受任何影响。
             self._adult_tpdb_token = str(
                 config.get("adult_tpdb_token") or "").strip()
+            # JavDB token（2026-12-12 起，JavDB 登录改验证码后
+            # 自动登录曾断，2026-12-13 起恢复走验证码服务自动
+            # 登录）。这栏放的是当前在用的 token：人贴进去的
+            # 就显示贴进去的，插件用账号密码登录拿到的也会自
+            # 动写进来（见 _adult_on_javdb_token）；填了就直
+            # 接用它调数据接口、跳过登录，留空则走自动登录。
+            # token 被接口拒掉（过期）时插件会丢掉它、重新登
+            # 录拿新的写进来，不会一直显示一个死的 token。
+            self._adult_javdb_token = str(
+                config.get("adult_javdb_token") or "").strip()
             # 分类前缀补充（筛选层 v2 #9）：国产/素人两个分类
             # 前缀集可在设置里追加纯前缀词，提取本身与前缀无关，
             # 只有分类吃这张表；新厂牌从「改代码发版」降为
@@ -483,7 +494,7 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             f"浣熊 已加载：{'已停用' if not self._enabled else '正式运行'}，"
             f"成人整理 {_onoff(self._adult_enabled)}，自动删除 {_onoff(self._auto_delete)}，"
             f"删除延迟 {self._delete_delay_minutes} 分钟，"
-            f"成人配对 {len(self._state.get('adult_links', {}))} 条，"
+            f"已整理 {len(self._state.get('adult_done', {}))} 部，"
             f"状态 {'冲突/只读安全模式' if self._state_conflict else '正常'}"
         )
         if self._state.get("legacy_pending_review"):

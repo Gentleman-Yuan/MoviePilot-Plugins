@@ -90,8 +90,7 @@ class AdultMixin:
             if changed:
                 self._save_state()
             self._adult_ready = True
-            logger.info(f"浣熊 成人模块就绪：配对 {len(links)} 份，"
-                        f"已整理 {len(self._state.get('adult_done', {}))} 部")
+            logger.info(f"浣熊 成人模块就绪：已整理 {len(self._state.get('adult_done', {}))} 部")
         except Exception as e:
             logger.error(f"浣熊 成人模块启动失败: {e}", exc_info=True)
 
@@ -982,7 +981,7 @@ class AdultMixin:
                     recent.append({"ts": int(time.time()), "name": name,
                                    "code": code, "files": nfiles})
                     del recent[:-12]
-                    results.append(f"{code or name}（{nfiles} 份文件）")
+                    results.append(f"{code or name}" + (f"（{nfiles} 份文件）" if nfiles > 1 else ""))
                     self._audit("adult_organized", name,
                                 f"番号 {code or '无（按文件夹名）'}，硬链接 {nfiles} 份文件进成人库")
                     changed = True

@@ -117,6 +117,20 @@ class JavDBClient:
     HOST_CACHE_SECONDS = 24 * 60 * 60
     HARD_MAX_RETRIES = 5
     HARD_MAX_BACKOFF = 30.0
+    # Captcha-solver service (2026-12-13, feng: CRNN set aside,
+    # ddddocr with retry for now): JavDB login goes through it —
+    # the plugin asks the service to read each login captcha.
+    # The service needs no key; the URL is a constant so tests
+    # can point it elsewhere.
+    CAPTCHA_SOLVE_URL = "https://captcha.yidun.fun/solve"
+    # One login attempt = one fresh captcha + one solve + one
+    # submit. A wrong/misread code is a fresh-image retry, not a
+    # credential failure (ddddocr reads 8/10 enlarged real
+    # captchas exactly, 2026-12-13 batch test). 6 total = first
+    # attempt + 5 fresh-captcha retries, matching javdb-cli
+    # v0.9.0's default (2026-12-14); at ~75-80% per fresh image
+    # this lifts login success well past 99%.
+    LOGIN_CAPTCHA_ATTEMPTS = 6
     # Review J-8: every layer is locally bounded (per-request
     # timeout, per-host retries) but a search could still chain
     # host probes x logins x paged searches for tens of minutes
@@ -138,10 +152,42 @@ class JavDBClient:
         max_retries: int = 2,
         base_backoff: float = 1.0,
         max_backoff: float = 8.0,
+        manual_token: Optional[str] = None,
+        captcha_solve_url: Optional[str] = None,
+        login_captcha_attempts: Optional[int] = None,
+        on_token_obtained: Optional[Callable[[Optional[str]], None]] = None,
     ) -> None:
         if not callable(requester):
             raise TypeError("requester must be callable")
         self.requester = requester
+        # Manual token (2026-12-12, still honoured 2026-12-13):
+        # JavDB login now requires a captcha, but the client
+        # solves it through the captcha service (see
+        # _login_with_captcha) and logs in automatically. When a
+        # human-obtained token is configured, it is still used
+        # directly and no username/password login is attempted
+        # for this client — until the API rejects it, in which
+        # case _get_token drops it and re-logs in (see
+        # _drop_manual_token).
+        self._manual_token = (manual_token or "").strip() or None
+        # Token-obtained hook (2026-12-13, feng: the settings
+        # field must always show the current token): the host
+        # passes a callable that is told whenever the client
+        # obtains a fresh token by login (a string) or drops a
+        # stored token the API rejected (None), so the host can
+        # persist it to config. Never required; None keeps the
+        # client standalone.
+        self._on_token_obtained = on_token_obtained
+        self.captcha_solve_url = (
+            (captcha_solve_url or self.CAPTCHA_SOLVE_URL).strip()
+            or self.CAPTCHA_SOLVE_URL
+        )
+        self.login_captcha_attempts = max(
+            1,
+            int(login_captcha_attempts
+                if login_captcha_attempts is not None
+                else self.LOGIN_CAPTCHA_ATTEMPTS),
+        )
         # Optional diagnostics sink (RT27): the host injects its
         # own logger so failure lines land in the host's log —
         # a bare stdlib logger is not routed there. The callable
@@ -167,6 +213,42 @@ class JavDBClient:
         self.password = ""
         self._credential_fingerprint = b""
         self.set_credentials(username, password)
+
+    def set_manual_token(self, token: Optional[str]) -> None:
+        """Set/clear a human-obtained token; it bypasses login.
+
+        A set token is returned verbatim by _get_token and no
+        username/password login is attempted for this client.
+        Clearing it (None/empty) restores ordinary login."""
+        new = (token or "").strip() or None
+        with self._lock:
+            if new != self._manual_token:
+                self._manual_token = new
+                self._token_cache.pop(self.username, None)
+
+    def _notify_token_obtained(self, token: Optional[str]) -> None:
+        """Tell the host a token was obtained (a string) or that
+        the stored token was dropped as rejected (None), so the
+        settings field can always show the current token. Never
+        raises: a persistence callback must not break login or
+        search."""
+        callback = getattr(self, "_on_token_obtained", None)
+        if callback is None:
+            return
+        try:
+            callback(token)
+        except Exception:
+            pass
+
+    def _drop_manual_token(self) -> None:
+        """Drop the stored manual token after the API rejected
+        it. The next _get_token falls through to captcha login
+        instead of replaying the dead token, and the host is
+        told (None) so the settings field stops showing it."""
+        with self._lock:
+            self._manual_token = None
+            self._token_cache.pop(self.username, None)
+        self._notify_token_obtained(None)
 
     def set_credentials(self, username: str, password: str) -> None:
         """Update credentials and discard a cached token when they change."""
@@ -375,6 +457,17 @@ class JavDBClient:
         query = self._public_params()
         if params:
             query.update(params)
+        if path == "/api/v1/sessions":
+            # New login protocol: the version fields carry different
+            # meanings here than in the public params — app_version is
+            # the channel and app_version_number is the version string
+            # (cf. javdb-cli auth.go LoginWithCaptcha). Sending the
+            # public 1.9.44/10944 pair makes JavDB answer
+            # UpgradeRequired on login. The working value is
+            # official/1.9.43 (verified by the manual captcha login
+            # that obtained a token on 2026-12-13).
+            query["app_version"] = "official"
+            query["app_version_number"] = "1.9.43"
         try:
             request_kwargs = {
                 "params": query,
@@ -561,9 +654,118 @@ class JavDBClient:
         return self._get_token(self._jdb_host(deadline=deadline),
                                force=force, deadline=deadline)
 
+    def _solve_captcha(self, image_b64: str) -> Optional[str]:
+        """Ask the captcha-solver service to read one JavDB captcha image.
+
+        Returns the 5-letter lowercase code, or None when the
+        service is unreachable, declines (ok:false), or answers
+        something that is not a 5-letter code. Never raises: a
+        failed solve is a retryable login attempt, not a crash.
+        The request goes through the same injected requester (and
+        the plugin's proxies) as every other call, so it works
+        from the MP container, which has no direct egress."""
+        if not isinstance(image_b64, str) or not image_b64.strip():
+            return None
+        image = image_b64.strip()
+        if image.startswith("data:"):
+            # data:image/gif;base64,... prefix (the API sometimes
+            # includes it); the solver expects bare base64.
+            image = image.split(",", 1)[-1] if "," in image else image
+        try:
+            response = self.requester(
+                "POST", self.captcha_solve_url,
+                json={"image": image}, proxies=self.proxies, timeout=30,
+            )
+            payload = response.json()
+        except Exception:
+            return None
+        if not isinstance(payload, dict) or not payload.get("ok"):
+            return None
+        text = payload.get("text")
+        if not isinstance(text, str):
+            return None
+        text = text.strip().lower()
+        if not re.fullmatch(r"[a-z]{5}", text):
+            return None
+        return text
+
+    def _login_with_captcha(self, host: str, deadline=None) -> str:
+        """Log in with a captcha solved by the captcha service.
+
+        One attempt = request a fresh captcha, solve it, submit
+        the login. A failed solve or a captcha/auth rejection
+        retries with a FRESH captcha (a new image is a new ~75%
+        chance — ddddocr reads 8/10 enlarged real captchas
+        exactly, 2026-12-13), up to LOGIN_CAPTCHA_ATTEMPTS
+        total, with the usual backoff between attempts. Network,
+        protocol and rate-limit failures are not captcha failures
+        and propagate at once. A password-only login is never
+        attempted: without a captcha JavDB answers
+        UpgradeRequired every time."""
+        attempts = self.login_captcha_attempts
+        for attempt in range(attempts):
+            captcha = self._request_with_retry(
+                host, "POST", "/api/v1/auth/captcha", deadline=deadline,
+            )
+            captcha_key = captcha.get("captcha_key")
+            image = captcha.get("image")
+            if (not isinstance(captcha_key, str) or not captcha_key.strip()
+                    or not isinstance(image, str) or not image.strip()):
+                raise JavDBProtocolError()
+            code = self._solve_captcha(image)
+            if code is None:
+                if attempt + 1 >= attempts:
+                    break
+                delay = self._retry_delay(attempt)
+                if delay:
+                    self.sleeper(delay)
+                continue
+            try:
+                data = self._request_with_retry(
+                    host, "POST", "/api/v1/sessions",
+                    form={"username": self.username,
+                          "password": self.password,
+                          "captcha_key": captcha_key.strip(),
+                          "captcha": code},
+                    deadline=deadline,
+                )
+            except JavDBAuthError:
+                if attempt + 1 >= attempts:
+                    raise
+                delay = self._retry_delay(attempt)
+                if delay:
+                    self.sleeper(delay)
+                continue
+            token = data.get("token")
+            if not isinstance(token, str) or not token.strip():
+                raise JavDBProtocolError()
+            return token.strip()
+        raise JavDBAuthError()
+
     def _get_token(self, host: str, force: bool = False, deadline=None) -> str:
+        # Manual token (2026-12-12): a human-obtained JWT bypasses
+        # login entirely. When one is configured, never attempt
+        # username/password login for this client; otherwise the
+        # login goes through the captcha service (see
+        # _login_with_captcha). A forced refresh means the token
+        # just used was rejected by the API (the only caller is
+        # the auth-failure path): drop the stored token so this
+        # call re-logs in instead of replaying it, and the host
+        # is told (None) so the settings field stops showing the
+        # dead token.
+        if self._manual_token:
+            if force:
+                self._drop_manual_token()
+            else:
+                return self._manual_token
         if not self.username or not self.password:
             raise JavDBAuthError()
+        if force:
+            # The cached token was just rejected; drop it so a
+            # failed re-login does not leave it behind for the
+            # next call to replay.
+            with self._lock:
+                self._token_cache.pop(self.username, None)
         # Cache check-and-store runs under the lock (review J-9),
         # but the login REQUEST runs outside it (review jian-2): a
         # slow login no longer queues every other call for this
@@ -603,21 +805,15 @@ class JavDBClient:
                 force = False
                 continue
             try:
-                data = self._request_with_retry(
-                    host,
-                    "POST",
-                    "/api/v1/sessions",
-                    form={"username": self.username,
-                          "password": self.password},
-                    deadline=deadline,
-                )
-                token = data.get("token")
-                if not isinstance(token, str) or not token.strip():
-                    raise JavDBProtocolError()
-                token = token.strip()
+                token = self._login_with_captcha(host, deadline=deadline)
                 with self._lock:
                     self._token_cache[self.username] = (
                         self._credential_fingerprint, token)
+                # Fresh token obtained by login: tell the host so
+                # the settings field can show the current token
+                # (feng 2026-12-13). Fires once per login, by the
+                # leader only; followers read the cache.
+                self._notify_token_obtained(token)
                 return token
             finally:
                 with self._lock:

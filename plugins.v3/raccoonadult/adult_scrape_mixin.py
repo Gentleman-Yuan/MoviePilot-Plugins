@@ -239,10 +239,24 @@ class AdultScrapeMixin:
             if device_uuid is None and user == str(
                     getattr(self, "_adult_javdb_user", "") or ""):
                 device_uuid = self._state.get("adult_device_uuid")
+            # Manual token (2026-12-12, fixed 2026-12-13): when a
+            # human-obtained JavDB token is configured, hand it to
+            # EVERY account's client so all of them skip
+            # username/password login (which now requires a captcha
+            # and cannot succeed). The token was obtained as the
+            # primary account, but a JWT authenticates the API
+            # call itself; the per-client account only matters for
+            # login, which is bypassed. Passing it to the backup
+            # account too stops the backup from burning itself into
+            # cooldown with UpgradeRequired logins.
+            manual_token = str(
+                getattr(self, "_adult_javdb_token", "") or "").strip() or None
             client = JavDBClient(user, password, self._jdb_request,
                                  proxies=self._jdb_proxies(),
                                  device_uuid=device_uuid,
-                                 log=lambda message: logger.warning(message))
+                                 log=lambda message: logger.warning(message),
+                                 manual_token=manual_token,
+                                 on_token_obtained=self._adult_on_javdb_token)
             hosts = self._state.get("adult_api_hosts") or {}
             cached = hosts.get(user)
             if cached is None and user == str(
@@ -262,6 +276,27 @@ class AdultScrapeMixin:
             client.set_credentials(user, password)
             client.proxies = self._jdb_proxies()
         return client
+
+    def _adult_on_javdb_token(self, token):
+        """Persist a JavDB token the client just obtained (or clear
+        a rejected one) so the settings field always shows the
+        current token -- whether the user pasted it in or the
+        plugin got it by logging in with the account and
+        password (feng 2026-12-13). Only writes when the value
+        actually changed, so a scrape tick that reuses the
+        cached token does not rewrite config. Never raises:
+        config persistence is best-effort from the scrape path."""
+        new = (token or "").strip() if isinstance(token, str) else ""
+        current = str(getattr(self, "_adult_javdb_token", "") or "").strip()
+        if new == current:
+            return
+        try:
+            config = dict(self.get_config() or {})
+            config["adult_javdb_token"] = new
+            self.update_config(config)
+            self._adult_javdb_token = new
+        except Exception as exc:
+            logger.warning(f"浣熊 保存 JavDB 令牌失败: {exc}")
 
     def _adult_direct_client(self):
         """The direct-login client for the current rotation pick,
