@@ -761,6 +761,31 @@ class AdultCoverMixin:
                 # The last candidate abstained too: ship its
                 # bytes untouched rather than guess a window.
                 poster_bytes, source = crop_bytes, "original"
+            # Horizontal-cover reuse (feng 2026-12-15, the
+            # SMBD-115 shape): no portrait official, no croppable
+            # jacket from DMM/AVE, and the JavDB cover itself is
+            # a landscape still -- classified still, or wide
+            # (>=1.65, past the DVD jacket ratio) with no jacket
+            # evidence (no wrap layout, no confident panel).
+            # Ship the horizontal cover whole instead of cropping
+            # a window out of it or rescuing from previews/frames.
+            # A jacket-ratio cover keeps the legacy panel crop and
+            # the mosaic preview rescue untouched.
+            reuse_horizontal = False
+            if tag == "javdb_cover" and source not in (
+                    "prop", "original", "asis") and build_detail:
+                size = build_detail.get("source_size") or [0, 0]
+                ratio = size[0] / size[1] if size[1] else 0
+                reuse_horizontal = (
+                    build_detail.get("image_class") == "still"
+                    or (not build_detail.get("layout")
+                        and not build_detail.get("panel_confident")
+                        and ratio >= 1.65))
+            if reuse_horizontal:
+                poster_bytes, source = crop_bytes, "original"
+                build_detail = dict(build_detail, window=None)
+                self._note_route("reuse_horizontal", "ok",
+                                 crop_bytes)
             else:
                 if faces and source in ("face", "face-wide", "wrap"):
                     # yamdc's check: the finished poster must still
