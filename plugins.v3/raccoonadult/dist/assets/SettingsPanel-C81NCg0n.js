@@ -4,15 +4,14 @@ import { _ as _export_sfc } from './_plugin-vue_export-helper-pcqpp-6-.js';
 const {resolveComponent:_resolveComponent,openBlock:_openBlock,createBlock:_createBlock,createCommentVNode:_createCommentVNode,createVNode:_createVNode,withCtx:_withCtx,createElementVNode:_createElementVNode,toDisplayString:_toDisplayString,createTextVNode:_createTextVNode,renderList:_renderList,Fragment:_Fragment,createElementBlock:_createElementBlock} = await importShared('vue');
 
 
-const _hoisted_1 = { class: "d-flex align-center flex-wrap ga-3 mb-4" };
+const _hoisted_1 = { class: "d-flex align-center ga-2 mb-2" };
 const _hoisted_2 = { class: "text-caption text-medium-emphasis" };
 const _hoisted_3 = { class: "ps-5 mt-1" };
-const _hoisted_4 = { class: "d-flex align-start ga-2 mb-3" };
-const _hoisted_5 = { class: "d-flex align-center flex-wrap ga-2 mb-3" };
-const _hoisted_6 = { class: "d-flex align-center flex-wrap ga-3" };
-const _hoisted_7 = { class: "d-flex align-start ga-2 mb-3" };
-const _hoisted_8 = { class: "d-flex align-center flex-wrap ga-2" };
-const _hoisted_9 = { class: "text-caption text-medium-emphasis" };
+const _hoisted_4 = { class: "d-flex align-center flex-wrap ga-2 mt-2 mb-2" };
+const _hoisted_5 = { class: "d-flex align-center flex-wrap ga-2 mb-2" };
+const _hoisted_6 = { class: "d-flex align-center flex-wrap ga-2 mt-1 mb-2" };
+const _hoisted_7 = { class: "d-flex align-center flex-wrap ga-2 mt-4" };
+const _hoisted_8 = { class: "text-caption text-medium-emphasis" };
 
 const {computed,nextTick,onMounted,reactive,ref} = await importShared('vue');
 
@@ -315,13 +314,11 @@ return (_ctx, _cache) => {
   const _component_v_text_field = _resolveComponent("v-text-field");
   const _component_v_col = _resolveComponent("v-col");
   const _component_v_row = _resolveComponent("v-row");
-  const _component_v_divider = _resolveComponent("v-divider");
   const _component_v_select = _resolveComponent("v-select");
   const _component_v_btn = _resolveComponent("v-btn");
-  const _component_v_chip = _resolveComponent("v-chip");
-  const _component_v_spacer = _resolveComponent("v-spacer");
   const _component_v_card_text = _resolveComponent("v-card-text");
   const _component_v_card = _resolveComponent("v-card");
+  const _component_v_spacer = _resolveComponent("v-spacer");
   const _component_v_sheet = _resolveComponent("v-sheet");
 
   return (_openBlock(), _createElementBlock("div", {
@@ -329,7 +326,10 @@ return (_ctx, _cache) => {
     ref: panelEl,
     class: "ra-settings"
   }, [
-    _createVNode(_component_v_sheet, { color: "transparent" }, {
+    _createVNode(_component_v_sheet, {
+      color: "transparent",
+      class: "pa-4 pa-sm-5"
+    }, {
       default: _withCtx(() => [
         (loading.value)
           ? (_openBlock(), _createBlock(_component_v_progress_linear, {
@@ -345,20 +345,18 @@ return (_ctx, _cache) => {
             color: "primary",
             variant: "tonal",
             rounded: "lg",
-            size: "44"
+            size: "30"
           }, {
             default: _withCtx(() => [
               _createVNode(_component_v_icon, {
                 icon: "mdi-movie-open-cog",
-                size: "26"
+                size: "19"
               })
             ]),
             _: 1
           }),
-          _createElementVNode("div", null, [
-            _cache[8] || (_cache[8] = _createElementVNode("div", { class: "text-h6 font-weight-bold" }, "浣熊成人刮削", -1)),
-            _createElementVNode("div", _hoisted_2, "MetaTube 配置 · v" + _toDisplayString(version.value), 1)
-          ])
+          _cache[8] || (_cache[8] = _createElementVNode("span", { class: "text-subtitle-1 font-weight-bold" }, "浣熊成人刮削", -1)),
+          _createElementVNode("span", _hoisted_2, "MetaTube 配置 · v" + _toDisplayString(version.value), 1)
         ]),
         (notice.value)
           ? (_openBlock(), _createBlock(_component_v_alert, {
@@ -367,7 +365,7 @@ return (_ctx, _cache) => {
               variant: "tonal",
               density: "compact",
               closable: "",
-              class: "mb-4",
+              class: "mb-3",
               "onClick:close": _cache[0] || (_cache[0] = $event => (notice.value = ''))
             }, {
               default: _withCtx(() => [
@@ -382,7 +380,7 @@ return (_ctx, _cache) => {
               type: "error",
               variant: "tonal",
               density: "compact",
-              class: "mb-4"
+              class: "mb-3"
             }, {
               default: _withCtx(() => [
                 _cache[9] || (_cache[9] = _createElementVNode("div", { class: "font-weight-medium" }, "请先处理以下问题", -1)),
@@ -403,13 +401,12 @@ return (_ctx, _cache) => {
           ],
           color: "primary",
           inset: "",
+          density: "compact",
+          "hide-details": "",
           label: "启用浣熊成人刮削",
-          messages: form.enabled ? '已启用：保存后按间隔自动巡检下载目录。' : '已停用：保存后不会开始新的自动巡检。'
-        }, null, 8, ["modelValue", "messages"]),
-        _createVNode(_component_v_row, {
-          dense: "",
-          class: "mt-1"
-        }, {
+          class: "mb-2"
+        }, null, 8, ["modelValue"]),
+        _createVNode(_component_v_row, { dense: "" }, {
           default: _withCtx(() => [
             _createVNode(_component_v_col, {
               cols: "12",
@@ -427,9 +424,8 @@ return (_ctx, _cache) => {
                   density: "comfortable",
                   color: "primary",
                   "prepend-inner-icon": "mdi-server-network",
-                  placeholder: "http://192.168.5.120:18080",
-                  hint: "只填写 http/https 服务根地址，可带 /v1",
-                  "persistent-hint": "",
+                  placeholder: "http://192.168.5.120:18080，可带 /v1",
+                  "hide-details": "",
                   spellcheck: "false",
                   autocomplete: "off"
                 }, null, 8, ["modelValue"])
@@ -454,9 +450,8 @@ return (_ctx, _cache) => {
                   "prepend-inner-icon": "mdi-key-outline",
                   type: showToken.value ? 'text' : 'password',
                   "append-inner-icon": showToken.value ? 'mdi-eye-off-outline' : 'mdi-eye-outline',
-                  placeholder: "填写 MetaTube 设置里的 Token",
-                  hint: "服务端无鉴权时可留空；令牌不会显示在日志或状态页面中",
-                  "persistent-hint": "",
+                  placeholder: "服务端无鉴权时可留空",
+                  "hide-details": "",
                   autocomplete: "new-password",
                   spellcheck: "false",
                   "onClick:appendInner": _cache[4] || (_cache[4] = $event => (showToken.value = !showToken.value))
@@ -467,17 +462,14 @@ return (_ctx, _cache) => {
           ]),
           _: 1
         }),
-        _createVNode(_component_v_divider, { class: "my-4" }),
         _createElementVNode("div", _hoisted_4, [
           _createVNode(_component_v_icon, {
             color: "primary",
-            icon: "mdi-folder-link-outline",
-            class: "mt-1"
+            size: "small",
+            icon: "mdi-folder-link-outline"
           }),
-          _cache[10] || (_cache[10] = _createElementVNode("div", null, [
-            _createElementVNode("div", { class: "text-subtitle-1 font-weight-bold" }, "目录绑定"),
-            _createElementVNode("div", { class: "text-caption text-medium-emphasis" }, "下载目录只读，成品通过硬链接进入媒体库。")
-          ], -1))
+          _cache[10] || (_cache[10] = _createElementVNode("span", { class: "text-subtitle-2 font-weight-bold" }, "目录绑定", -1)),
+          _cache[11] || (_cache[11] = _createElementVNode("span", { class: "text-caption text-medium-emphasis" }, "下载目录只读，成品通过硬链接进入媒体库，两目录不能相同或相互包含", -1))
         ]),
         (directories.value.length)
           ? (_openBlock(), _createBlock(_component_v_row, {
@@ -513,19 +505,18 @@ return (_ctx, _cache) => {
                 }),
                 _createVNode(_component_v_col, {
                   cols: "12",
-                  sm: "4"
+                  sm: "auto"
                 }, {
                   default: _withCtx(() => [
                     _createVNode(_component_v_btn, {
                       color: "primary",
                       variant: "tonal",
-                      block: "",
                       height: "48",
                       "prepend-icon": "mdi-plus",
                       disabled: !pick.value,
                       onClick: addFromDirectory
                     }, {
-                      default: _withCtx(() => [...(_cache[11] || (_cache[11] = [
+                      default: _withCtx(() => [...(_cache[12] || (_cache[12] = [
                         _createTextVNode("添加此目录", -1)
                       ]))]),
                       _: 1
@@ -543,9 +534,9 @@ return (_ctx, _cache) => {
               type: "info",
               variant: "tonal",
               density: "compact",
-              class: "mb-3"
+              class: "mb-2"
             }, {
-              default: _withCtx(() => [...(_cache[12] || (_cache[12] = [
+              default: _withCtx(() => [...(_cache[13] || (_cache[13] = [
                 _createTextVNode(" 还没有目录绑定。可以从 MoviePilot 已配置目录添加，或手动填写绝对路径。 ", -1)
               ]))]),
               _: 1
@@ -556,51 +547,19 @@ return (_ctx, _cache) => {
             key: row.id,
             variant: "tonal",
             rounded: "lg",
-            class: "ra-binding-row mb-3"
+            class: "ra-binding-row mb-2"
           }, {
             default: _withCtx(() => [
-              _createVNode(_component_v_card_text, null, {
+              _createVNode(_component_v_card_text, { class: "pa-3 pb-4" }, {
                 default: _withCtx(() => [
-                  _createElementVNode("div", _hoisted_5, [
-                    _createVNode(_component_v_chip, {
-                      size: "small",
-                      color: "primary",
-                      variant: "tonal",
-                      "prepend-icon": "mdi-link-variant"
-                    }, {
-                      default: _withCtx(() => [
-                        _createTextVNode("绑定 " + _toDisplayString(index + 1), 1)
-                      ]),
-                      _: 2
-                    }, 1024),
-                    _createVNode(_component_v_spacer),
-                    _createVNode(_component_v_switch, {
-                      modelValue: row.enabled,
-                      "onUpdate:modelValue": [$event => ((row.enabled) = $event), onEdit],
-                      color: "primary",
-                      label: "启用",
-                      density: "compact",
-                      inset: "",
-                      "hide-details": ""
-                    }, null, 8, ["modelValue", "onUpdate:modelValue"]),
-                    _createVNode(_component_v_btn, {
-                      variant: "text",
-                      color: "error",
-                      size: "small",
-                      "prepend-icon": "mdi-delete-outline",
-                      onClick: $event => (removeBinding(index))
-                    }, {
-                      default: _withCtx(() => [...(_cache[13] || (_cache[13] = [
-                        _createTextVNode("移除", -1)
-                      ]))]),
-                      _: 1
-                    }, 8, ["onClick"])
-                  ]),
-                  _createVNode(_component_v_row, { dense: "" }, {
+                  _createVNode(_component_v_row, {
+                    dense: "",
+                    align: "center"
+                  }, {
                     default: _withCtx(() => [
                       _createVNode(_component_v_col, {
                         cols: "12",
-                        md: "6"
+                        md: "4"
                       }, {
                         default: _withCtx(() => [
                           _createVNode(_component_v_text_field, {
@@ -610,14 +569,15 @@ return (_ctx, _cache) => {
                             variant: "outlined",
                             density: "comfortable",
                             color: "primary",
-                            placeholder: "例如：成人无码"
+                            placeholder: "例如：成人无码",
+                            "hide-details": ""
                           }, null, 8, ["modelValue", "onUpdate:modelValue"])
                         ]),
                         _: 2
                       }, 1024),
                       _createVNode(_component_v_col, {
                         cols: "12",
-                        md: "6"
+                        md: "3"
                       }, {
                         default: _withCtx(() => [
                           _createVNode(_component_v_select, {
@@ -627,30 +587,65 @@ return (_ctx, _cache) => {
                             label: "输出方案",
                             variant: "outlined",
                             density: "comfortable",
-                            color: "primary"
+                            color: "primary",
+                            "hide-details": ""
                           }, null, 8, ["modelValue", "onUpdate:modelValue"])
                         ]),
                         _: 2
                       }, 1024),
-                      _createVNode(_component_v_col, { cols: "12" }, {
+                      _createVNode(_component_v_col, {
+                        cols: "12",
+                        md: "5",
+                        class: "d-flex align-center justify-end ga-1"
+                      }, {
+                        default: _withCtx(() => [
+                          _createVNode(_component_v_switch, {
+                            modelValue: row.enabled,
+                            "onUpdate:modelValue": [$event => ((row.enabled) = $event), onEdit],
+                            color: "primary",
+                            label: "启用",
+                            density: "compact",
+                            inset: "",
+                            "hide-details": ""
+                          }, null, 8, ["modelValue", "onUpdate:modelValue"]),
+                          _createVNode(_component_v_btn, {
+                            variant: "text",
+                            color: "error",
+                            size: "small",
+                            icon: "mdi-delete-outline",
+                            title: "移除绑定",
+                            "aria-label": "移除绑定",
+                            onClick: $event => (removeBinding(index))
+                          }, null, 8, ["onClick"])
+                        ]),
+                        _: 2
+                      }, 1024),
+                      _createVNode(_component_v_col, {
+                        cols: "12",
+                        md: "6",
+                        class: "pt-2"
+                      }, {
                         default: _withCtx(() => [
                           _createVNode(_component_v_text_field, {
                             modelValue: row.download_root,
                             "onUpdate:modelValue": [$event => ((row.download_root) = $event), onEdit],
-                            label: "下载目录",
+                            label: "下载目录（只读）",
                             variant: "outlined",
                             density: "comfortable",
                             color: "primary",
                             "prepend-inner-icon": "mdi-download-outline",
                             placeholder: "下载目录绝对路径",
                             spellcheck: "false",
-                            "persistent-hint": "",
-                            hint: "只读，不会移动或改名其中的原文件。"
+                            "hide-details": ""
                           }, null, 8, ["modelValue", "onUpdate:modelValue"])
                         ]),
                         _: 2
                       }, 1024),
-                      _createVNode(_component_v_col, { cols: "12" }, {
+                      _createVNode(_component_v_col, {
+                        cols: "12",
+                        md: "6",
+                        class: "pt-2"
+                      }, {
                         default: _withCtx(() => [
                           _createVNode(_component_v_text_field, {
                             modelValue: row.library_root,
@@ -662,8 +657,7 @@ return (_ctx, _cache) => {
                             "prepend-inner-icon": "mdi-library-outline",
                             placeholder: "媒体库根目录绝对路径",
                             spellcheck: "false",
-                            "persistent-hint": "",
-                            hint: "成品通过硬链接入库，不能与下载目录相同或相互包含。"
+                            "hide-details": ""
                           }, null, 8, ["modelValue", "onUpdate:modelValue"])
                         ]),
                         _: 2
@@ -678,10 +672,11 @@ return (_ctx, _cache) => {
             _: 2
           }, 1024))
         }), 128)),
-        _createElementVNode("div", _hoisted_6, [
+        _createElementVNode("div", _hoisted_5, [
           _createVNode(_component_v_btn, {
             variant: "tonal",
             color: "primary",
+            size: "small",
             "prepend-icon": "mdi-plus",
             onClick: addBlank
           }, {
@@ -691,17 +686,14 @@ return (_ctx, _cache) => {
             _: 1
           })
         ]),
-        _createVNode(_component_v_divider, { class: "my-4" }),
-        _createElementVNode("div", _hoisted_7, [
+        _createElementVNode("div", _hoisted_6, [
           _createVNode(_component_v_icon, {
             color: "primary",
-            icon: "mdi-timer-cog-outline",
-            class: "mt-1"
+            size: "small",
+            icon: "mdi-timer-cog-outline"
           }),
-          _cache[15] || (_cache[15] = _createElementVNode("div", null, [
-            _createElementVNode("div", { class: "text-subtitle-1 font-weight-bold" }, "巡检与入库"),
-            _createElementVNode("div", { class: "text-caption text-medium-emphasis" }, "启用且配置完整后，后台定时任务按间隔自动巡检。")
-          ], -1))
+          _cache[15] || (_cache[15] = _createElementVNode("span", { class: "text-subtitle-2 font-weight-bold" }, "巡检与入库", -1)),
+          _cache[16] || (_cache[16] = _createElementVNode("span", { class: "text-caption text-medium-emphasis" }, "启用且配置完整后，后台定时任务按间隔自动巡检", -1))
         ]),
         _createVNode(_component_v_row, { dense: "" }, {
           default: _withCtx(() => [
@@ -721,14 +713,12 @@ return (_ctx, _cache) => {
                   min: "3",
                   max: "3600",
                   step: "1",
-                  label: "自动巡检间隔",
-                  suffix: "秒",
+                  label: "自动巡检间隔（秒，3–3600）",
                   variant: "outlined",
                   density: "comfortable",
                   color: "primary",
                   "prepend-inner-icon": "mdi-timer-outline",
-                  hint: "3–3600 秒的整数",
-                  "persistent-hint": ""
+                  "hide-details": ""
                 }, null, 8, ["modelValue"])
               ]),
               _: 1
@@ -749,14 +739,12 @@ return (_ctx, _cache) => {
                   min: "1",
                   max: "50",
                   step: "1",
-                  label: "每轮最多处理",
-                  suffix: "条",
+                  label: "每轮最多处理（条，1–50）",
                   variant: "outlined",
                   density: "comfortable",
                   color: "primary",
                   "prepend-inner-icon": "mdi-format-list-numbered",
-                  hint: "1–50 条的整数",
-                  "persistent-hint": ""
+                  "hide-details": ""
                 }, null, 8, ["modelValue"])
               ]),
               _: 1
@@ -770,7 +758,7 @@ return (_ctx, _cache) => {
               type: checkResult.value.state === 'ok' ? 'success' : checkResult.value.state === 'warn' ? 'warning' : 'error',
               variant: "tonal",
               density: "compact",
-              class: "mt-4",
+              class: "mt-3",
               title: checkResult.value.title
             }, {
               default: _withCtx(() => [
@@ -784,14 +772,13 @@ return (_ctx, _cache) => {
               _: 1
             }, 8, ["type", "title"]))
           : _createCommentVNode("", true),
-        _createVNode(_component_v_divider, { class: "my-4" }),
-        _createElementVNode("div", _hoisted_8, [
+        _createElementVNode("div", _hoisted_7, [
           _createVNode(_component_v_icon, {
             size: "small",
             color: "medium-emphasis",
             icon: "mdi-information-outline"
           }),
-          _createElementVNode("span", _hoisted_9, _toDisplayString(loading.value ? '正在读取配置…' : summary.value), 1),
+          _createElementVNode("span", _hoisted_8, _toDisplayString(loading.value ? '正在读取配置…' : summary.value), 1),
           _createVNode(_component_v_spacer),
           _createVNode(_component_v_btn, {
             variant: "tonal",
@@ -800,7 +787,7 @@ return (_ctx, _cache) => {
             disabled: checking.value || loading.value,
             onClick: runCheck
           }, {
-            default: _withCtx(() => [...(_cache[16] || (_cache[16] = [
+            default: _withCtx(() => [...(_cache[17] || (_cache[17] = [
               _createTextVNode("检测配置", -1)
             ]))]),
             _: 1
@@ -812,7 +799,7 @@ return (_ctx, _cache) => {
             disabled: saving.value || loading.value,
             onClick: save
           }, {
-            default: _withCtx(() => [...(_cache[17] || (_cache[17] = [
+            default: _withCtx(() => [...(_cache[18] || (_cache[18] = [
               _createTextVNode("保存设置", -1)
             ]))]),
             _: 1
@@ -826,6 +813,6 @@ return (_ctx, _cache) => {
 }
 
 };
-const SettingsPanel = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-d544cdd7"]]);
+const SettingsPanel = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-a548b7ef"]]);
 
 export { SettingsPanel as S };

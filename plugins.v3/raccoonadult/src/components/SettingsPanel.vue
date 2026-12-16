@@ -286,22 +286,21 @@ onMounted(load)
 
 <template>
   <div ref="panelEl" class="ra-settings">
-    <v-sheet color="transparent">
+    <v-sheet color="transparent" class="pa-4 pa-sm-5">
       <v-progress-linear v-if="loading" color="primary" indeterminate rounded class="mb-3" />
-      <div class="d-flex align-center flex-wrap ga-3 mb-4">
-        <v-avatar color="primary" variant="tonal" rounded="lg" size="44">
-          <v-icon icon="mdi-movie-open-cog" size="26" />
+
+      <div class="d-flex align-center ga-2 mb-2">
+        <v-avatar color="primary" variant="tonal" rounded="lg" size="30">
+          <v-icon icon="mdi-movie-open-cog" size="19" />
         </v-avatar>
-        <div>
-          <div class="text-h6 font-weight-bold">浣熊成人刮削</div>
-          <div class="text-caption text-medium-emphasis">MetaTube 配置 · v{{ version }}</div>
-        </div>
+        <span class="text-subtitle-1 font-weight-bold">浣熊成人刮削</span>
+        <span class="text-caption text-medium-emphasis">MetaTube 配置 · v{{ version }}</span>
       </div>
 
-      <v-alert v-if="notice" type="success" variant="tonal" density="compact" closable class="mb-4" @click:close="notice = ''">
+      <v-alert v-if="notice" type="success" variant="tonal" density="compact" closable class="mb-3" @click:close="notice = ''">
         {{ notice }}
       </v-alert>
-      <v-alert v-if="failures.length" type="error" variant="tonal" density="compact" class="mb-4">
+      <v-alert v-if="failures.length" type="error" variant="tonal" density="compact" class="mb-3">
         <div class="font-weight-medium">请先处理以下问题</div>
         <ul class="ps-5 mt-1">
           <li v-for="(item, i) in failures" :key="i">{{ item }}</li>
@@ -312,12 +311,14 @@ onMounted(load)
         v-model="form.enabled"
         color="primary"
         inset
+        density="compact"
+        hide-details
         label="启用浣熊成人刮削"
-        :messages="form.enabled ? '已启用：保存后按间隔自动巡检下载目录。' : '已停用：保存后不会开始新的自动巡检。'"
+        class="mb-2"
         @update:model-value="onEdit"
       />
 
-      <v-row dense class="mt-1">
+      <v-row dense>
         <v-col cols="12" md="6">
           <v-text-field
             v-model="form.url"
@@ -326,9 +327,8 @@ onMounted(load)
             density="comfortable"
             color="primary"
             prepend-inner-icon="mdi-server-network"
-            placeholder="http://192.168.5.120:18080"
-            hint="只填写 http/https 服务根地址，可带 /v1"
-            persistent-hint
+            placeholder="http://192.168.5.120:18080，可带 /v1"
+            hide-details
             spellcheck="false"
             autocomplete="off"
             @update:model-value="onEdit"
@@ -344,9 +344,8 @@ onMounted(load)
             prepend-inner-icon="mdi-key-outline"
             :type="showToken ? 'text' : 'password'"
             :append-inner-icon="showToken ? 'mdi-eye-off-outline' : 'mdi-eye-outline'"
-            placeholder="填写 MetaTube 设置里的 Token"
-            hint="服务端无鉴权时可留空；令牌不会显示在日志或状态页面中"
-            persistent-hint
+            placeholder="服务端无鉴权时可留空"
+            hide-details
             autocomplete="new-password"
             spellcheck="false"
             @click:append-inner="showToken = !showToken"
@@ -355,14 +354,10 @@ onMounted(load)
         </v-col>
       </v-row>
 
-      <v-divider class="my-4" />
-
-      <div class="d-flex align-start ga-2 mb-3">
-        <v-icon color="primary" icon="mdi-folder-link-outline" class="mt-1" />
-        <div>
-          <div class="text-subtitle-1 font-weight-bold">目录绑定</div>
-          <div class="text-caption text-medium-emphasis">下载目录只读，成品通过硬链接进入媒体库。</div>
-        </div>
+      <div class="d-flex align-center flex-wrap ga-2 mt-2 mb-2">
+        <v-icon color="primary" size="small" icon="mdi-folder-link-outline" />
+        <span class="text-subtitle-2 font-weight-bold">目录绑定</span>
+        <span class="text-caption text-medium-emphasis">下载目录只读，成品通过硬链接进入媒体库，两目录不能相同或相互包含</span>
       </div>
 
       <v-row v-if="directories.length" dense align="center" class="mb-2">
@@ -381,60 +376,54 @@ onMounted(load)
             @update:model-value="onEdit"
           />
         </v-col>
-        <v-col cols="12" sm="4">
-          <v-btn color="primary" variant="tonal" block height="48" prepend-icon="mdi-plus" :disabled="!pick" @click="addFromDirectory">添加此目录</v-btn>
+        <v-col cols="12" sm="auto">
+          <v-btn color="primary" variant="tonal" height="48" prepend-icon="mdi-plus" :disabled="!pick" @click="addFromDirectory">添加此目录</v-btn>
         </v-col>
       </v-row>
 
-      <v-alert v-if="!form.bindings.length" type="info" variant="tonal" density="compact" class="mb-3">
+      <v-alert v-if="!form.bindings.length" type="info" variant="tonal" density="compact" class="mb-2">
         还没有目录绑定。可以从 MoviePilot 已配置目录添加，或手动填写绝对路径。
       </v-alert>
 
-      <v-card v-for="(row, index) in form.bindings" :key="row.id" variant="tonal" rounded="lg" class="ra-binding-row mb-3">
-        <v-card-text>
-          <div class="d-flex align-center flex-wrap ga-2 mb-3">
-            <v-chip size="small" color="primary" variant="tonal" prepend-icon="mdi-link-variant">绑定 {{ index + 1 }}</v-chip>
-            <v-spacer />
-            <v-switch
-              v-model="row.enabled"
-              color="primary"
-              label="启用"
-              density="compact"
-              inset
-              hide-details
-              @update:model-value="onEdit"
-            />
-            <v-btn variant="text" color="error" size="small" prepend-icon="mdi-delete-outline" @click="removeBinding(index)">移除</v-btn>
-          </div>
-          <v-row dense>
-            <v-col cols="12" md="6">
-              <v-text-field v-model="row.name" label="名称" variant="outlined" density="comfortable" color="primary" placeholder="例如：成人无码" @update:model-value="onEdit" />
+      <v-card v-for="(row, index) in form.bindings" :key="row.id" variant="tonal" rounded="lg" class="ra-binding-row mb-2">
+        <v-card-text class="pa-3 pb-4">
+          <v-row dense align="center">
+            <v-col cols="12" md="4">
+              <v-text-field v-model="row.name" label="名称" variant="outlined" density="comfortable" color="primary" placeholder="例如：成人无码" hide-details @update:model-value="onEdit" />
             </v-col>
-            <v-col cols="12" md="6">
-              <v-select v-model="row.media_profile" :items="profileItems" label="输出方案" variant="outlined" density="comfortable" color="primary" @update:model-value="onEdit" />
+            <v-col cols="12" md="3">
+              <v-select v-model="row.media_profile" :items="profileItems" label="输出方案" variant="outlined" density="comfortable" color="primary" hide-details @update:model-value="onEdit" />
             </v-col>
-            <v-col cols="12">
-              <v-text-field v-model="row.download_root" label="下载目录" variant="outlined" density="comfortable" color="primary" prepend-inner-icon="mdi-download-outline" placeholder="下载目录绝对路径" spellcheck="false" persistent-hint hint="只读，不会移动或改名其中的原文件。" @update:model-value="onEdit" />
+            <v-col cols="12" md="5" class="d-flex align-center justify-end ga-1">
+              <v-switch
+                v-model="row.enabled"
+                color="primary"
+                label="启用"
+                density="compact"
+                inset
+                hide-details
+                @update:model-value="onEdit"
+              />
+              <v-btn variant="text" color="error" size="small" icon="mdi-delete-outline" title="移除绑定" aria-label="移除绑定" @click="removeBinding(index)" />
             </v-col>
-            <v-col cols="12">
-              <v-text-field v-model="row.library_root" label="媒体库根目录" variant="outlined" density="comfortable" color="primary" prepend-inner-icon="mdi-library-outline" placeholder="媒体库根目录绝对路径" spellcheck="false" persistent-hint hint="成品通过硬链接入库，不能与下载目录相同或相互包含。" @update:model-value="onEdit" />
+            <v-col cols="12" md="6" class="pt-2">
+              <v-text-field v-model="row.download_root" label="下载目录（只读）" variant="outlined" density="comfortable" color="primary" prepend-inner-icon="mdi-download-outline" placeholder="下载目录绝对路径" spellcheck="false" hide-details @update:model-value="onEdit" />
+            </v-col>
+            <v-col cols="12" md="6" class="pt-2">
+              <v-text-field v-model="row.library_root" label="媒体库根目录" variant="outlined" density="comfortable" color="primary" prepend-inner-icon="mdi-library-outline" placeholder="媒体库根目录绝对路径" spellcheck="false" hide-details @update:model-value="onEdit" />
             </v-col>
           </v-row>
         </v-card-text>
       </v-card>
 
-      <div class="d-flex align-center flex-wrap ga-3">
-        <v-btn variant="tonal" color="primary" prepend-icon="mdi-plus" @click="addBlank">手动添加绑定</v-btn>
+      <div class="d-flex align-center flex-wrap ga-2 mb-2">
+        <v-btn variant="tonal" color="primary" size="small" prepend-icon="mdi-plus" @click="addBlank">手动添加绑定</v-btn>
       </div>
 
-      <v-divider class="my-4" />
-
-      <div class="d-flex align-start ga-2 mb-3">
-        <v-icon color="primary" icon="mdi-timer-cog-outline" class="mt-1" />
-        <div>
-          <div class="text-subtitle-1 font-weight-bold">巡检与入库</div>
-          <div class="text-caption text-medium-emphasis">启用且配置完整后，后台定时任务按间隔自动巡检。</div>
-        </div>
+      <div class="d-flex align-center flex-wrap ga-2 mt-1 mb-2">
+        <v-icon color="primary" size="small" icon="mdi-timer-cog-outline" />
+        <span class="text-subtitle-2 font-weight-bold">巡检与入库</span>
+        <span class="text-caption text-medium-emphasis">启用且配置完整后，后台定时任务按间隔自动巡检</span>
       </div>
       <v-row dense>
         <v-col cols="12" sm="6">
@@ -444,14 +433,12 @@ onMounted(load)
             min="3"
             max="3600"
             step="1"
-            label="自动巡检间隔"
-            suffix="秒"
+            label="自动巡检间隔（秒，3–3600）"
             variant="outlined"
             density="comfortable"
             color="primary"
             prepend-inner-icon="mdi-timer-outline"
-            hint="3–3600 秒的整数"
-            persistent-hint
+            hide-details
             @update:model-value="onEdit"
           />
         </v-col>
@@ -462,14 +449,12 @@ onMounted(load)
             min="1"
             max="50"
             step="1"
-            label="每轮最多处理"
-            suffix="条"
+            label="每轮最多处理（条，1–50）"
             variant="outlined"
             density="comfortable"
             color="primary"
             prepend-inner-icon="mdi-format-list-numbered"
-            hint="1–50 条的整数"
-            persistent-hint
+            hide-details
             @update:model-value="onEdit"
           />
         </v-col>
@@ -480,14 +465,13 @@ onMounted(load)
         :type="checkResult.state === 'ok' ? 'success' : checkResult.state === 'warn' ? 'warning' : 'error'"
         variant="tonal"
         density="compact"
-        class="mt-4"
+        class="mt-3"
         :title="checkResult.title"
       >
         <div v-for="(line, i) in checkResult.lines" :key="i" class="text-body-2">{{ line }}</div>
       </v-alert>
 
-      <v-divider class="my-4" />
-      <div class="d-flex align-center flex-wrap ga-2">
+      <div class="d-flex align-center flex-wrap ga-2 mt-4">
         <v-icon size="small" color="medium-emphasis" icon="mdi-information-outline" />
         <span class="text-caption text-medium-emphasis">{{ loading ? '正在读取配置…' : summary }}</span>
         <v-spacer />
