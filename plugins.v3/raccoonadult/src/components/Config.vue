@@ -10,14 +10,14 @@ const props = defineProps({
   sourcePluginId: { type: String, default: '' },
   initialConfig: { type: Object, default: () => ({}) },
 })
-const emit = defineEmits(['save', 'close'])
+const emit = defineEmits(['save', 'close', 'layout'])
 const effectivePluginId = computed(() => props.pluginId || props.sourcePluginId || 'RaccoonAdult')
 function forwardSave(model) { emit('save', model) }
 </script>
 
 <template>
   <div class="ra-gear-settings">
-    <SettingsPanel :api="api" :plugin-id="effectivePluginId" :initial-config="initialConfig" surface="dialog" @save="forwardSave" />
+    <SettingsPanel :api="api" :plugin-id="effectivePluginId" :initial-config="initialConfig" surface="dialog" @layout="emit('layout', $event)" @save="forwardSave" />
   </div>
 </template>
 

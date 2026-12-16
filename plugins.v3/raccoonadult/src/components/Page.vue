@@ -12,7 +12,7 @@ const props = defineProps({
   sourcePluginId: { type: String, default: '' },
   initialConfig: { type: Object, default: () => ({}) },
 })
-const emit = defineEmits(['save', 'close', 'saved'])
+const emit = defineEmits(['save', 'close', 'saved', 'layout'])
 const effectivePluginId = computed(() => props.pluginId || props.sourcePluginId || 'RaccoonAdult')
 </script>
 
@@ -26,6 +26,7 @@ const effectivePluginId = computed(() => props.pluginId || props.sourcePluginId 
       direct-save
       @save="emit('save', $event)"
       @saved="emit('saved', $event)"
+      @layout="emit('layout', $event)"
       @close="emit('close')"
     />
   </div>
