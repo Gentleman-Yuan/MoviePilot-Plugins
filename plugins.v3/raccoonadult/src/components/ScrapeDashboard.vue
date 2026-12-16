@@ -184,10 +184,6 @@ function destinationText(item) {
   if (row?.library_root) return row.library_root
   return item?.status === 'pending' ? '等待处理' : '媒体库路径'
 }
-function isRetryable(item) {
-  return ['failed', 'unsupported'].includes(item?.status)
-}
-
 async function load(silent = false) {
   if (!silent) loading.value = true
   try {
@@ -231,21 +227,6 @@ async function stopNow() {
     action.value = ''
   }
 }
-async function retryRow(item) {
-  if (!item || !isRetryable(item) || action.value) return
-  action.value = 'retry'
-  try {
-    const res = await post('/retry', { keys: [item.key] })
-    notify(res?.started ? (res.message || '已加入重试') : (res?.message || '重试请求已提交'),
-      res?.started ? 'success' : 'warning')
-    await load(true)
-  } catch (e) {
-    notify('重试失败：' + errorText(e), 'error')
-  } finally {
-    action.value = ''
-  }
-}
-
 function askDelete(item) {
   if (!item || action.value || deleteSubmitting.value) return
   deleteTarget.value = item
@@ -526,49 +507,37 @@ onBeforeUnmount(() => {
                 </div>
               </div>
               <div class="transfer-history-desktop-record__facts">
-                <div class="transfer-history-desktop-record__status ra-record-statusline">
+                <div class="transfer-history-desktop-record__status">
                   <v-chip :color="statusInfo(item).color" size="small" variant="tonal">{{ statusInfo(item).label }}</v-chip>
                   <v-btn
-                    v-if="isRetryable(item)"
-                    icon="mdi-refresh"
-                    size="x-small"
+                    icon
                     variant="text"
-                    color="warning"
-                    :disabled="Boolean(action) || deleteSubmitting"
-                    :aria-label="`${displayTitle(item)} 重置失败状态并重试`"
-                    title="重置失败状态并重试"
-                    @click="retryRow(item)"
-                  />
-                </div>
-                <div class="ra-record-actions">
-                  <v-btn
-                    size="small"
-                    variant="tonal"
-                    color="primary"
-                    prepend-icon="mdi-barcode-scan"
-                    :disabled="Boolean(action) || deleteSubmitting"
-                    :title="`${displayTitle(item)} 按番号重新匹配`"
-                    @click="openMatch(item, 'code')"
-                  >按番号重新匹配</v-btn>
-                  <v-btn
-                    size="small"
-                    variant="tonal"
-                    color="primary"
-                    prepend-icon="mdi-movie-search-outline"
-                    :disabled="Boolean(action) || deleteSubmitting"
-                    :title="`${displayTitle(item)} 搜索后手动匹配`"
-                    @click="openMatch(item, 'search')"
-                  >搜索后手动匹配</v-btn>
-                  <v-btn
-                    icon="mdi-delete-outline"
-                    size="small"
-                    variant="text"
-                    color="error"
-                    :disabled="Boolean(action) || deleteSubmitting || running"
-                    :title="running ? '正在巡检，完成后再删除' : '删除刮削记录'"
-                    :aria-label="`删除 ${displayTitle(item)} 的刮削记录`"
-                    @click="askDelete(item)"
-                  />
+                    color="default"
+                    :disabled="deleteSubmitting"
+                    :aria-label="`${displayTitle(item)} 的更多操作`"
+                    :title="`${displayTitle(item)} 的更多操作`"
+                  >
+                    <v-icon icon="mdi-dots-vertical" />
+                    <v-menu activator="parent" close-on-content-click>
+                      <v-list>
+                        <v-list-item
+                          :disabled="Boolean(action) || deleteSubmitting"
+                          @click="openMatch(item, 'code')"
+                        >
+                          <template #prepend><v-icon icon="mdi-redo-variant" /></template>
+                          <v-list-item-title>重新匹配</v-list-item-title>
+                        </v-list-item>
+                        <v-list-item
+                          base-color="error"
+                          :disabled="Boolean(action) || deleteSubmitting || running"
+                          @click="askDelete(item)"
+                        >
+                          <template #prepend><v-icon icon="mdi-trash-can-outline" /></template>
+                          <v-list-item-title>{{ running ? '正在巡检，完成后再删除' : '删除' }}</v-list-item-title>
+                        </v-list-item>
+                      </v-list>
+                    </v-menu>
+                  </v-btn>
                 </div>
                 <div class="transfer-history-desktop-record__metadata num">
                   <v-chip v-if="item.stage" size="x-small" variant="tonal">{{ item.stage }}</v-chip>
@@ -582,11 +551,11 @@ onBeforeUnmount(() => {
       </tbody>
     </v-table>
 
-    <footer v-if="status && filtered.length" class="ra-pagination">
+    <footer v-if="status && filtered.length" class="ra-pagination transfer-history-desktop-pagination">
       <v-select
         v-model="pageSize"
         :items="pageSizes"
-        class="ra-page-size"
+        class="ra-page-size transfer-history-pagination__size"
         variant="solo"
         flat
         rounded="pill"
@@ -766,7 +735,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.ra-page{--ra-panel-fill:rgba(var(--v-theme-surface),.78);--ra-panel-line:rgba(var(--v-theme-on-surface),.14);--ra-panel-shadow:0 10px 28px rgba(0,0,0,.2),inset 0 1px 0 rgba(255,255,255,.1);display:flex;flex-direction:column;gap:12px;min-inline-size:0;min-block-size:0;flex:0 0 auto;overflow:hidden;padding:4px 2px 0;block-size:calc(100vh - 112px);block-size:calc(100dvh - 112px)}
+.ra-page{display:flex;flex-direction:column;gap:12px;min-inline-size:0;min-block-size:0;flex:0 0 auto;overflow:hidden;padding:4px 2px 0;block-size:calc(100vh - 112px);block-size:calc(100dvh - 112px)}
 .ra-page--compact{block-size:min(76vh,760px);max-height:76vh;overflow:hidden;padding-inline:2px}
 .ra-toolbar{flex:0 0 auto;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:12px}
 .ra-count-line{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;margin-top:6px;margin-inline-start:4px}
@@ -776,15 +745,12 @@ onBeforeUnmount(() => {
 .ra-search{inline-size:clamp(13rem,26vw,22rem);flex:0 1 auto;margin-inline-end:6px}
 .ra-filter-row{flex:0 0 auto;display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding-inline:4px;min-block-size:30px}
 .ra-filter-hint{flex:1 1 14rem;min-inline-size:0;overflow:hidden;margin-inline-start:auto;font-size:.78rem;line-height:1.5;color:rgba(var(--v-theme-on-surface),.78);text-align:end;text-overflow:ellipsis;white-space:nowrap}
-.ra-page .ra-record{grid-template-columns:36px minmax(9.5rem,12.5rem) minmax(0,1fr) minmax(19rem,23rem)}
-.ra-record-statusline{display:flex;align-items:center;justify-content:flex-end;gap:4px}
-.ra-record-actions{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px}
-.ra-page .transfer-history-desktop-record__metadata{gap:6px}
-.ra-page .ra-history-table{flex:1 1 auto;min-block-size:140px;overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain;border:1px solid var(--ra-panel-line);border-radius:var(--app-surface-radius,14px);background:linear-gradient(var(--ra-panel-fill),var(--ra-panel-fill)),var(--glass-v3-card-background,rgba(var(--v-theme-surface),.36));box-shadow:var(--ra-panel-shadow);backdrop-filter:blur(18px) saturate(1.12);-webkit-backdrop-filter:blur(18px) saturate(1.12);color:rgba(var(--v-theme-on-surface),.92)}
-[data-theme="glass"] .ra-page .ra-history-table.v-table{border-color:var(--ra-panel-line)!important;background:linear-gradient(var(--ra-panel-fill),var(--ra-panel-fill)),var(--glass-v3-card-background,rgba(var(--v-theme-surface),.36))!important;box-shadow:var(--ra-panel-shadow)!important;backdrop-filter:blur(18px) saturate(1.12)!important;-webkit-backdrop-filter:blur(18px) saturate(1.12)!important}
-.ra-history-table--loading{display:flex;align-items:center;justify-content:center;min-block-size:220px}
+.ra-page .ra-history-table{flex:1 1 auto;min-block-size:140px;overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain;color:rgba(var(--v-theme-on-surface),.92)}
+.ra-history-table--loading{display:flex;align-items:center;justify-content:center;min-block-size:220px;border:var(--app-grouped-list-border);border-radius:var(--app-surface-radius);background:var(--app-grouped-list-background);box-shadow:var(--app-card-rest-shadow);backdrop-filter:var(--app-grouped-list-backdrop-filter);-webkit-backdrop-filter:var(--app-grouped-list-backdrop-filter)}
+[data-theme="glass"] .ra-page .ra-history-table--loading{border:1px solid var(--glass-border)!important;background:var(--glass-v3-card-background)!important;box-shadow:var(--glass-v3-surface-edge,inset 0 1px 0 var(--glass-highlight)),var(--glass-v3-shadow)!important;backdrop-filter:var(--glass-native-surface-backdrop-filter)!important;-webkit-backdrop-filter:var(--glass-native-surface-backdrop-filter)!important}
 .ra-loading{display:flex;align-items:center;justify-content:center;gap:12px;padding:64px 16px;color:rgba(var(--v-theme-on-surface),var(--v-medium-emphasis-opacity))}
-.ra-empty{flex:1 1 auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;min-block-size:260px;padding:36px 20px;border:1px solid var(--ra-panel-line);border-radius:var(--app-surface-radius,14px);background:linear-gradient(var(--ra-panel-fill),var(--ra-panel-fill)),var(--glass-v3-card-background,rgba(var(--v-theme-surface),.36));box-shadow:var(--ra-panel-shadow);backdrop-filter:blur(18px) saturate(1.12);-webkit-backdrop-filter:blur(18px) saturate(1.12);color:rgba(var(--v-theme-on-surface),.76);text-align:center}
+.ra-empty{flex:1 1 auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;min-block-size:260px;padding:36px 20px;border:var(--app-grouped-list-border);border-radius:var(--app-surface-radius);background:var(--app-grouped-list-background);box-shadow:var(--app-card-rest-shadow);backdrop-filter:var(--app-grouped-list-backdrop-filter);-webkit-backdrop-filter:var(--app-grouped-list-backdrop-filter);color:rgba(var(--v-theme-on-surface),.76);text-align:center}
+[data-theme="glass"] .ra-page .ra-empty{border:1px solid var(--glass-border)!important;background:var(--glass-v3-card-background)!important;box-shadow:var(--glass-v3-surface-edge,inset 0 1px 0 var(--glass-highlight)),var(--glass-v3-shadow)!important;backdrop-filter:var(--glass-native-surface-backdrop-filter)!important;-webkit-backdrop-filter:var(--glass-native-surface-backdrop-filter)!important}
 .ra-empty-title{font-size:1.05rem;font-weight:600;color:rgba(var(--v-theme-on-surface),.86)}
 .ra-empty-text{font-size:.85rem;max-inline-size:30rem;line-height:1.6}
 .ra-poster-placeholder{display:flex;align-items:center;justify-content:center;color:rgba(var(--v-theme-on-surface),.5);background:linear-gradient(145deg,rgba(var(--v-theme-primary),.24),rgba(var(--v-theme-primary),.05))}
@@ -795,8 +761,8 @@ onBeforeUnmount(() => {
 .ra-record--pending .transfer-history-desktop-record__identity strong{font-weight:600}
 .ra-delete-option{margin-bottom:14px}
 .ra-delete-path{margin:4px 0 0 32px;padding:8px 10px;border-radius:8px;background:rgba(var(--v-theme-on-surface),.05);font-size:.78rem;line-height:1.5;overflow-wrap:anywhere;color:rgba(var(--v-theme-on-surface),.78)}
-.ra-pagination{flex:0 0 auto;display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:6px 10px;border:1px solid var(--ra-panel-line);border-radius:var(--app-surface-radius,14px);background:linear-gradient(var(--ra-panel-fill),var(--ra-panel-fill)),var(--glass-v3-card-background,rgba(var(--v-theme-surface),.36));box-shadow:0 6px 20px rgba(0,0,0,.16),inset 0 1px 0 rgba(255,255,255,.08);backdrop-filter:blur(18px) saturate(1.12);-webkit-backdrop-filter:blur(18px) saturate(1.12)}
-.ra-page-size{flex:0 0 112px;inline-size:112px}
+.ra-pagination{flex:0 0 auto;display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+.ra-page-size{flex:0 0 100px;inline-size:100px}
 .ra-pagination-summary{font-size:.82rem;color:rgba(var(--v-theme-on-surface),.82)}
 .ra-candidates{max-height:320px;overflow:auto}
 @media (max-width:900px){

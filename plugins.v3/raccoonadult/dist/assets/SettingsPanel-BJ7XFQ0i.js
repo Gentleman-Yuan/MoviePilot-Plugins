@@ -76,7 +76,7 @@ const props = __props;
 const emit = __emit;
 
 const base = computed(() => `plugin/${props.pluginId || 'RaccoonAdult'}`);
-const version = ref('0.2.28');
+const version = ref('0.2.29');
 const featureDefaults = {
   enable_ratings: false,
   enable_badges: false,
@@ -1119,6 +1119,6 @@ return (_ctx, _cache) => {
 }
 
 };
-const SettingsPanel = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-5db737fe"]]);
+const SettingsPanel = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-c4441908"]]);
 
 export { SettingsPanel as S };

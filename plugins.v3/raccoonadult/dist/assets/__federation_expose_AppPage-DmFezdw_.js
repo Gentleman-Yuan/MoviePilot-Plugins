@@ -44,33 +44,32 @@ const _hoisted_24 = ["title"];
 const _hoisted_25 = { class: "transfer-history-path-storage" };
 const _hoisted_26 = { class: "transfer-history-desktop-record__path-text ra-path-text" };
 const _hoisted_27 = { class: "transfer-history-desktop-record__facts" };
-const _hoisted_28 = { class: "transfer-history-desktop-record__status ra-record-statusline" };
-const _hoisted_29 = { class: "ra-record-actions" };
-const _hoisted_30 = { class: "transfer-history-desktop-record__metadata num" };
-const _hoisted_31 = { key: 1 };
-const _hoisted_32 = ["datetime", "title"];
-const _hoisted_33 = {
+const _hoisted_28 = { class: "transfer-history-desktop-record__status" };
+const _hoisted_29 = { class: "transfer-history-desktop-record__metadata num" };
+const _hoisted_30 = { key: 1 };
+const _hoisted_31 = ["datetime", "title"];
+const _hoisted_32 = {
   key: 7,
-  class: "ra-pagination"
+  class: "ra-pagination transfer-history-desktop-pagination"
 };
-const _hoisted_34 = { class: "ra-pagination-summary" };
-const _hoisted_35 = { class: "d-flex flex-wrap ga-2 align-start" };
-const _hoisted_36 = {
+const _hoisted_33 = { class: "ra-pagination-summary" };
+const _hoisted_34 = { class: "d-flex flex-wrap ga-2 align-start" };
+const _hoisted_35 = {
   key: 0,
   class: "text-center py-6"
 };
-const _hoisted_37 = { key: 0 };
-const _hoisted_38 = { key: 1 };
-const _hoisted_39 = {
+const _hoisted_36 = { key: 0 };
+const _hoisted_37 = { key: 1 };
+const _hoisted_38 = {
   key: 2,
   class: "text-center text-medium-emphasis py-8"
 };
-const _hoisted_40 = { class: "text-body-2 mt-2" };
-const _hoisted_41 = { class: "ra-delete-option" };
-const _hoisted_42 = ["title"];
-const _hoisted_43 = { class: "ra-delete-option" };
-const _hoisted_44 = { class: "text-caption text-medium-emphasis ms-1" };
-const _hoisted_45 = ["title"];
+const _hoisted_39 = { class: "text-body-2 mt-2" };
+const _hoisted_40 = { class: "ra-delete-option" };
+const _hoisted_41 = ["title"];
+const _hoisted_42 = { class: "ra-delete-option" };
+const _hoisted_43 = { class: "text-caption text-medium-emphasis ms-1" };
+const _hoisted_44 = ["title"];
 
 const {computed,nextTick,onBeforeUnmount,onMounted,reactive,ref,watch} = await importShared('vue');
 
@@ -261,10 +260,6 @@ function destinationText(item) {
   if (row?.library_root) return row.library_root
   return item?.status === 'pending' ? '等待处理' : '媒体库路径'
 }
-function isRetryable(item) {
-  return ['failed', 'unsupported'].includes(item?.status)
-}
-
 async function load(silent = false) {
   if (!silent) loading.value = true;
   try {
@@ -308,21 +303,6 @@ async function stopNow() {
     action.value = '';
   }
 }
-async function retryRow(item) {
-  if (!item || !isRetryable(item) || action.value) return
-  action.value = 'retry';
-  try {
-    const res = await post('/retry', { keys: [item.key] });
-    notify(res?.started ? (res.message || '已加入重试') : (res?.message || '重试请求已提交'),
-      res?.started ? 'success' : 'warning');
-    await load(true);
-  } catch (e) {
-    notify('重试失败：' + errorText(e), 'error');
-  } finally {
-    action.value = '';
-  }
-}
-
 function askDelete(item) {
   if (!item || action.value || deleteSubmitting.value) return
   deleteTarget.value = item;
@@ -374,7 +354,6 @@ function openMatch(item, tab) {
   searchError.value = '';
   searching.value = false;
   matchOpen.value = true;
-  if (tab === 'search') nextTick(() => runSearch());
 }
 function onMatchTabChange(tab) {
   if (tab === 'search' && matchOpen.value && !searching.value && !searchAttempted.value) {
@@ -478,6 +457,10 @@ return (_ctx, _cache) => {
   const _component_v_progress_circular = _resolveComponent("v-progress-circular");
   const _component_v_table = _resolveComponent("v-table");
   const _component_v_icon = _resolveComponent("v-icon");
+  const _component_v_list_item_title = _resolveComponent("v-list-item-title");
+  const _component_v_list_item = _resolveComponent("v-list-item");
+  const _component_v_list = _resolveComponent("v-list");
+  const _component_v_menu = _resolveComponent("v-menu");
   const _component_v_select = _resolveComponent("v-select");
   const _component_v_spacer = _resolveComponent("v-spacer");
   const _component_v_pagination = _resolveComponent("v-pagination");
@@ -489,10 +472,7 @@ return (_ctx, _cache) => {
   const _component_v_tabs = _resolveComponent("v-tabs");
   const _component_v_divider = _resolveComponent("v-divider");
   const _component_v_window_item = _resolveComponent("v-window-item");
-  const _component_v_list_item_title = _resolveComponent("v-list-item-title");
   const _component_v_list_item_subtitle = _resolveComponent("v-list-item-subtitle");
-  const _component_v_list_item = _resolveComponent("v-list-item");
-  const _component_v_list = _resolveComponent("v-list");
   const _component_v_window = _resolveComponent("v-window");
   const _component_v_card_text = _resolveComponent("v-card-text");
   const _component_v_card_actions = _resolveComponent("v-card-actions");
@@ -770,61 +750,69 @@ return (_ctx, _cache) => {
                               ]),
                               _: 2
                             }, 1032, ["color"]),
-                            (isRetryable(item))
-                              ? (_openBlock$1(), _createBlock$1(_component_v_btn, {
-                                  key: 0,
-                                  icon: "mdi-refresh",
-                                  size: "x-small",
-                                  variant: "text",
-                                  color: "warning",
-                                  disabled: Boolean(action.value) || deleteSubmitting.value,
-                                  "aria-label": `${displayTitle(item)} 重置失败状态并重试`,
-                                  title: "重置失败状态并重试",
-                                  onClick: $event => (retryRow(item))
-                                }, null, 8, ["disabled", "aria-label", "onClick"]))
-                              : _createCommentVNode("", true)
+                            _createVNode(_component_v_btn, {
+                              icon: "",
+                              variant: "text",
+                              color: "default",
+                              disabled: deleteSubmitting.value,
+                              "aria-label": `${displayTitle(item)} 的更多操作`,
+                              title: `${displayTitle(item)} 的更多操作`
+                            }, {
+                              default: _withCtx(() => [
+                                _createVNode(_component_v_icon, { icon: "mdi-dots-vertical" }),
+                                _createVNode(_component_v_menu, {
+                                  activator: "parent",
+                                  "close-on-content-click": ""
+                                }, {
+                                  default: _withCtx(() => [
+                                    _createVNode(_component_v_list, null, {
+                                      default: _withCtx(() => [
+                                        _createVNode(_component_v_list_item, {
+                                          disabled: Boolean(action.value) || deleteSubmitting.value,
+                                          onClick: $event => (openMatch(item, 'code'))
+                                        }, {
+                                          prepend: _withCtx(() => [
+                                            _createVNode(_component_v_icon, { icon: "mdi-redo-variant" })
+                                          ]),
+                                          default: _withCtx(() => [
+                                            _createVNode(_component_v_list_item_title, null, {
+                                              default: _withCtx(() => [...(_cache[25] || (_cache[25] = [
+                                                _createTextVNode("重新匹配", -1)
+                                              ]))]),
+                                              _: 1
+                                            })
+                                          ]),
+                                          _: 1
+                                        }, 8, ["disabled", "onClick"]),
+                                        _createVNode(_component_v_list_item, {
+                                          "base-color": "error",
+                                          disabled: Boolean(action.value) || deleteSubmitting.value || running.value,
+                                          onClick: $event => (askDelete(item))
+                                        }, {
+                                          prepend: _withCtx(() => [
+                                            _createVNode(_component_v_icon, { icon: "mdi-trash-can-outline" })
+                                          ]),
+                                          default: _withCtx(() => [
+                                            _createVNode(_component_v_list_item_title, null, {
+                                              default: _withCtx(() => [
+                                                _createTextVNode(_toDisplayString(running.value ? '正在巡检，完成后再删除' : '删除'), 1)
+                                              ]),
+                                              _: 1
+                                            })
+                                          ]),
+                                          _: 1
+                                        }, 8, ["disabled", "onClick"])
+                                      ]),
+                                      _: 2
+                                    }, 1024)
+                                  ]),
+                                  _: 2
+                                }, 1024)
+                              ]),
+                              _: 2
+                            }, 1032, ["disabled", "aria-label", "title"])
                           ]),
                           _createElementVNode("div", _hoisted_29, [
-                            _createVNode(_component_v_btn, {
-                              size: "small",
-                              variant: "tonal",
-                              color: "primary",
-                              "prepend-icon": "mdi-barcode-scan",
-                              disabled: Boolean(action.value) || deleteSubmitting.value,
-                              title: `${displayTitle(item)} 按番号重新匹配`,
-                              onClick: $event => (openMatch(item, 'code'))
-                            }, {
-                              default: _withCtx(() => [...(_cache[25] || (_cache[25] = [
-                                _createTextVNode("按番号重新匹配", -1)
-                              ]))]),
-                              _: 1
-                            }, 8, ["disabled", "title", "onClick"]),
-                            _createVNode(_component_v_btn, {
-                              size: "small",
-                              variant: "tonal",
-                              color: "primary",
-                              "prepend-icon": "mdi-movie-search-outline",
-                              disabled: Boolean(action.value) || deleteSubmitting.value,
-                              title: `${displayTitle(item)} 搜索后手动匹配`,
-                              onClick: $event => (openMatch(item, 'search'))
-                            }, {
-                              default: _withCtx(() => [...(_cache[26] || (_cache[26] = [
-                                _createTextVNode("搜索后手动匹配", -1)
-                              ]))]),
-                              _: 1
-                            }, 8, ["disabled", "title", "onClick"]),
-                            _createVNode(_component_v_btn, {
-                              icon: "mdi-delete-outline",
-                              size: "small",
-                              variant: "text",
-                              color: "error",
-                              disabled: Boolean(action.value) || deleteSubmitting.value || running.value,
-                              title: running.value ? '正在巡检，完成后再删除' : '删除刮削记录',
-                              "aria-label": `删除 ${displayTitle(item)} 的刮削记录`,
-                              onClick: $event => (askDelete(item))
-                            }, null, 8, ["disabled", "title", "aria-label", "onClick"])
-                          ]),
-                          _createElementVNode("div", _hoisted_30, [
                             (item.stage)
                               ? (_openBlock$1(), _createBlock$1(_component_v_chip, {
                                   key: 0,
@@ -838,12 +826,12 @@ return (_ctx, _cache) => {
                                 }, 1024))
                               : _createCommentVNode("", true),
                             (item.code)
-                              ? (_openBlock$1(), _createElementBlock("span", _hoisted_31, _toDisplayString(item.code), 1))
+                              ? (_openBlock$1(), _createElementBlock("span", _hoisted_30, _toDisplayString(item.code), 1))
                               : _createCommentVNode("", true),
                             _createElementVNode("time", {
                               datetime: fullTime(item.updated_at),
                               title: fullTime(item.updated_at)
-                            }, _toDisplayString(formatTime(item.updated_at)), 9, _hoisted_32)
+                            }, _toDisplayString(formatTime(item.updated_at)), 9, _hoisted_31)
                           ])
                         ])
                       ], 2)
@@ -855,12 +843,12 @@ return (_ctx, _cache) => {
             _: 1
           })),
     (status.value && filtered.value.length)
-      ? (_openBlock$1(), _createElementBlock("footer", _hoisted_33, [
+      ? (_openBlock$1(), _createElementBlock("footer", _hoisted_32, [
           _createVNode(_component_v_select, {
             modelValue: pageSize.value,
             "onUpdate:modelValue": _cache[4] || (_cache[4] = $event => ((pageSize).value = $event)),
             items: pageSizes,
-            class: "ra-page-size",
+            class: "ra-page-size transfer-history-pagination__size",
             variant: "solo",
             flat: "",
             rounded: "pill",
@@ -868,7 +856,7 @@ return (_ctx, _cache) => {
             "hide-details": "",
             "aria-label": "每页显示条数"
           }, null, 8, ["modelValue"]),
-          _createElementVNode("span", _hoisted_34, _toDisplayString(rangeText.value), 1),
+          _createElementVNode("span", _hoisted_33, _toDisplayString(rangeText.value), 1),
           _createVNode(_component_v_spacer),
           _createVNode(_component_v_pagination, {
             modelValue: page.value,
@@ -913,7 +901,7 @@ return (_ctx, _cache) => {
                   ]),
                   default: _withCtx(() => [
                     _createVNode(_component_v_card_title, { class: "text-subtitle-1 font-weight-bold" }, {
-                      default: _withCtx(() => [...(_cache[27] || (_cache[27] = [
+                      default: _withCtx(() => [...(_cache[26] || (_cache[26] = [
                         _createTextVNode("重新匹配刮削结果", -1)
                       ]))]),
                       _: 1
@@ -941,7 +929,7 @@ return (_ctx, _cache) => {
                       value: "code",
                       "prepend-icon": "mdi-barcode"
                     }, {
-                      default: _withCtx(() => [...(_cache[28] || (_cache[28] = [
+                      default: _withCtx(() => [...(_cache[27] || (_cache[27] = [
                         _createTextVNode("按番号重新匹配", -1)
                       ]))]),
                       _: 1
@@ -950,7 +938,7 @@ return (_ctx, _cache) => {
                       value: "search",
                       "prepend-icon": "mdi-movie-search"
                     }, {
-                      default: _withCtx(() => [...(_cache[29] || (_cache[29] = [
+                      default: _withCtx(() => [...(_cache[28] || (_cache[28] = [
                         _createTextVNode("搜索候选影片", -1)
                       ]))]),
                       _: 1
@@ -1002,7 +990,7 @@ return (_ctx, _cache) => {
                         }),
                         _createVNode(_component_v_window_item, { value: "search" }, {
                           default: _withCtx(() => [
-                            _createElementVNode("div", _hoisted_35, [
+                            _createElementVNode("div", _hoisted_34, [
                               _createVNode(_component_v_text_field, {
                                 modelValue: matchQuery.value,
                                 "onUpdate:modelValue": [
@@ -1024,21 +1012,21 @@ return (_ctx, _cache) => {
                                 "prepend-icon": "mdi-magnify",
                                 onClick: runSearch
                               }, {
-                                default: _withCtx(() => [...(_cache[30] || (_cache[30] = [
+                                default: _withCtx(() => [...(_cache[29] || (_cache[29] = [
                                   _createTextVNode("搜索", -1)
                                 ]))]),
                                 _: 1
                               }, 8, ["loading"])
                             ]),
-                            _cache[33] || (_cache[33] = _createElementVNode("div", { class: "text-caption text-medium-emphasis mt-2 mb-3" }, "先搜索 MetaTube 候选，再选择一条作为这个种子的刮削结果。", -1)),
+                            _cache[32] || (_cache[32] = _createElementVNode("div", { class: "text-caption text-medium-emphasis mt-2 mb-3" }, "先搜索 MetaTube 候选，再选择一条作为这个种子的刮削结果。", -1)),
                             (searching.value)
-                              ? (_openBlock$1(), _createElementBlock("div", _hoisted_36, [
+                              ? (_openBlock$1(), _createElementBlock("div", _hoisted_35, [
                                   _createVNode(_component_v_progress_circular, {
                                     indeterminate: "",
                                     color: "primary",
                                     size: "32"
                                   }),
-                                  _cache[31] || (_cache[31] = _createElementVNode("div", { class: "text-caption mt-2" }, "正在搜索 MetaTube…", -1))
+                                  _cache[30] || (_cache[30] = _createElementVNode("div", { class: "text-caption mt-2" }, "正在搜索 MetaTube…", -1))
                                 ]))
                               : (candidates.value.length)
                                 ? (_openBlock$1(), _createBlock$1(_component_v_list, {
@@ -1075,7 +1063,7 @@ return (_ctx, _cache) => {
                                               loading: matchSubmitting.value,
                                               onClick: $event => (chooseCandidate(c))
                                             }, {
-                                              default: _withCtx(() => [...(_cache[32] || (_cache[32] = [
+                                              default: _withCtx(() => [...(_cache[31] || (_cache[31] = [
                                                 _createTextVNode("用此结果", -1)
                                               ]))]),
                                               _: 1
@@ -1092,10 +1080,10 @@ return (_ctx, _cache) => {
                                               default: _withCtx(() => [
                                                 _createTextVNode(_toDisplayString(c.provider), 1),
                                                 (c.date)
-                                                  ? (_openBlock$1(), _createElementBlock("span", _hoisted_37, " · " + _toDisplayString(c.date), 1))
+                                                  ? (_openBlock$1(), _createElementBlock("span", _hoisted_36, " · " + _toDisplayString(c.date), 1))
                                                   : _createCommentVNode("", true),
                                                 (c.actors?.length)
-                                                  ? (_openBlock$1(), _createElementBlock("span", _hoisted_38, " · " + _toDisplayString(c.actors.slice(0, 4).join('、')), 1))
+                                                  ? (_openBlock$1(), _createElementBlock("span", _hoisted_37, " · " + _toDisplayString(c.actors.slice(0, 4).join('、')), 1))
                                                   : _createCommentVNode("", true)
                                               ]),
                                               _: 2
@@ -1108,13 +1096,13 @@ return (_ctx, _cache) => {
                                     _: 1
                                   }))
                                 : (searchAttempted.value)
-                                  ? (_openBlock$1(), _createElementBlock("div", _hoisted_39, [
+                                  ? (_openBlock$1(), _createElementBlock("div", _hoisted_38, [
                                       _createVNode(_component_v_icon, {
                                         size: "40",
                                         color: "grey-lighten-1",
                                         icon: "mdi-movie-off-outline"
                                       }),
-                                      _createElementVNode("div", _hoisted_40, _toDisplayString(searchHint.value || '没有找到候选结果'), 1)
+                                      _createElementVNode("div", _hoisted_39, _toDisplayString(searchHint.value || '没有找到候选结果'), 1)
                                     ]))
                                   : _createCommentVNode("", true)
                           ]),
@@ -1128,14 +1116,14 @@ return (_ctx, _cache) => {
                 }),
                 _createVNode(_component_v_card_actions, { class: "pa-4 pt-0" }, {
                   default: _withCtx(() => [
-                    _cache[36] || (_cache[36] = _createElementVNode("span", { class: "text-caption text-medium-emphasis" }, "成功后只更新该条目的媒体库结果", -1)),
+                    _cache[35] || (_cache[35] = _createElementVNode("span", { class: "text-caption text-medium-emphasis" }, "成功后只更新该条目的媒体库结果", -1)),
                     _createVNode(_component_v_spacer),
                     _createVNode(_component_v_btn, {
                       variant: "text",
                       disabled: matchSubmitting.value,
                       onClick: _cache[12] || (_cache[12] = $event => (matchOpen.value = false))
                     }, {
-                      default: _withCtx(() => [...(_cache[34] || (_cache[34] = [
+                      default: _withCtx(() => [...(_cache[33] || (_cache[33] = [
                         _createTextVNode("取消", -1)
                       ]))]),
                       _: 1
@@ -1148,7 +1136,7 @@ return (_ctx, _cache) => {
                           loading: matchSubmitting.value,
                           onClick: submitCode
                         }, {
-                          default: _withCtx(() => [...(_cache[35] || (_cache[35] = [
+                          default: _withCtx(() => [...(_cache[34] || (_cache[34] = [
                             _createTextVNode("开始重新匹配", -1)
                           ]))]),
                           _: 1
@@ -1197,7 +1185,7 @@ return (_ctx, _cache) => {
                   ]),
                   default: _withCtx(() => [
                     _createVNode(_component_v_card_title, { class: "text-subtitle-1 font-weight-bold" }, {
-                      default: _withCtx(() => [...(_cache[37] || (_cache[37] = [
+                      default: _withCtx(() => [...(_cache[36] || (_cache[36] = [
                         _createTextVNode("删除刮削记录", -1)
                       ]))]),
                       _: 1
@@ -1220,12 +1208,12 @@ return (_ctx, _cache) => {
                       density: "compact",
                       class: "mb-4"
                     }, {
-                      default: _withCtx(() => [...(_cache[38] || (_cache[38] = [
+                      default: _withCtx(() => [...(_cache[37] || (_cache[37] = [
                         _createTextVNode(" 删除后无法恢复。请选择是否同时删除下载源和媒体库文件；未勾选的文件会保留。 ", -1)
                       ]))]),
                       _: 1
                     }),
-                    _createElementVNode("div", _hoisted_41, [
+                    _createElementVNode("div", _hoisted_40, [
                       _createVNode(_component_v_checkbox, {
                         modelValue: deleteSource.value,
                         "onUpdate:modelValue": _cache[14] || (_cache[14] = $event => ((deleteSource).value = $event)),
@@ -1234,7 +1222,7 @@ return (_ctx, _cache) => {
                         disabled: deleteSubmitting.value,
                         color: "error"
                       }, {
-                        label: _withCtx(() => [...(_cache[39] || (_cache[39] = [
+                        label: _withCtx(() => [...(_cache[38] || (_cache[38] = [
                           _createElementVNode("span", { class: "font-weight-medium" }, "同时删除源文件", -1),
                           _createElementVNode("span", { class: "text-caption text-medium-emphasis ms-1" }, "（下载目录中的该条目）", -1)
                         ]))]),
@@ -1243,9 +1231,9 @@ return (_ctx, _cache) => {
                       _createElementVNode("div", {
                         class: "ra-delete-path",
                         title: sourcePath(deleteTarget.value)
-                      }, _toDisplayString(sourcePath(deleteTarget.value)), 9, _hoisted_42)
+                      }, _toDisplayString(sourcePath(deleteTarget.value)), 9, _hoisted_41)
                     ]),
-                    _createElementVNode("div", _hoisted_43, [
+                    _createElementVNode("div", _hoisted_42, [
                       _createVNode(_component_v_checkbox, {
                         modelValue: deleteDestination.value,
                         "onUpdate:modelValue": _cache[15] || (_cache[15] = $event => ((deleteDestination).value = $event)),
@@ -1255,8 +1243,8 @@ return (_ctx, _cache) => {
                         color: "error"
                       }, {
                         label: _withCtx(() => [
-                          _cache[40] || (_cache[40] = _createElementVNode("span", { class: "font-weight-medium" }, "同时删除媒体库文件", -1)),
-                          _createElementVNode("span", _hoisted_44, _toDisplayString(deleteTarget.value.lib_dir ? '（整个作品目录，含视频、NFO、海报）' : '（该记录暂无媒体库目录）'), 1)
+                          _cache[39] || (_cache[39] = _createElementVNode("span", { class: "font-weight-medium" }, "同时删除媒体库文件", -1)),
+                          _createElementVNode("span", _hoisted_43, _toDisplayString(deleteTarget.value.lib_dir ? '（整个作品目录，含视频、NFO、海报）' : '（该记录暂无媒体库目录）'), 1)
                         ]),
                         _: 1
                       }, 8, ["modelValue", "disabled"]),
@@ -1265,23 +1253,23 @@ return (_ctx, _cache) => {
                             key: 0,
                             class: "ra-delete-path",
                             title: deleteTarget.value.lib_dir
-                          }, _toDisplayString(deleteTarget.value.lib_dir), 9, _hoisted_45))
+                          }, _toDisplayString(deleteTarget.value.lib_dir), 9, _hoisted_44))
                         : _createCommentVNode("", true)
                     ]),
-                    _cache[41] || (_cache[41] = _createElementVNode("div", { class: "text-caption text-medium-emphasis mt-3" }, " 不勾选任何文件时只删除这条记录，下载文件与媒体库文件都会保留。 ", -1))
+                    _cache[40] || (_cache[40] = _createElementVNode("div", { class: "text-caption text-medium-emphasis mt-3" }, " 不勾选任何文件时只删除这条记录，下载文件与媒体库文件都会保留。 ", -1))
                   ]),
                   _: 1
                 }),
                 _createVNode(_component_v_card_actions, { class: "pa-4 pt-0" }, {
                   default: _withCtx(() => [
-                    _cache[43] || (_cache[43] = _createElementVNode("span", { class: "text-caption text-medium-emphasis" }, "源文件与媒体库是硬链接，删除一侧不会影响另一侧。", -1)),
+                    _cache[42] || (_cache[42] = _createElementVNode("span", { class: "text-caption text-medium-emphasis" }, "源文件与媒体库是硬链接，删除一侧不会影响另一侧。", -1)),
                     _createVNode(_component_v_spacer),
                     _createVNode(_component_v_btn, {
                       variant: "text",
                       disabled: deleteSubmitting.value,
                       onClick: _cache[16] || (_cache[16] = $event => (deleteOpen.value = false))
                     }, {
-                      default: _withCtx(() => [...(_cache[42] || (_cache[42] = [
+                      default: _withCtx(() => [...(_cache[41] || (_cache[41] = [
                         _createTextVNode("取消", -1)
                       ]))]),
                       _: 1
@@ -1325,7 +1313,7 @@ return (_ctx, _cache) => {
 }
 
 };
-const ScrapeDashboard = /*#__PURE__*/_export_sfc(_sfc_main$1, [['__scopeId',"data-v-27ff4e97"]]);
+const ScrapeDashboard = /*#__PURE__*/_export_sfc(_sfc_main$1, [['__scopeId',"data-v-97966502"]]);
 
 const {openBlock:_openBlock,createBlock:_createBlock} = await importShared('vue');
 
