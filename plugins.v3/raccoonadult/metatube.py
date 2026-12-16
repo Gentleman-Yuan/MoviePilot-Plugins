@@ -17,7 +17,7 @@ import ipaddress
 import math
 import re
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from .metatube_features import TRANSLATION_API_NAMES
@@ -235,6 +235,25 @@ def _preview_urls(value: Any) -> List[str]:
     return urls
 
 
+def _trailer_url(value: Any) -> str:
+    """Keep a playable HTTP(S) trailer URL; credentials are rejected."""
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not text or len(text) > 4096 or any(
+            ord(ch) <= 32 or ord(ch) == 127 for ch in text):
+        return ""
+    try:
+        parts = urlsplit(text)
+        if parts.scheme.lower() not in ("http", "https") \
+                or not parts.hostname or parts.username is not None \
+                or parts.password is not None:
+            return ""
+    except (TypeError, ValueError):
+        return ""
+    return text
+
+
 def _normalize_movie(item: Any, fallback_provider: str = "",
                      fallback_id: str = "") -> Dict[str, Any]:
     if not isinstance(item, dict):
@@ -285,6 +304,8 @@ def _normalize_movie(item: Any, fallback_provider: str = "",
         "label": _text(item.get("label")),
         "cover": cover,
         "previews": _preview_urls(item.get("preview_images")),
+        "trailer": (_trailer_url(item.get("preview_video_url"))
+                    or _trailer_url(item.get("preview_video_hls_url"))),
         "actors": _names(item.get("actors")),
         "tags": _names(item.get("genres")),
         "duration": duration,
@@ -349,6 +370,44 @@ def _merge_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
                 merged["metatube_score"] = record["metatube_score"]
                 break
     return merged
+
+
+def _provider_allow_list(providers: Any) -> Optional[List[str]]:
+    """Normalize a MetaTube provider allow-list while preserving priority.
+
+    ``None`` or an empty selection means no restriction, matching the
+    official plugin when the provider filter is off or has no entries.
+    """
+    if providers is None:
+        return []
+    values = providers.split(",") if isinstance(providers, str) else providers
+    if not isinstance(values, (list, tuple)):
+        raise MetatubeProtocolError()
+    output: List[str] = []
+    seen = set()
+    for value in values:
+        name = _identifier(value)
+        if not name or len(name) > 128:
+            raise MetatubeProtocolError()
+        key = name.casefold()
+        if key not in seen:
+            seen.add(key)
+            output.append(name)
+    return output
+
+
+def _provider_rank(providers: Any) -> Dict[str, int]:
+    allowed = _provider_allow_list(providers)
+    return {name.casefold(): index for index, name in enumerate(allowed)}
+
+
+def _filter_provider_order(rows: List[Tuple[str, str]], providers: Any) -> List[Tuple[str, str]]:
+    """Filter and stably order ``(provider, id)`` rows by priority list."""
+    allowed = _provider_rank(providers)
+    if not allowed:
+        return list(rows)
+    selected = [row for row in rows if row[0].casefold() in allowed]
+    return sorted(selected, key=lambda row: allowed[row[0].casefold()])
 
 
 class MetatubeClient:
@@ -571,7 +630,8 @@ class MetatubeClient:
         return translated.strip()
 
     def fetch_primary_image(self, provider: str, movie_id: str, *,
-                            badge: str = "", quality: int = 90) -> bytes:
+                            badge: str = "", quality: int = 90,
+                            ratio: float = -1.0) -> bytes:
         """Fetch MetaTube's processed primary image, optionally with a badge."""
         provider_text = _identifier(provider)
         id_text = _identifier(movie_id)
@@ -582,15 +642,23 @@ class MetatubeClient:
         if not isinstance(badge, str):
             raise MetatubeProtocolError()
         badge_text = badge.strip()
-        if len(badge_text) > 1024 or any(
+        if len(badge_text) > 2048 or any(
                 ord(ch) < 32 for ch in badge_text):
             raise MetatubeProtocolError()
         try:
-            quality_value = max(1, min(int(quality), 100))
+            quality_value = max(0, min(int(quality), 100))
         except (TypeError, ValueError):
             raise MetatubeProtocolError() from None
+        try:
+            ratio_value = float(ratio)
+        except (TypeError, ValueError):
+            raise MetatubeProtocolError() from None
+        # Match the official plugin/server: any finite non-zero ratio is
+        # valid, and negative values mean the server default.
+        if not math.isfinite(ratio_value) or ratio_value == 0:
+            ratio_value = -1.0
         params: Dict[str, str] = {
-            "ratio": "-1", "pos": "-1", "auto": "false",
+            "ratio": format(ratio_value, "g"), "pos": "-1", "auto": "false",
             "quality": str(quality_value),
         }
         if badge_text:
@@ -599,7 +667,7 @@ class MetatubeClient:
             + quote(id_text, safe="")
         return self._get_binary(path, params)
 
-    def lookup(self, code: str) -> MetatubeOutcome:
+    def lookup(self, code: str, *, providers: Optional[List[str]] = None) -> MetatubeOutcome:
         """Search all configured providers, verify the code, then fetch details.
 
         Search results are fuzzy. Only candidates whose own ``number`` or
@@ -628,6 +696,7 @@ class MetatubeClient:
             if identity not in seen:
                 seen.add(identity)
                 candidates.append(identity)
+        candidates = _filter_provider_order(candidates, providers)
         if not candidates:
             return MetatubeOutcome(MetatubeOutcomeKind.NOT_FOUND)
 
@@ -659,7 +728,8 @@ class MetatubeClient:
         return MetatubeOutcome(MetatubeOutcomeKind.FOUND,
                                _merge_records(records))
 
-    def search(self, query: str, limit: int = 12) -> List[Dict[str, Any]]:
+    def search(self, query: str, limit: int = 12, *,
+               providers: Optional[List[str]] = None) -> List[Dict[str, Any]]:
         """List candidate movies for the manual-match picker.
 
         Search results are intentionally kept small and sanitized.  They
@@ -679,13 +749,15 @@ class MetatubeClient:
             data = self._get("/v1/movies/search", {"q": text}, list)
         except _MetatubeNotFoundError:
             return []
+        ordered = _filter_provider_order([
+            (_identifier(item.get("provider")), _identifier(item.get("id")), item)
+            for item in data if isinstance(item, dict)
+        ], providers)
+        order_rank = _provider_rank(providers)
+        ordered.sort(key=lambda row: order_rank.get(row[0].casefold(), len(order_rank)))
         results: List[Dict[str, Any]] = []
         seen = set()
-        for item in data:
-            if not isinstance(item, dict):
-                raise MetatubeProtocolError()
-            provider = _identifier(item.get("provider"))
-            movie_id = _identifier(item.get("id"))
+        for provider, movie_id, item in ordered:
             title = _text(item.get("title"))
             if not provider or not movie_id or not title:
                 continue
@@ -713,6 +785,35 @@ class MetatubeClient:
             if len(results) >= size:
                 break
         return results
+
+    def search_provider(self, query: str, provider: str,
+                        fallback: bool = False) -> List[Dict[str, Any]]:
+        """Search one explicit provider, used by the AVBASE actor-name lookup."""
+        if not isinstance(query, str) or not isinstance(provider, str):
+            raise MetatubeProtocolError()
+        text = query.strip()
+        provider_text = _identifier(provider)
+        if not text or len(text) > 200 or any(ord(ch) < 32 for ch in text) \
+                or not provider_text:
+            raise MetatubeProtocolError()
+        try:
+            data = self._get("/v1/movies/search", {
+                "q": text, "provider": provider_text,
+                "fallback": "true" if fallback else "false",
+            }, list)
+        except _MetatubeNotFoundError:
+            return []
+        records: List[Dict[str, Any]] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            try:
+                records.append(_normalize_movie(item, provider_text, text))
+            except MetatubeProtocolError:
+                continue
+            if len(records) >= 8:
+                break
+        return records
 
     def lookup_identity(self, provider: str, movie_id: str) -> MetatubeOutcome:
         """Fetch the detail record selected by a human from search results."""

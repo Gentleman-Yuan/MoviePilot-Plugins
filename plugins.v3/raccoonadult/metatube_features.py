@@ -2,10 +2,12 @@
 """MetaTube optional metadata features shared by the plugin and engine.
 
 The behavior mirrors the relevant MetaTube Jellyfin/Emby plugin options:
-score, Chinese-subtitle badge, name/tagline templates and online translation.
+collections, directors, ratings, trailers, real actor names, badges, image
+options, provider filter, templates, online translation and substitutions.
 This module is pure (no network or host imports) so the rules are directly
 unit-testable.
 """
+from difflib import SequenceMatcher
 import math
 import os
 import re
@@ -28,14 +30,24 @@ TRANSLATION_API_NAMES = {
 }
 
 DEFAULT_FEATURES = {
-    "enable_ratings": False,
+    # Match the official MetaTube Emby plugin defaults.  MoviePilot writes
+    # the NFO <set> element from series when collections are enabled.
+    "enable_collections": False,
+    "enable_directors": True,
+    "enable_ratings": True,
+    "enable_trailers": False,
+    "enable_real_actor_names": False,
     "enable_badges": False,
     "badge_url": DEFAULT_BADGE_URL,
+    "primary_image_ratio": -1.0,
+    "default_image_quality": 90,
+    "enable_movie_provider_filter": False,
+    "movie_provider_filter": "",
     "enable_template": False,
     "name_template": DEFAULT_NAME_TEMPLATE,
     "tagline_template": DEFAULT_TAGLINE_TEMPLATE,
     "translation_mode": "disabled",
-    "translation_engine": "googlefree",
+    "translation_engine": "baidu",
     "translation_baidu_app_id": "",
     "translation_baidu_app_key": "",
     "translation_google_api_key": "",
@@ -45,6 +57,12 @@ DEFAULT_FEATURES = {
     "translation_openai_api_key": "",
     "translation_openai_api_url": "",
     "translation_openai_model": "",
+    "enable_title_substitution": False,
+    "title_substitution_table": "",
+    "enable_actor_substitution": False,
+    "actor_substitution_table": "",
+    "enable_genre_substitution": False,
+    "genre_substitution_table": "",
 }
 
 _TOKEN_RE = re.compile(r"\{([a-z_]+)\}")
@@ -72,20 +90,61 @@ def _normalize_engine(value: Any) -> str:
         "deepl": "deepl",
         "openai": "openai",
     }
-    return aliases.get(compact, "googlefree")
+    return aliases.get(compact, "baidu")
 
 
 def normalize_features(config: Any) -> Dict[str, Any]:
     """Return validated feature settings; unknown/missing values are safe."""
     cfg = config if isinstance(config, dict) else {}
+
+    def flag(key: str, default: bool = False) -> bool:
+        value = cfg.get(key, default)
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on", "enabled")
+        return bool(value)
+
     mode = _text(cfg.get("translation_mode"), 32).lower()
     if mode not in TRANSLATION_MODES:
         mode = "disabled"
+    ratio = -1.0
+    try:
+        candidate = float(cfg.get("primary_image_ratio", -1.0))
+        # The official plugin accepts any finite aspect ratio; every
+        # negative value means "use the server default".  Zero cannot
+        # produce a valid crop, so keep the safe default for it.
+        if math.isfinite(candidate) and candidate != 0:
+            ratio = candidate
+    except (TypeError, ValueError):
+        pass
+    try:
+        quality = int(cfg.get("default_image_quality", 90))
+    except (TypeError, ValueError):
+        quality = 90
+    quality = max(0, min(quality, 100))
+    providers = []
+    seen_providers = set()
+    for part in _text(cfg.get("movie_provider_filter"), 4096).split(","):
+        name = part.strip()
+        if not name or len(name) > 128:
+            continue
+        key = name.casefold()
+        if key in seen_providers:
+            continue
+        seen_providers.add(key)
+        providers.append(name)
     return {
-        "enable_ratings": bool(cfg.get("enable_ratings")),
-        "enable_badges": bool(cfg.get("enable_badges")),
+        "enable_collections": flag("enable_collections", DEFAULT_FEATURES["enable_collections"]),
+        "enable_directors": flag("enable_directors", DEFAULT_FEATURES["enable_directors"]),
+        "enable_ratings": flag("enable_ratings", DEFAULT_FEATURES["enable_ratings"]),
+        "enable_trailers": flag("enable_trailers", DEFAULT_FEATURES["enable_trailers"]),
+        "enable_real_actor_names": flag("enable_real_actor_names", DEFAULT_FEATURES["enable_real_actor_names"]),
+        "enable_badges": flag("enable_badges", DEFAULT_FEATURES["enable_badges"]),
         "badge_url": _text(cfg.get("badge_url"), 2048) or DEFAULT_BADGE_URL,
-        "enable_template": bool(cfg.get("enable_template")),
+        "primary_image_ratio": ratio,
+        "default_image_quality": quality,
+        "enable_movie_provider_filter": flag("enable_movie_provider_filter"),
+        "movie_provider_filter": ",".join(providers),
+        "enable_template": flag("enable_template"),
         "name_template": _text(cfg.get("name_template"), 300) or DEFAULT_NAME_TEMPLATE,
         "tagline_template": _text(cfg.get("tagline_template"), 300) or DEFAULT_TAGLINE_TEMPLATE,
         "translation_mode": mode,
@@ -99,7 +158,46 @@ def normalize_features(config: Any) -> Dict[str, Any]:
         "translation_openai_api_key": _text(cfg.get("translation_openai_api_key")),
         "translation_openai_api_url": _text(cfg.get("translation_openai_api_url")),
         "translation_openai_model": _text(cfg.get("translation_openai_model"), 200),
+        "enable_title_substitution": flag("enable_title_substitution"),
+        "title_substitution_table": _text(cfg.get("title_substitution_table"), 20000),
+        "enable_actor_substitution": flag("enable_actor_substitution"),
+        "actor_substitution_table": _text(cfg.get("actor_substitution_table"), 20000),
+        "enable_genre_substitution": flag("enable_genre_substitution"),
+        "genre_substitution_table": _text(cfg.get("genre_substitution_table"), 20000),
     }
+
+
+def parse_substitutions(table: Any) -> list:
+    """Parse official one-record-per-line ``source=target`` tables.
+
+    The first ``=`` separates the two sides; a blank target removes the
+    source substring, as documented by MetaTube's substitution settings.
+    """
+    pairs = []
+    for line in _text(table, 20000).splitlines():
+        if "=" not in line:
+            continue
+        source, target = line.split("=", 1)
+        source = source.strip()
+        if source:
+            pairs.append((source, target.strip()))
+    return pairs
+
+
+def apply_substitutions(text: Any, table: Any) -> str:
+    """Apply one literal substitution table in file order."""
+    value = str(text or "")
+    for source, target in parse_substitutions(table):
+        value = value.replace(source, target)
+    return value.strip()
+
+
+def provider_filter(config: Any) -> list:
+    """Return the enabled provider allow-list in configured priority order."""
+    cfg = normalize_features(config)
+    if not cfg["enable_movie_provider_filter"]:
+        return []
+    return [part for part in cfg["movie_provider_filter"].split(",") if part]
 
 
 def translation_setup_problem(config: Any) -> str:
@@ -121,6 +219,25 @@ def translation_setup_problem(config: Any) -> str:
         if not cfg["translation_openai_api_key"]:
             return "已启用 MetaTube 翻译，请填写 OpenAI 翻译 API Key"
     return ""
+
+
+def feature_setup_problems(config: Any) -> list:
+    """Validate switches whose empty companion value would make them no-ops."""
+    cfg = normalize_features(config)
+    problems = []
+    translation_problem = translation_setup_problem(cfg)
+    if translation_problem:
+        problems.append(translation_problem)
+    if cfg["enable_movie_provider_filter"] and not provider_filter(cfg):
+        problems.append("已启用提供方过滤，请填写至少一个提供方名称（例如 JavBus、FC2）")
+    for enabled_key, table_key, label in (
+        ("enable_title_substitution", "title_substitution_table", "标题替换"),
+        ("enable_actor_substitution", "actor_substitution_table", "演员替换"),
+        ("enable_genre_substitution", "genre_substitution_table", "类型替换"),
+    ):
+        if cfg[enabled_key] and not parse_substitutions(cfg[table_key]):
+            problems.append(f"已启用{label}，请至少填写一条「原文=替换」规则（目标留空表示删除）")
+    return problems
 
 
 def translation_engine_options(config: Any) -> Dict[str, str]:
@@ -214,6 +331,36 @@ def render_template(template: Any, values: Mapping[str, str]) -> str:
         return str(values[key]) if key in values else match.group(0)
 
     return _TOKEN_RE.sub(replace, template).strip()
+
+
+def title_similarity(source: Mapping[str, Any],
+                     target: Mapping[str, Any]) -> float:
+    """Official AVBASE real-name title similarity.
+
+    Mirrors ``MovieProvider.CalculateTitleSimilarity``: lower-case and strip
+    only whitespace/brackets, then ``1 - Levenshtein / average_length``,
+    clamped to 0..1.  MetaTube's normalized rows use ``metatube_number``.
+    """
+    noise = re.compile(r"[\s\[\]\(\)【】（）]")
+
+    def normalise(item: Mapping[str, Any]) -> str:
+        number = item.get("number") or item.get("metatube_number") or ""
+        value = str(number) + str(item.get("title") or "")
+        return noise.sub("", value.casefold()).strip()
+
+    left, right = normalise(source), normalise(target)
+    if not left or not right:
+        return 0.0
+    previous = list(range(len(right) + 1))
+    for i, lch in enumerate(left, 1):
+        current = [i]
+        for j, rch in enumerate(right, 1):
+            current.append(min(current[-1] + 1,
+                               previous[j] + 1,
+                               previous[j - 1] + (lch != rch)))
+        previous = current
+    average = (len(left) + len(right)) / 2.0
+    return max(0.0, min(1.0, 1.0 - previous[-1] / average))
 
 
 def _has_embedded_chinese_subtitle(stem: str) -> bool:

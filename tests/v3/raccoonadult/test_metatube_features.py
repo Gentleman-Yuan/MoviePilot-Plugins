@@ -19,13 +19,19 @@ from raccoonadult.engine import ScrapeEngine, normalize_config
 
 
 class FeatureNormalizationTest(unittest.TestCase):
-    def test_defaults_are_off_and_safe(self):
+    def test_defaults_match_official_metatube_and_are_safe(self):
         cfg = feat.normalize_features({})
-        self.assertFalse(cfg["enable_ratings"])
+        # Official defaults: collections off, directors/ratings on,
+        # badges/templates off, translation disabled with Baidu selected.
+        self.assertFalse(cfg["enable_collections"])
+        self.assertFalse(cfg["enable_trailers"])
+        self.assertFalse(cfg["enable_real_actor_names"])
+        self.assertTrue(cfg["enable_directors"])
+        self.assertTrue(cfg["enable_ratings"])
         self.assertFalse(cfg["enable_badges"])
         self.assertFalse(cfg["enable_template"])
         self.assertEqual(cfg["translation_mode"], "disabled")
-        self.assertEqual(cfg["translation_engine"], "googlefree")
+        self.assertEqual(cfg["translation_engine"], "baidu")
         self.assertEqual(cfg["badge_url"], "zimu.png")
         self.assertEqual(cfg["name_template"], "{number} {title}")
         self.assertEqual(cfg["tagline_template"], "配信開始日 {date}")
@@ -165,13 +171,16 @@ class PrepareMetaTest(unittest.TestCase):
         }
 
     def test_disabled_features_keep_existing_metadata(self):
-        engine = self._engine()
+        engine = self._engine(enable_ratings=False, enable_directors=False)
         entry = types.SimpleNamespace(files=("C:/dl/DASS-968-C.mp4",))
         meta = self._meta()
         out = engine._prepare_meta(meta, entry, "DASS-968")
-        self.assertEqual(out["title"], "Original")
+        # Official MetaTube still renders its default templates when the
+        # custom-template switch is off; optional enrichments stay off.
+        self.assertEqual(out["title"], "DASS-968 Original")
+        self.assertEqual(out["original_title"], "Original")
         self.assertEqual(out["plot"], "Plot text")
-        self.assertNotIn("tagline", out)
+        self.assertEqual(out["tagline"], "配信開始日 2026-05-21")
         self.assertNotIn("metatube_rating", out)
         self.assertEqual(out["tags"], ["剧情"])
 
@@ -233,11 +242,11 @@ class PrepareMetaTest(unittest.TestCase):
         engine = self._engine(enable_ratings=True)
         out = engine._prepare_meta(self._meta(), types.SimpleNamespace(files=("/dl/DASS-968-C.mp4",)), "DASS-968")
         self.assertEqual(out["metatube_rating"], 8.4)
-        self.assertEqual(out["title"], "Original")
+        self.assertEqual(out["title"], "DASS-968 Original")
+        self.assertEqual(out["tagline"], "配信開始日 2026-05-21")
         self.assertNotIn("中文字幕", out["tags"])
-        self.assertNotIn("tagline", out)
 
-        engine = self._engine(enable_badges=True, badge_url="uc.png")
+        engine = self._engine(enable_badges=True, enable_ratings=False, badge_url="uc.png")
         out = engine._prepare_meta(self._meta(), types.SimpleNamespace(files=("/dl/DASS-968-C.mp4",)), "DASS-968")
         self.assertIn("中文字幕", out["tags"])
         self.assertNotIn("metatube_rating", out)

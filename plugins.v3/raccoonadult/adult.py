@@ -928,6 +928,9 @@ def _serialize_nfo_doc(meta, code, actor_thumbs, root, episode=None):
     if plot:
         parts.append(f"<plot>{_xml_safe(plot)}</plot>")
         parts.append(f"<outline>{_xml_safe(plot)}</outline>")
+    trailer = str(meta.get("trailer") or "").strip()
+    if trailer:
+        parts.append(f"<trailer>{_xml_safe(trailer)}</trailer>")
     # Validate the date before it reaches the NFO (review S-7): this
     # function is the last gate before disk, and upstream fields come
     # from three external parsers. Anything that is not a real
@@ -948,6 +951,20 @@ def _serialize_nfo_doc(meta, code, actor_thumbs, root, episode=None):
     for key, tag in (("maker", "studio"), ("series", "set")):
         if meta.get(key):
             parts.append(f"<{tag}>{_xml_safe(meta[key])}</{tag}>")
+    # MetaTube has one director string, while other providers can encode a
+    # list after normalization.  Emit one Kodi/Emby-compatible <director>
+    # per distinct non-empty name.  The feature switch is applied by the
+    # engine before this serializer runs.
+    raw_directors = meta.get("director")
+    if isinstance(raw_directors, str):
+        raw_directors = [raw_directors]
+    if isinstance(raw_directors, (list, tuple)):
+        seen_directors = set()
+        for item in raw_directors:
+            director = str(item or "").strip()
+            if director and director not in seen_directors:
+                seen_directors.add(director)
+                parts.append(f"<director>{_xml_safe(director)}</director>")
     rating_value = None
     rating_source = ""
     raw_metatube_rating = meta.get("metatube_rating")

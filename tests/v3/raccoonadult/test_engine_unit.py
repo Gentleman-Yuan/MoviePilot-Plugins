@@ -147,7 +147,7 @@ class EngineCase(unittest.TestCase):
     def test_status_explains_disabled_binding_and_missing_url(self):
         self.config["bindings"][0]["enabled"] = False
         status = self.engine(FakeClient([FOUND])).status()
-        self.assertEqual(status["version"], "0.2.29")
+        self.assertEqual(status["version"], "0.3.0")
         self.assertFalse(status["configured"])
         self.assertEqual(status["bindings"], [])
         self.assertIn("尚未配置有效的下载目录与媒体库绑定", status["problems"])
@@ -276,7 +276,7 @@ class EngineCase(unittest.TestCase):
             status = engine.status()
             self.assertEqual(status["counts"], {"done": 1})
             self.assertEqual(status["items"][0]["poster"], "cover")
-            self.assertEqual(status["items"][0]["title"], "示例作品")
+            self.assertEqual(status["items"][0]["title"], "SSIS-001 示例作品")
 
             second = engine.run_once()
             self.assertEqual(second["processed"], 0)

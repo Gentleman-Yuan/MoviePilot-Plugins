@@ -883,6 +883,20 @@ class MetaTubeEnhancementClientTest(unittest.TestCase):
         self.assertEqual(result, raw)
         self.assertNotIn("badge", req.calls[0][2]["params"])
 
+        # Official image options are not artificially limited to +/-1000 or
+        # a 1024-character badge URL; zero still falls back to the default.
+        long_badge = "https://badge.example/" + "a" * 1500
+        req = QueueRequester(FakeResponse(raw=raw, headers={"Content-Type": "image/png"}))
+        result = make_client(req).fetch_primary_image(
+            "JavBus", "abc", badge=long_badge, ratio=2000, quality=80)
+        self.assertEqual(result, raw)
+        self.assertEqual(req.calls[0][2]["params"]["badge"], long_badge)
+        self.assertEqual(req.calls[0][2]["params"]["ratio"], "2000")
+        self.assertEqual(req.calls[0][2]["params"]["quality"], "80")
+        req = QueueRequester(FakeResponse(raw=raw, headers={"Content-Type": "image/png"}))
+        make_client(req).fetch_primary_image("JavBus", "abc", ratio=0, quality=80)
+        self.assertEqual(req.calls[0][2]["params"]["ratio"], "-1")
+
         for responder in (
             FakeResponse(raw=raw, headers={"Content-Type": "text/html"}),
             FakeResponse(raw=b"", headers={"Content-Type": "image/jpeg"}),

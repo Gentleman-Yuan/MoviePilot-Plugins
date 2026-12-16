@@ -1,15 +1,17 @@
 # -*- coding: utf-8 -*-
-"""MetaTube-only organize/scrape engine for RaccoonAdult 0.2.
+"""Organize/scrape engine for RaccoonAdult 0.3.
 
 The download tree is never renamed or deleted.  Files are hard-linked into a
 library folder, then NFO and artwork are delivered through ``artwork``.
-MetaTube is the only metadata/artwork network source in this module.
+Metadata may come from JavDB, MetaTube and ThePornDB; each source is
+optional and a miss/error falls through to the next enabled source.
 """
 import copy
 import hashlib
 import json
 import logging
 import os
+import re
 import stat
 import threading
 import time
@@ -17,16 +19,23 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from . import artwork
+from .adult import adult_category_of, western_parse_name
 from .bindings import (Binding, BindingSet, compile_bindings, effective_specs,
                        raw_specs)
+from .javdb import (JavDBClient, JavDBAuthError, JavDBError,
+                    JavDBNetworkError, JavDBOutcomeKind, JavDBRateLimitError)
 from .mediaprofile import normalize_profile
-from .metatube import (MetatubeAuthError, MetatubeClient, MetatubeNetworkError,
+from .metatube import (MetatubeAuthError, MetatubeClient, MetatubeError,
+                       MetatubeNetworkError,
                        MetatubeOutcomeKind, MetatubeProtocolError,
                        MetatubeRateLimitError, normalize_base_url)
 from .metatube_features import (has_chinese_subtitles, normalize_features,
+                                apply_substitutions, feature_setup_problems,
+                                provider_filter,
                                 render_template, score_to_rating,
-                                template_values, translation_engine_options,
-                                translation_setup_problem)
+                                template_values, title_similarity,
+                                translation_engine_options,
+                                DEFAULT_NAME_TEMPLATE, DEFAULT_TAGLINE_TEMPLATE)
 from .naming import (IGNORED_EXTS, SUBTITLE_EXTS, VIDEO_EXTS, adult_code_conflict,
                      adult_code_of, episode_assignments, episode_stem_name,
                      entry_code)
@@ -34,6 +43,9 @@ from .safety import (SafetyError, is_within, remove_path,
                      validate_directory_pair, validate_path,
                      verify_written_file)
 from .store import StateStore
+from .theporndb import (TpdbAuthError, TpdbClient, TpdbError,
+                        TpdbNetworkError, TpdbOutcomeKind, TpdbProtocolError,
+                        TpdbRateLimitError)
 
 
 class EngineError(Exception):
@@ -82,6 +94,10 @@ def _provider_list(meta: Dict[str, Any]) -> List[str]:
     single = meta.get("metatube_provider")
     if not result and isinstance(single, str) and single.strip():
         result.append(single.strip())
+    source = str(meta.get("source") or "").strip().lower()
+    names = {"javdb": "JavDB", "metatube": "MetaTube", "theporndb": "ThePornDB"}
+    if not result and source in names:
+        result.append(names[source])
     return result
 
 
@@ -113,7 +129,21 @@ def normalize_config(config: Any, directories: Iterable[Dict[str, Any]] = ()) ->
             continue
         dirs.append({"key": name or dl, "name": name, "download_path": dl,
                      "library_path": lib, "media_type": str(item.get("media_type") or "")})
-    raw_url = str(cfg.get("metatube_url") or "").strip()
+    def migrated(key: str, legacy_key: str) -> Any:
+        return cfg[key] if key in cfg else cfg.get(legacy_key)
+
+    legacy_accounts = cfg.get("adult_javdb_accounts")
+    legacy_account = next(
+        (row for row in legacy_accounts
+         if isinstance(row, dict) and str(row.get("username") or "").strip()),
+        {}) if isinstance(legacy_accounts, list) else {}
+    javdb_user = str(migrated("javdb_username", "adult_javdb_user")
+                     or legacy_account.get("username") or "").strip()
+    javdb_password = str(migrated("javdb_password", "adult_javdb_password")
+                         or legacy_account.get("password") or "")
+    javdb_token = str(migrated("javdb_token", "adult_javdb_token") or "").strip()
+    tpdb_token = str(migrated("tpdb_token", "adult_tpdb_token") or "").strip()
+    raw_url = str(migrated("metatube_url", "adult_metatube_url") or "").strip()
     url = ""
     url_error = ""
     if raw_url:
@@ -123,6 +153,12 @@ def normalize_config(config: Any, directories: Iterable[Dict[str, Any]] = ()) ->
             url_error = "MetaTube 地址无效：只填写服务根地址（可带 /v1，不含账号、查询串或其他路径）"
     raw_interval = cfg.get("scan_interval")
     raw_batch = cfg.get("run_limit")
+
+    def flag(key: str, default: bool = False) -> bool:
+        value = cfg.get(key, default)
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on", "enabled")
+        return bool(value)
     try:
         interval = int(5 if raw_interval in (None, "") else raw_interval)
     except (TypeError, ValueError):
@@ -132,9 +168,22 @@ def normalize_config(config: Any, directories: Iterable[Dict[str, Any]] = ()) ->
     except (TypeError, ValueError):
         batch = 5
     result = {
-        "enabled": bool(cfg.get("enabled")),
+        "enabled": flag("enabled"),
+        # MetaTube used to be the only source.  Preserve it for older
+        # saved configurations that have no explicit source switch, while
+        # still honouring an explicit false from the new settings dialog.
+        "metatube_enabled": flag("metatube_enabled", True),
         "metatube_url": url,
-        "metatube_token": str(cfg.get("metatube_token") or "").strip(),
+        "metatube_token": str(migrated(
+            "metatube_token", "adult_metatube_token") or "").strip(),
+        "javdb_enabled": (flag("javdb_enabled") if "javdb_enabled" in cfg
+                          else bool(javdb_token or (javdb_user and javdb_password))),
+        "javdb_username": javdb_user,
+        "javdb_password": javdb_password,
+        "javdb_token": javdb_token,
+        "tpdb_enabled": (flag("tpdb_enabled") if "tpdb_enabled" in cfg
+                         else bool(tpdb_token)),
+        "tpdb_token": tpdb_token,
         "url_error": url_error,
         "bindings": effective_specs(cfg, dirs),
         "directories": dirs,
@@ -357,7 +406,9 @@ class ScrapeEngine:
                  sleeper: Callable[[float], None] = time.sleep,
                  tool_runner: Optional[Callable[..., Any]] = None,
                  client_factory: Optional[Callable[..., Any]] = None,
-                 version: str = "0.2.29") -> None:
+                 version: str = "0.3.0",
+                 javdb_factory: Optional[Callable[..., Any]] = None,
+                 tpdb_factory: Optional[Callable[..., Any]] = None) -> None:
         self.config = normalize_config(config, directories)
         self.version = version
         self.store = StateStore(state_path)
@@ -368,6 +419,9 @@ class ScrapeEngine:
         self.tool_runner = tool_runner
         self._client_factory = client_factory or (lambda url, token: MetatubeClient(
             url, self.requester, token, clock=self.clock, sleeper=self.sleeper))
+        self._javdb_factory = javdb_factory
+        self._tpdb_factory = tpdb_factory
+        self._clients: Dict[str, Any] = {}
         self._active = threading.Lock()
         self._start_lock = threading.Lock()
         self._stop = threading.Event()
@@ -422,11 +476,17 @@ class ScrapeEngine:
             return {"success": False, "items": [], "message": "请至少输入 2 个字符的番号或标题"}
         if len(text) > 200:
             return {"success": False, "items": [], "message": "搜索内容不能超过 200 个字符"}
+        if not self.config.get("metatube_enabled"):
+            return {"success": False, "items": [],
+                    "message": "未启用 MetaTube 刮削源"}
         if self.config.get("url_error") or not self.config.get("metatube_url"):
             return {"success": False, "items": [],
                     "message": self.config.get("url_error") or "尚未配置 MetaTube 服务地址"}
         try:
-            items = self._client_for_config().search(text, limit=limit)
+            providers = provider_filter(self.config)
+            client = self._client_for_config()
+            items = (client.search(text, limit=limit, providers=providers)
+                     if providers else client.search(text, limit=limit))
         except MetatubeAuthError:
             message = "MetaTube 令牌被拒绝"
         except MetatubeRateLimitError:
@@ -540,33 +600,54 @@ class ScrapeEngine:
             self._manual_row_failure(key, "读取下载条目", str(exc), code)
             return
         attempts = int(row.get("attempts") or 0) + 1
-        try:
-            client = self._client_for_config()
-            if provider:
-                outcome = client.lookup_identity(provider, movie_id)
-            else:
-                outcome = client.lookup(code)
-        except (MetatubeAuthError, MetatubeRateLimitError) as exc:
-            reason = ("MetaTube 令牌被拒绝" if isinstance(exc, MetatubeAuthError)
-                      else "MetaTube 限流，稍后重试")
-            self._fail(entry, "查询 MetaTube", reason, attempts, code=code,
-                       manifest=manifest)
-            return
-        except (MetatubeNetworkError, MetatubeProtocolError) as exc:
-            reason = ("MetaTube 网络或服务异常" if isinstance(exc, MetatubeNetworkError)
-                      else "MetaTube 返回了无法识别的数据")
-            self._fail(entry, "查询 MetaTube", reason, attempts, code=code,
-                       manifest=manifest)
-            return
-        except Exception as exc:
-            self._fail(entry, "查询 MetaTube", f"查询异常（{type(exc).__name__}）",
-                       attempts, code=code, manifest=manifest)
-            return
-        if outcome.kind is MetatubeOutcomeKind.NOT_FOUND:
-            self._fail(entry, "手动匹配", "MetaTube 未找到所选番号或来源的详情",
-                       attempts, code=code, manifest=manifest)
-            return
-        meta = outcome.metadata
+        meta = None
+        if provider:
+            if not self._source_ready("metatube"):
+                self._fail(entry, "查询 MetaTube", "未启用或未配置 MetaTube 刮削源",
+                           attempts, code=code, manifest=manifest)
+                return
+            try:
+                outcome = self._client_for_config().lookup_identity(provider, movie_id)
+            except (MetatubeAuthError, MetatubeRateLimitError) as exc:
+                reason = ("MetaTube 令牌被拒绝" if isinstance(exc, MetatubeAuthError)
+                          else "MetaTube 限流，稍后重试")
+                self._fail(entry, "查询 MetaTube", reason, attempts, code=code,
+                           manifest=manifest)
+                return
+            except (MetatubeNetworkError, MetatubeProtocolError) as exc:
+                reason = ("MetaTube 网络或服务异常" if isinstance(exc, MetatubeNetworkError)
+                          else "MetaTube 返回了无法识别的数据")
+                self._fail(entry, "查询 MetaTube", reason, attempts, code=code,
+                           manifest=manifest)
+                return
+            except Exception as exc:
+                self._fail(entry, "查询 MetaTube", f"手动匹配查询异常（{type(exc).__name__}）",
+                           attempts, code=code, manifest=manifest)
+                return
+            if outcome.kind is MetatubeOutcomeKind.NOT_FOUND:
+                self._fail(entry, "手动匹配", "MetaTube 未找到所选番号或来源的详情",
+                           attempts, code=code, manifest=manifest)
+                return
+            meta = outcome.metadata
+        else:
+            try:
+                meta, source, lookup_error = self._lookup_code(code)
+            except (MetatubeAuthError, MetatubeRateLimitError) as exc:
+                reason = ("MetaTube 令牌被拒绝" if isinstance(exc, MetatubeAuthError)
+                          else "MetaTube 限流，稍后重试")
+                self._fail(entry, "查询 MetaTube", reason, attempts, code=code,
+                           manifest=manifest)
+                return
+            except Exception as exc:
+                self._fail(entry, "查询刮削源", f"手动匹配查询异常（{type(exc).__name__}）",
+                           attempts, code=code, manifest=manifest)
+                return
+            if meta is None:
+                stage = ("查询 " + {"metatube": "MetaTube", "javdb": "JavDB",
+                                     "tpdb": "ThePornDB"}.get(source, "刮削源"))
+                self._fail(entry, "手动匹配", lookup_error, attempts, code=code,
+                           manifest=manifest)
+                return
         if not isinstance(meta, dict) or not meta.get("title"):
             self._fail(entry, "手动匹配", "MetaTube 返回结果缺少标题", attempts,
                        code=code, manifest=manifest)
@@ -616,7 +697,47 @@ class ScrapeEngine:
         """Apply optional MetaTube capabilities before NFO/artwork delivery."""
         out = copy.deepcopy(dict(meta or {}))
         features = normalize_features(self.config)
+        # These switches belong to the MetaTube provider.  JavDB and TPDB
+        # keep the metadata as returned by their own scrapers rather than
+        # being translated, retitled or purged by MetaTube-only options.
+        if str(out.get("source") or "") != "metatube":
+            return out
         original_title = str(out.get("original_title") or "").strip()
+        raw_title = str(out.get("title") or "").strip()
+        if features["enable_real_actor_names"]:
+            real_names = self._real_actor_names(out)
+            if real_names:
+                out["actors"] = real_names
+        if features["enable_title_substitution"] and raw_title:
+            replaced_title = apply_substitutions(
+                raw_title, features["title_substitution_table"]) or raw_title
+            out["title"] = replaced_title
+            if replaced_title != raw_title and not original_title:
+                original_title = raw_title
+        if features["enable_actor_substitution"]:
+            actors = out.get("actors")
+            if isinstance(actors, str):
+                actors = [actors]
+            if isinstance(actors, (list, tuple)):
+                out["actors"] = [
+                    replaced for actor in actors
+                    for replaced in [apply_substitutions(
+                        actor, features["actor_substitution_table"])]
+                    if replaced
+                ]
+        if features["enable_genre_substitution"]:
+            genres = out.get("tags")
+            if isinstance(genres, str):
+                genres = [genres]
+            if isinstance(genres, (list, tuple)):
+                replaced = [
+                    value for genre in genres
+                    for value in [apply_substitutions(
+                        genre, features["genre_substitution_table"])]
+                    if value
+                ]
+                # Preserve order while avoiding duplicate genre tags.
+                out["tags"] = list(dict.fromkeys(replaced))
 
         mode = features["translation_mode"]
         if mode in ("title", "both"):
@@ -648,25 +769,44 @@ class ScrapeEngine:
                 if translated:
                     out["plot"] = translated
 
-        if features["enable_template"]:
-            values = template_values(out, code)
-            rendered_name = render_template(features["name_template"], values)
-            current = str(out.get("title") or "").strip()
-            if rendered_name and rendered_name != current:
-                if not original_title and current:
-                    original_title = current
-                out["title"] = rendered_name
-                out.pop("title_zh", None)
-            rendered_tagline = render_template(features["tagline_template"], values)
-            if rendered_tagline:
-                out["tagline"] = rendered_tagline
-            else:
-                out.pop("tagline", None)
+        # Mirror the official MetaTube provider: templates are always
+        # rendered; EnableTemplate selects custom templates versus the
+        # official defaults, rather than disabling templating altogether.
+        values = template_values(out, code)
+        name_template = (features["name_template"] if features["enable_template"]
+                         else DEFAULT_NAME_TEMPLATE)
+        tagline_template = (features["tagline_template"] if features["enable_template"]
+                            else DEFAULT_TAGLINE_TEMPLATE)
+        rendered_name = render_template(name_template, values)
+        current = str(out.get("title") or "").strip()
+        if rendered_name and rendered_name != current:
+            if not original_title and current:
+                original_title = current
+            out["title"] = rendered_name
+            out.pop("title_zh", None)
+        rendered_tagline = render_template(tagline_template, values)
+        if rendered_tagline:
+            out["tagline"] = rendered_tagline
         else:
             out.pop("tagline", None)
 
         if original_title:
             out["original_title"] = original_title
+
+        if not features["enable_collections"]:
+            out.pop("series", None)
+        if not features["enable_trailers"]:
+            out.pop("trailer", None)
+
+        director = out.get("director")
+        if not features["enable_directors"]:
+            out.pop("director", None)
+        elif isinstance(director, str):
+            out["director"] = director.strip()
+        elif isinstance(director, (list, tuple)):
+            cleaned = [str(value).strip() for value in director
+                       if str(value).strip()]
+            out["director"] = cleaned[0] if len(cleaned) == 1 else cleaned
 
         if features["enable_ratings"]:
             rating = score_to_rating(out)
@@ -690,18 +830,57 @@ class ScrapeEngine:
             out["tags"] = tags
         return out
 
+    def _real_actor_names(self, meta: Dict[str, Any]) -> List[str]:
+        """Best-effort official AVBASE conversion, never blocking a scrape."""
+        provider = str(meta.get("metatube_provider") or "").strip()
+        if provider.casefold() not in ("duga", "fanza", "getchu", "mgs"):
+            return []
+        query = str(meta.get("metatube_movie_id") or "").strip()
+        if not query or not self._source_ready("metatube"):
+            return []
+        try:
+            rows = self._client_for_config().search_provider(query, "AVBASE")
+        except Exception as exc:
+            label = ("MetaTube 未配置 AVBASE 能力" if isinstance(exc, MetatubeError)
+                     else type(exc).__name__)
+            self._log(f"AVBASE 真人演员名查询跳过，保留原名（{label}）", "warning")
+            return []
+        if not isinstance(rows, list) or not rows:
+            return []
+        source = {"number": meta.get("metatube_number") or query,
+                  "title": meta.get("title") or ""}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            if title_similarity(source, row) < 0.8:
+                continue
+            actors = row.get("actors")
+            if not isinstance(actors, list):
+                continue
+            names = [str(name).strip() for name in actors if str(name).strip()]
+            if names:
+                return names
+        return []
+
     def _config_problems(self) -> List[str]:
         problems: List[str] = []
-        if self.config.get("url_error"):
-            problems.append(self.config["url_error"])
-        elif not self.config.get("metatube_url"):
-            problems.append("尚未配置 MetaTube 服务地址")
+        if not any(self.config.get(key) for key in
+                   ("metatube_enabled", "javdb_enabled", "tpdb_enabled")):
+            problems.append("至少启用一个刮削源")
+        if self.config.get("javdb_enabled") and not self._source_ready("javdb"):
+            problems.append("已启用 JavDB，但未填写令牌或账号密码")
+        if self.config.get("tpdb_enabled") and not self._source_ready("tpdb"):
+            problems.append("已启用 ThePornDB，但未填写令牌")
+        if self.config.get("metatube_enabled"):
+            if self.config.get("url_error"):
+                problems.append(self.config["url_error"])
+            elif not self.config.get("metatube_url"):
+                problems.append("尚未配置 MetaTube 服务地址")
+            elif self._source_ready("metatube"):
+                problems.extend(feature_setup_problems(self.config))
         bindings = compile_bindings(self.config.get("bindings") or [])
         if not bindings.bindings:
             problems.append("尚未配置有效的下载目录与媒体库绑定")
-        translation_problem = translation_setup_problem(self.config)
-        if translation_problem:
-            problems.append(translation_problem)
         return problems
 
     def _config_problem(self) -> str:
@@ -753,9 +932,12 @@ class ScrapeEngine:
         return {
             "version": self.version, "enabled": bool(self.config.get("enabled")),
             "running": self.running, "stop_requested": self._stop.is_set(),
-            "configured": bool(self.config.get("metatube_url")) and bool(compiled.bindings)
-            and not self.config.get("url_error")
-            and not translation_setup_problem(self.config),
+            "configured": bool(compiled.bindings) and not self._config_problems(),
+            "metatube_enabled": bool(self.config.get("metatube_enabled")),
+            "javdb_enabled": bool(self.config.get("javdb_enabled")),
+            "tpdb_enabled": bool(self.config.get("tpdb_enabled")),
+            "sources": [name for name in ("javdb", "metatube", "tpdb")
+                        if self._source_ready(name)],
             "metatube_url": self.config.get("metatube_url", ""),
             "token_configured": bool(self.config.get("metatube_token")),
             "scan_interval": self.config.get("scan_interval", 5),
@@ -956,6 +1138,132 @@ class ScrapeEngine:
                                                 self.config.get("metatube_token", ""))
         return self._client
 
+    def _javdb_client(self):
+        if "javdb" not in self._clients:
+            if self._javdb_factory:
+                self._clients["javdb"] = self._javdb_factory(
+                    self.config["javdb_username"],
+                    self.config["javdb_password"],
+                    self.config["javdb_token"])
+            else:
+                self._clients["javdb"] = JavDBClient(
+                    self.config["javdb_username"], self.config["javdb_password"],
+                    self.requester, clock=self.clock, sleeper=self.sleeper,
+                    manual_token=self.config.get("javdb_token") or None)
+        return self._clients["javdb"]
+
+    def _tpdb_client(self):
+        if "tpdb" not in self._clients:
+            if self._tpdb_factory:
+                self._clients["tpdb"] = self._tpdb_factory(self.config["tpdb_token"])
+            else:
+                self._clients["tpdb"] = TpdbClient(
+                    self.config["tpdb_token"], self.requester,
+                    clock=self.clock, sleeper=self.sleeper)
+        return self._clients["tpdb"]
+
+    def _source_ready(self, name: str) -> bool:
+        if name == "metatube":
+            return bool(self.config.get("metatube_enabled")
+                        and self.config.get("metatube_url")
+                        and not self.config.get("url_error"))
+        if name == "javdb":
+            return bool(self.config.get("javdb_enabled")
+                        and (self.config.get("javdb_token")
+                             or (self.config.get("javdb_username")
+                                 and self.config.get("javdb_password"))))
+        if name == "tpdb":
+            return bool(self.config.get("tpdb_enabled")
+                        and self.config.get("tpdb_token"))
+        return False
+
+    def _code_sources(self) -> List[str]:
+        # JavDB is the primary catalogue source when credentials are present;
+        # MetaTube enriches/falls back; ThePornDB is the last catalogue check.
+        return [name for name in ("javdb", "metatube", "tpdb")
+                if self._source_ready(name)]
+
+    @staticmethod
+    def _source_error(source: str, exc: Exception) -> str:
+        label = {"javdb": "JavDB", "metatube": "MetaTube",
+                 "tpdb": "ThePornDB"}.get(source, source)
+        auth = isinstance(exc, (JavDBAuthError, TpdbAuthError, MetatubeAuthError))
+        rate = isinstance(exc, (JavDBRateLimitError, TpdbRateLimitError,
+                                MetatubeRateLimitError))
+        network = isinstance(exc, (JavDBNetworkError, TpdbNetworkError,
+                                   MetatubeNetworkError))
+        if auth:
+            return f"{label} 认证失败"
+        if rate:
+            return f"{label} 限流"
+        if network:
+            return f"{label} 网络或服务异常"
+        return f"{label} 返回异常数据"
+
+    def _lookup_code(self, code: str) -> Tuple[Optional[Dict[str, Any]], str, str]:
+        """Try enabled sources in order. Return (metadata, source, error)."""
+        notes: List[str] = []
+        sources = self._code_sources()
+        label_map = {"javdb": "JavDB", "metatube": "MetaTube",
+                     "tpdb": "ThePornDB"}
+        for index, source in enumerate(sources):
+            try:
+                if source == "javdb":
+                    outcome = self._javdb_client().search(code)
+                    found = outcome.kind is JavDBOutcomeKind.FOUND
+                elif source == "metatube":
+                    providers = provider_filter(self.config)
+                    client = self._client_for_config()
+                    outcome = (client.lookup(code, providers=providers)
+                               if providers else client.lookup(code))
+                    found = outcome.kind is MetatubeOutcomeKind.FOUND
+                else:
+                    outcome = self._tpdb_client().lookup_jav(code)
+                    found = outcome.kind is TpdbOutcomeKind.FOUND
+            except Exception as exc:
+                if not isinstance(exc, (JavDBError, TpdbError, MetatubeError)):
+                    raise
+                notes.append(self._source_error(source, exc))
+                # Preserve the established MetaTube-only failure contract.
+                if source == "metatube" and index == 0 and len(sources) == 1 \
+                        and isinstance(exc, (MetatubeAuthError, MetatubeRateLimitError)):
+                    raise
+                continue
+            if not found or not isinstance(outcome.metadata, dict):
+                notes.append(f"{label_map[source]} 未找到")
+                continue
+            meta = copy.deepcopy(outcome.metadata)
+            if source == "javdb":
+                meta["source"] = "javdb"
+                meta["javdb_id"] = code
+            elif source == "metatube":
+                # All bundled MetaTube clients set this already.  Keep the
+                # routing marker valid for injected/fake clients and for
+                # cached payloads produced by the earlier MetaTube-only engine.
+                meta.setdefault("source", "metatube")
+            if not meta.get("title"):
+                notes.append(f"{label_map[source]} 结果缺少标题")
+                continue
+            return meta, source, ""
+        if len(sources) == 1 and len(notes) == 1 \
+                and notes[0].endswith(" 未找到"):
+            return None, sources[0], f"{label_map[sources[0]]} 未找到匹配番号"
+        return None, "", "；".join(notes) or "未启用可用的刮削源"
+
+    @staticmethod
+    def _definitive_lookup(result: Tuple[Optional[Dict[str, Any]], str, str]) -> bool:
+        """Only definite hits/misses may be reused for another download row.
+
+        A transport/auth/rate error must be retried for the next entry instead
+        of poisoning the cache for every alias of the same code.
+        """
+        if result[0] is not None:
+            return True
+        parts = [part for part in str(result[2] or "").split("；") if part]
+        return bool(parts) and all(
+            part.endswith("未找到匹配番号") or part.endswith(" 未找到")
+            or part.endswith("结果缺少标题") for part in parts)
+
     def run_once(self, force: bool = False, limit: Optional[int] = None,
                  _acquired: bool = False) -> Dict[str, Any]:
         if not _acquired:
@@ -1015,51 +1323,101 @@ class ScrapeEngine:
                 break
             attempts = int(old.get("attempts") or 0) + 1 if old.get("retry_manifest") == manifest else 1
             summary["processed"] += 1
+            meta: Optional[Dict[str, Any]] = None
+            source_name = ""
+            lookup_error = ""
             try:
                 code = code_for_entry(entry)
             except UnsupportedEntry as exc:
-                summary["unsupported"] += 1
-                self._record(entry, status="unsupported", stage="识别番号", reason=str(exc),
-                             manifest=manifest, attempts=0)
-                continue
+                # ThePornDB's native route is filename based for western
+                # releases that deliberately carry no catalogue code.
+                if not (self._source_ready("tpdb") and
+                        adult_category_of(entry.name, "") == "western"):
+                    summary["unsupported"] += 1
+                    self._record(entry, status="unsupported", stage="识别番号", reason=str(exc),
+                                 manifest=manifest, attempts=0)
+                    continue
+                videos = sorted(p for p in entry.files
+                                if os.path.splitext(p)[1].lower() in VIDEO_EXTS)
+                if not videos:
+                    summary["unsupported"] += 1
+                    self._record(entry, status="unsupported", stage="识别番号", reason=str(exc),
+                                 manifest=manifest, attempts=0)
+                    continue
+                scene_outcome = None
+                scene_error = ""
+                try:
+                    for video in videos[:1]:
+                        candidate = self._tpdb_client().lookup_scene(
+                            western_parse_name(os.path.basename(video)))
+                        if candidate.kind is TpdbOutcomeKind.FOUND:
+                            scene_outcome = candidate
+                            break
+                except TpdbAuthError:
+                    scene_error = "ThePornDB 令牌被拒绝"
+                except TpdbRateLimitError:
+                    scene_error = "ThePornDB 限流，稍后自动重试"
+                except TpdbNetworkError:
+                    scene_error = "ThePornDB 网络或服务异常"
+                except TpdbError:
+                    scene_error = "ThePornDB 返回异常数据"
+                if scene_outcome is None:
+                    summary["not_found"] += 1
+                    summary["failed"] += 1
+                    self._fail(entry, "查询 ThePornDB",
+                               scene_error or "ThePornDB 未找到匹配场景",
+                               attempts, manifest=manifest)
+                    continue
+                meta = copy.deepcopy(scene_outcome.metadata)
+                source_name = "tpdb"
+                raw_scene_id = str(meta.get("tpdb_id") or "").strip()
+                safe_scene_id = re.sub(r"[^A-Za-z0-9._-]+", "-",
+                                       raw_scene_id)[:48].strip("-")
+                if not safe_scene_id:
+                    safe_scene_id = hashlib.sha1(
+                        "|".join(videos).encode("utf-8")).hexdigest()[:12]
+                code = "TPDB-" + safe_scene_id
             except Exception as exc:
                 summary["failed"] += 1
                 self._fail(entry, "识别番号", str(exc), attempts, manifest=manifest)
                 continue
 
-            outcome = lookup_cache.get(code)
-            if outcome is None:
-                try:
-                    outcome = self._client_for_config().lookup(code)
-                except (MetatubeAuthError, MetatubeRateLimitError) as exc:
+            if meta is None:
+                cached = lookup_cache.get(code)
+                if cached is None:
+                    try:
+                        cached = self._lookup_code(code)
+                    except (MetatubeAuthError, MetatubeRateLimitError) as exc:
+                        summary["failed"] += 1
+                        reason = ("MetaTube 令牌被拒绝" if isinstance(exc, MetatubeAuthError)
+                                  else "MetaTube 限流，稍后自动重试")
+                        self._fail(entry, "查询 MetaTube", reason, attempts,
+                                   code=code, manifest=manifest)
+                        abort = True
+                        break
+                    except Exception as exc:
+                        summary["failed"] += 1
+                        self._fail(entry, "查询刮削源",
+                                   f"查询异常（{type(exc).__name__}）",
+                                   attempts, code=code, manifest=manifest)
+                        continue
+                    if self._definitive_lookup(cached):
+                        lookup_cache[code] = cached
+                meta, source_name, lookup_error = cached
+                if meta is None:
                     summary["failed"] += 1
-                    reason = ("MetaTube 令牌被拒绝" if isinstance(exc, MetatubeAuthError)
-                              else "MetaTube 限流，稍后自动重试")
-                    self._fail(entry, "查询 MetaTube", reason, attempts, code=code, manifest=manifest)
-                    abort = True
-                    break
-                except (MetatubeNetworkError, MetatubeProtocolError) as exc:
-                    summary["failed"] += 1
-                    reason = ("MetaTube 网络或服务异常" if isinstance(exc, MetatubeNetworkError)
-                              else "MetaTube 返回了无法识别的数据")
-                    self._fail(entry, "查询 MetaTube", reason, attempts, code=code, manifest=manifest)
-                    continue
-                except Exception as exc:
-                    summary["failed"] += 1
-                    self._fail(entry, "查询 MetaTube", f"查询异常（{type(exc).__name__}）",
+                    if "未找到" in lookup_error:
+                        summary["not_found"] += 1
+                    single = len(self._code_sources()) == 1
+                    display = {"javdb": "JavDB", "metatube": "MetaTube",
+                               "tpdb": "ThePornDB"}.get(source_name, "刮削源")
+                    stage = ("查询 " + display) if single else "查询刮削源"
+                    self._fail(entry, stage, lookup_error or "未找到匹配结果",
                                attempts, code=code, manifest=manifest)
                     continue
-                lookup_cache[code] = outcome
-            if outcome.kind is MetatubeOutcomeKind.NOT_FOUND:
-                summary["not_found"] += 1
-                summary["failed"] += 1
-                self._fail(entry, "查询 MetaTube", "MetaTube 未找到匹配番号", attempts,
-                           code=code, manifest=manifest)
-                continue
-            meta = outcome.metadata
             if not isinstance(meta, dict) or not meta.get("title"):
                 summary["failed"] += 1
-                self._fail(entry, "查询 MetaTube", "MetaTube 返回结果缺少标题", attempts,
+                self._fail(entry, "查询刮削源", "返回结果缺少标题", attempts,
                            code=code, manifest=manifest)
                 continue
             # Validate batch ordering and target before writing anything.
@@ -1159,18 +1517,34 @@ class ScrapeEngine:
         cover = meta.get("cover")
         features = normalize_features(self.config)
         cover_override = None
-        if features["enable_badges"] and has_chinese_subtitles(entry.files):
+        # Image post-processing is a MetaTube provider capability; other
+        # scrapers keep their own artwork and never produce the warnings for
+        # a missing MetaTube identity.
+        metatube_artwork = str(meta.get("source") or "") == "metatube"
+        add_badge = bool(metatube_artwork and features["enable_badges"]
+                         and has_chinese_subtitles(entry.files))
+        custom_image = bool(metatube_artwork and (
+            features["primary_image_ratio"] != -1.0
+            or features["default_image_quality"] != 90))
+        if add_badge or custom_image:
             provider, movie_id = _metatube_image_identity(meta)
             if provider and movie_id:
                 try:
+                    options = {
+                        "quality": features["default_image_quality"],
+                    }
+                    if add_badge:
+                        options["badge"] = features["badge_url"]
+                    if features["primary_image_ratio"] != -1.0:
+                        options["ratio"] = features["primary_image_ratio"]
                     cover_override = self._client_for_config().fetch_primary_image(
-                        provider, movie_id, badge=features["badge_url"], quality=90)
+                        provider, movie_id, **options)
                 except Exception as exc:
                     self._log(
-                        f"{code}：中文字幕徽章主图获取失败，回退普通封面"
+                        f"{code}：MetaTube 主图获取失败，回退普通封面"
                         f"（{type(exc).__name__}）", "warning")
             else:
-                self._log(f"{code}：缺少 MetaTube 来源标识，跳过中文字幕徽章",
+                self._log(f"{code}：缺少 MetaTube 来源标识，跳过主图增强",
                           "warning")
         poster = artwork.place_metatube_cover(
             self.requester, plan.lib_dir, stems, root, profile,

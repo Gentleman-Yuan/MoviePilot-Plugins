@@ -18,7 +18,7 @@ https://github.com/amufeng/MoviePilot-Plugins
 
 | 图标 | 插件 | 版本 | 说明 |
 | --- | --- | --- | --- |
-| <img src="icons/raccoonadult.png" width="48" alt="浣熊成人刮削"> | [浣熊成人刮削](plugins.v3/raccoonadult/README.md) | v0.2.29 | 仅用 MetaTube 聚合刮削，多目录硬链接入库，支持飞牛、Emby；官方 Vuetify 控件配置页，左侧栏「浣熊刮削」采用媒体整理同款玻璃列表与三点菜单（重新匹配/删除），支持搜索、筛选、分页 |
+| <img src="icons/raccoonadult.png" width="48" alt="浣熊成人刮削"> | [浣熊成人刮削](plugins.v3/raccoonadult/README.md) | v0.3.0 | JavDB / MetaTube / ThePornDB 多源可开关、自动回退刮削；MetaTube 原版配置改中文弹窗；多目录硬链接入库，支持飞牛、Emby；左侧栏「浣熊刮削」提供搜索、筛选、分页、重新匹配与删除 |
 
 ## 仓库结构
 

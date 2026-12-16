@@ -1,11 +1,5 @@
 # -*- coding: utf-8 -*-
-"""浣熊成人刮削 0.2 —— MetaTube 聚合刮削 · 多目录硬链接入库。
-
-This entry deliberately contains no JavDB/Javrate/ThePornDB/website scraper
-glue.  Metadata comes only from a configured MetaTube server.  Legacy source
-files stay in the repository for rollback/reference, but are neither imported
-by this entry nor reachable through its API.
-"""
+"""浣熊成人刮削 0.3 —— JavDB / MetaTube / ThePornDB 多源刮削与硬链接入库。"""
 import os
 from typing import Any, Dict, List, Optional
 
@@ -20,8 +14,15 @@ from .metatube_features import DEFAULT_FEATURES
 
 DEFAULT_CONFIG = {
     "enabled": False,
+    "metatube_enabled": True,
     "metatube_url": "",
     "metatube_token": "",
+    "javdb_enabled": False,
+    "javdb_username": "",
+    "javdb_password": "",
+    "javdb_token": "",
+    "tpdb_enabled": False,
+    "tpdb_token": "",
     "bindings": [],
     "media_profile": "feiniu",
     "scan_interval": 5,
@@ -32,9 +33,9 @@ DEFAULT_CONFIG = {
 
 class RaccoonAdult(_PluginBase):
     plugin_name = "浣熊成人刮削"
-    plugin_desc = "仅用 MetaTube 聚合源刮削，多下载/媒体库目录绑定，硬链接入库"
+    plugin_desc = "JavDB / MetaTube / ThePornDB 多源刮削，多下载/媒体库目录绑定，硬链接入库"
     plugin_icon = "raccoonadult.png"
-    plugin_version = "0.2.29"
+    plugin_version = "0.3.0"
     plugin_author = "feng & Muse"
     author_url = "https://github.com/amufeng/MoviePilot-Plugins"
     plugin_config_prefix = "raccoonadult_"
@@ -62,7 +63,14 @@ class RaccoonAdult(_PluginBase):
             if not dl or not lib:
                 continue
             name = str(item.get("name") or "").strip()
-            entries.append({"key": name or dl, "name": name, "download_path": dl,
+            key = name or dl
+            used = {entry["key"] for entry in entries}
+            if key in used:
+                suffix = 2
+                while f"{key} #{suffix}" in used:
+                    suffix += 1
+                key = f"{key} #{suffix}"
+            entries.append({"key": key, "name": name, "download_path": dl,
                             "library_path": lib,
                             "media_type": str(item.get("media_type") or "").strip()})
         return entries
@@ -94,24 +102,22 @@ class RaccoonAdult(_PluginBase):
             if legacy:
                 normalized["bindings"] = [legacy]
         self._enabled = bool(raw.get("enabled"))
-        self._view_config = {
-            "enabled": self._enabled,
-            "metatube_url": normalized.get("metatube_url") or str(raw.get("metatube_url") or ""),
-            "metatube_token": str(raw.get("metatube_token") or ""),
-            "bindings": effective_specs({"bindings": normalized.get("bindings") or []},
-                                        directories),
-            "media_profile": normalized.get("media_profile", "feiniu"),
-            "scan_interval": normalized.get("scan_interval", 5),
-            "run_limit": normalized.get("run_limit", 5),
-            **{key: normalized.get(key, default)
-               for key, default in DEFAULT_FEATURES.items()},
-        }
+        view = {key: normalized.get(key, default)
+                for key, default in DEFAULT_CONFIG.items()}
+        # Keep an invalid URL visible so the user can correct it in the form.
+        view["metatube_url"] = (normalized.get("metatube_url")
+                                or str(raw.get("metatube_url")
+                                       or raw.get("adult_metatube_url") or ""))
+        view["bindings"] = effective_specs(
+            {"bindings": normalized.get("bindings") or []}, directories)
+        view["enabled"] = self._enabled
+        self._view_config = view
         try:
             self._engine = ScrapeEngine(raw, directories, self._data_file(),
                                         requester=self._request, logger=logger,
                                         version=self.plugin_version)
         except Exception as exc:
-            logger.error(f"浣熊 0.2 初始化失败：{type(exc).__name__}: {exc}")
+            logger.error(f"浣熊 {self.plugin_version} 初始化失败：{type(exc).__name__}: {exc}")
             self._engine = None
 
     # ------------------------- Vue Federation contract -------------------------
@@ -143,7 +149,7 @@ class RaccoonAdult(_PluginBase):
         if not self._engine.status(include_items=False).get("configured"):
             return []
         return [{
-            "id": "RaccoonAdultTick", "name": "浣熊 MetaTube 巡检",
+            "id": "RaccoonAdultTick", "name": "浣熊多源刮削巡检",
             "trigger": "interval", "func": self._scheduled_tick,
             "kwargs": {"seconds": int(self._view_config.get("scan_interval") or 5)},
         }]
@@ -182,7 +188,7 @@ class RaccoonAdult(_PluginBase):
             {"path": "/items", "endpoint": self.api_delete, "methods": ["DELETE"],
              "auth": "bear", "summary": "删除刮削记录及可选的源文件或媒体库文件"},
             {"path": "/search", "endpoint": self.api_search, "methods": ["POST"],
-             "auth": "bear", "summary": "搜索 MetaTube 候选影片"},
+             "auth": "bear", "summary": "搜索多源候选影片"},
             {"path": "/manual_match", "endpoint": self.api_manual_match, "methods": ["POST"],
              "auth": "bear", "summary": "按指定番号或候选条目重新匹配"},
             {"path": "/settings", "endpoint": self.api_settings, "methods": ["GET"],
@@ -295,7 +301,8 @@ class RaccoonAdult(_PluginBase):
         problems = list(status.get("problems") or [])
         return {"success": True, "version": self.plugin_version,
                 "enabled": status.get("enabled", False),
-                "metatube_only": True, "configured": status.get("configured", False),
+                "configured": status.get("configured", False),
+                "providers": status.get("providers", {}),
                 "healthy": not problems, "problems": problems,
                 "counts": status.get("counts", {}), "last_run": status.get("last_run", {}),
                 "data": status}

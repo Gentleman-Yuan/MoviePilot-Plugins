@@ -170,6 +170,11 @@ def compile_bindings(rows: Iterable[Dict[str, Any]]) -> BindingSet:
             result.errors.append(BindingError(index=index, binding_id=binding_id, name=name, reason="绑定 ID 重复"))
             continue
         seen_ids.add(binding_id)
+        enabled = _as_bool(row.get("enabled"), True)
+        if not enabled:
+            # A switched-off draft may be incomplete; it must not block the
+            # other bindings or prevent its owner from saving the form.
+            continue
         if not dl or not lib:
             result.errors.append(BindingError(index=index, binding_id=binding_id, name=name,
                                               reason="下载目录和媒体库目录都必须填写"))
@@ -177,9 +182,7 @@ def compile_bindings(rows: Iterable[Dict[str, Any]]) -> BindingSet:
         profile = normalize_profile(row.get("media_profile"))
         binding = Binding(id=binding_id, name=name or os.path.basename(dl.rstrip("/")) or binding_id,
                           download_root=dl, library_root=lib, media_profile=profile,
-                          enabled=_as_bool(row.get("enabled"), True))
-        if not binding.enabled:
-            continue
+                          enabled=True)
         try:
             src, dst = _validate_pair(binding)
         except SafetyError as exc:
