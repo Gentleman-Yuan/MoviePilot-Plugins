@@ -46,7 +46,7 @@
 
 ## 二、打开设置并填写
 
-插件卡片和齿轮「设置」打开的是同一个设置页，使用 MoviePilot 同源的 Vuetify 控件：
+插件卡片和齿轮「设置」打开的是同一个设置页，直接使用 MoviePilot 宿主全局注册的 Vuetify 控件（`<v-*>` 标签，弹窗/菜单/输入控件即宿主包装版本）；插件前端只输出业务代码与 `.ra-` 限定的局部样式，不再打包第二份 Vuetify 运行时或 MDI/全局样式：
 
 - **点击插件卡片**：打开设置页，修改后点「保存设置」直接保存并回读。
 - **点击插件卡片齿轮 → 设置**：同一套界面，由 MoviePilot 宿主负责保存并关闭弹窗。
@@ -110,13 +110,17 @@
 ## 五、开发与测试
 
 ```bash
-# 纯 Python 离线测试（每个测试文件独立进程，避免旧测试的 host stub 互相污染）
-for f in tests/test_*.py; do
-  PYTHONPATH=tests PYTHONDONTWRITEBYTECODE=1 python3 -m unittest "$(basename "$f" .py)" || break
-done
+# 纯 Python 离线测试（V3 约定布局 tests/v3/<plugin_id>/）
+python3 -m unittest discover -s tests/v3/raccoonadult -t .
+
+# 联邦 CSS 门禁（与官方仓库同一脚本）
+python3 .github/scripts/check_federation_css.py
+
+# 版本门禁（package.v3.json 的 version / history 与 __init__.py 的 plugin_version 一致）
+python3 .github/scripts/check_plugin_versions.py package.v3.json
 
 # 前端构建（Node 22 实测；产物提交在 dist/）
-cd plugins.v3/raccoonadult/frontend
+cd plugins.v3/raccoonadult
 npm ci --no-audit --no-fund
 npm run build
 ```

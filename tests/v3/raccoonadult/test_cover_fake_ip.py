@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 PLUGIN_DIR = ROOT / "plugins.v3" / "raccoonadult"
 URL = "https://tp.mllsh.com/rhe951l4q/covers/d2/D2RqV3.jpg"
 JPEG = b"\xff\xd8\xff\xe0fake-jpeg-for-signature-check"

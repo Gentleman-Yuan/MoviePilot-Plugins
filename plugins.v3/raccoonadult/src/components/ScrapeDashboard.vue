@@ -1,11 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import {
-  VAlert, VAvatar, VBtn, VCard, VCardActions, VCardItem, VCardSubtitle, VCardText,
-  VCardTitle, VChip, VDialog, VDivider, VIcon, VList, VListItem, VListItemSubtitle,
-  VListItemTitle, VMenu, VPagination, VProgressCircular, VProgressLinear, VSelect,
-  VSnackbar, VSpacer, VTab, VTable, VTabs, VTextField, VWindow, VWindowItem,
-} from '../ui.js'
+// Vuetify 控件由宿主全局注册（MoviePilot-Frontend createVuetify components），
+// 模板直接使用 <v-*> 标签，不再在插件内打包第二份 Vuetify（开发指南 8.2/8.3）。
 
 const props = defineProps({
   api: { type: Object, default: () => ({}) },
@@ -665,7 +661,7 @@ onBeforeUnmount(() => {
 .ra-page .ra-record{grid-template-columns:36px minmax(9.5rem,12.5rem) minmax(0,1fr) minmax(16rem,17rem)}
 .ra-page .transfer-history-desktop-record__metadata{gap:6px}
 .ra-page .ra-history-table{flex:1 1 auto;min-block-size:140px;overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain;border:1px solid var(--ra-panel-line);border-radius:var(--app-surface-radius,14px);background:linear-gradient(var(--ra-panel-fill),var(--ra-panel-fill)),var(--glass-v3-card-background,rgba(var(--v-theme-surface),.36));box-shadow:var(--ra-panel-shadow);backdrop-filter:blur(18px) saturate(1.12);-webkit-backdrop-filter:blur(18px) saturate(1.12);color:rgba(var(--v-theme-on-surface),.92)}
-html[data-theme="glass"] .ra-page .ra-history-table.v-table{border-color:var(--ra-panel-line)!important;background:linear-gradient(var(--ra-panel-fill),var(--ra-panel-fill)),var(--glass-v3-card-background,rgba(var(--v-theme-surface),.36))!important;box-shadow:var(--ra-panel-shadow)!important;backdrop-filter:blur(18px) saturate(1.12)!important;-webkit-backdrop-filter:blur(18px) saturate(1.12)!important}
+[data-theme="glass"] .ra-page .ra-history-table.v-table{border-color:var(--ra-panel-line)!important;background:linear-gradient(var(--ra-panel-fill),var(--ra-panel-fill)),var(--glass-v3-card-background,rgba(var(--v-theme-surface),.36))!important;box-shadow:var(--ra-panel-shadow)!important;backdrop-filter:blur(18px) saturate(1.12)!important;-webkit-backdrop-filter:blur(18px) saturate(1.12)!important}
 .ra-history-table--loading{display:flex;align-items:center;justify-content:center;min-block-size:220px}
 .ra-loading{display:flex;align-items:center;justify-content:center;gap:12px;padding:64px 16px;color:rgba(var(--v-theme-on-surface),var(--v-medium-emphasis-opacity))}
 .ra-empty{flex:1 1 auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;min-block-size:260px;padding:36px 20px;border:1px solid var(--ra-panel-line);border-radius:var(--app-surface-radius,14px);background:linear-gradient(var(--ra-panel-fill),var(--ra-panel-fill)),var(--glass-v3-card-background,rgba(var(--v-theme-surface),.36));box-shadow:var(--ra-panel-shadow);backdrop-filter:blur(18px) saturate(1.12);-webkit-backdrop-filter:blur(18px) saturate(1.12);color:rgba(var(--v-theme-on-surface),.76);text-align:center}

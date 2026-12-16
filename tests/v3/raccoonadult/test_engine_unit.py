@@ -8,7 +8,7 @@ import types
 import unittest
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 PLUGIN_DIR = ROOT / "plugins.v3" / "raccoonadult"
 # Load the package directory without executing its MoviePilot-facing __init__.py.
 if "raccoonadult" not in sys.modules:

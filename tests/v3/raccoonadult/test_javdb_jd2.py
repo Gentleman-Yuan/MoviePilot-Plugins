@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qsl, urlsplit
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 JAVDB_PATH = ROOT / "plugins.v3" / "raccoonadult" / "javdb.py"
 
 

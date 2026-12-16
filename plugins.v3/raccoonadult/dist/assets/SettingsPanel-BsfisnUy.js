@@ -1,413 +1,7 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { g as genericComponent, p as propsFactory, i as makeTagProps, j as makeComponentProps, at as breakpoints, u as useProxiedModel, au as useLoader, av as useFocus, aw as SUPPORTS_MATCH_MEDIA, b as useRender, f as forwardRefs, ax as makeVSelectionControlProps, ay as makeVInputProps, az as filterInputAttrs, aA as VInput, aB as VSelectionControl, d as VDefaultsProvider, aC as VScaleTransition, ad as VIcon, aD as LoaderSlot, ac as VProgressCircular, a8 as _export_sfc, aE as VSheet, _ as VProgressLinear, ao as VAvatar, ab as VAlert, aa as VTextField, ah as VDivider, ai as VSelect, t as VBtn, ak as VCard, ap as VCardText, a9 as VChip, aj as VSpacer } from './_plugin-vue_export-helper-f9jHzkqn.js';
+import { _ as _export_sfc } from './_plugin-vue_export-helper-pcqpp-6-.js';
 
-const {capitalize: capitalize$1,computed: computed$2,h: h$1} = await importShared('vue');
-const breakpointProps = (() => {
-  return breakpoints.reduce((props, val) => {
-    props[val] = {
-      type: [Boolean, String, Number],
-      default: false
-    };
-    return props;
-  }, {});
-})();
-const offsetProps = (() => {
-  return breakpoints.reduce((props, val) => {
-    const offsetKey = 'offset' + capitalize$1(val);
-    props[offsetKey] = {
-      type: [String, Number],
-      default: null
-    };
-    return props;
-  }, {});
-})();
-const orderProps = (() => {
-  return breakpoints.reduce((props, val) => {
-    const orderKey = 'order' + capitalize$1(val);
-    props[orderKey] = {
-      type: [String, Number],
-      default: null
-    };
-    return props;
-  }, {});
-})();
-const propMap$1 = {
-  col: Object.keys(breakpointProps),
-  offset: Object.keys(offsetProps),
-  order: Object.keys(orderProps)
-};
-function breakpointClass$1(type, prop, val) {
-  let className = type;
-  if (val == null || val === false) {
-    return undefined;
-  }
-  if (prop) {
-    const breakpoint = prop.replace(type, '');
-    className += `-${breakpoint}`;
-  }
-  if (type === 'col') {
-    className = 'v-' + className;
-  }
-  // Handling the boolean style prop when accepting [Boolean, String, Number]
-  // means Vue will not convert <v-col sm></v-col> to sm: true for us.
-  // Since the default is false, an empty string indicates the prop's presence.
-  if (type === 'col' && (val === '' || val === true)) {
-    // .v-col-md
-    return className.toLowerCase();
-  }
-  // .order-md-6
-  className += `-${val}`;
-  return className.toLowerCase();
-}
-const ALIGN_SELF_VALUES = ['auto', 'start', 'end', 'center', 'baseline', 'stretch'];
-const makeVColProps = propsFactory({
-  cols: {
-    type: [Boolean, String, Number],
-    default: false
-  },
-  ...breakpointProps,
-  offset: {
-    type: [String, Number],
-    default: null
-  },
-  ...offsetProps,
-  order: {
-    type: [String, Number],
-    default: null
-  },
-  ...orderProps,
-  alignSelf: {
-    type: String,
-    default: null,
-    validator: str => ALIGN_SELF_VALUES.includes(str)
-  },
-  ...makeComponentProps(),
-  ...makeTagProps()
-}, 'VCol');
-const VCol = genericComponent()({
-  name: 'VCol',
-  props: makeVColProps(),
-  setup(props, _ref) {
-    let {
-      slots
-    } = _ref;
-    const classes = computed$2(() => {
-      const classList = [];
-
-      // Loop through `col`, `offset`, `order` breakpoint props
-      let type;
-      for (type in propMap$1) {
-        propMap$1[type].forEach(prop => {
-          const value = props[prop];
-          const className = breakpointClass$1(type, prop, value);
-          if (className) classList.push(className);
-        });
-      }
-      const hasColClasses = classList.some(className => className.startsWith('v-col-'));
-      classList.push({
-        // Default to .v-col if no other col-{bp}-* classes generated nor `cols` specified.
-        'v-col': !hasColClasses || !props.cols,
-        [`v-col-${props.cols}`]: props.cols,
-        [`offset-${props.offset}`]: props.offset,
-        [`order-${props.order}`]: props.order,
-        [`align-self-${props.alignSelf}`]: props.alignSelf
-      });
-      return classList;
-    });
-    return () => h$1(props.tag, {
-      class: [classes.value, props.class],
-      style: props.style
-    }, slots.default?.());
-  }
-});
-
-const {capitalize,computed: computed$1,h} = await importShared('vue');
-const ALIGNMENT = ['start', 'end', 'center'];
-const SPACE = ['space-between', 'space-around', 'space-evenly'];
-function makeRowProps(prefix, def) {
-  return breakpoints.reduce((props, val) => {
-    const prefixKey = prefix + capitalize(val);
-    props[prefixKey] = def();
-    return props;
-  }, {});
-}
-const ALIGN_VALUES = [...ALIGNMENT, 'baseline', 'stretch'];
-const alignValidator = str => ALIGN_VALUES.includes(str);
-const alignProps = makeRowProps('align', () => ({
-  type: String,
-  default: null,
-  validator: alignValidator
-}));
-const JUSTIFY_VALUES = [...ALIGNMENT, ...SPACE];
-const justifyValidator = str => JUSTIFY_VALUES.includes(str);
-const justifyProps = makeRowProps('justify', () => ({
-  type: String,
-  default: null,
-  validator: justifyValidator
-}));
-const ALIGN_CONTENT_VALUES = [...ALIGNMENT, ...SPACE, 'stretch'];
-const alignContentValidator = str => ALIGN_CONTENT_VALUES.includes(str);
-const alignContentProps = makeRowProps('alignContent', () => ({
-  type: String,
-  default: null,
-  validator: alignContentValidator
-}));
-const propMap = {
-  align: Object.keys(alignProps),
-  justify: Object.keys(justifyProps),
-  alignContent: Object.keys(alignContentProps)
-};
-const classMap = {
-  align: 'align',
-  justify: 'justify',
-  alignContent: 'align-content'
-};
-function breakpointClass(type, prop, val) {
-  let className = classMap[type];
-  if (val == null) {
-    return undefined;
-  }
-  if (prop) {
-    // alignSm -> Sm
-    const breakpoint = prop.replace(type, '');
-    className += `-${breakpoint}`;
-  }
-  // .align-items-sm-center
-  className += `-${val}`;
-  return className.toLowerCase();
-}
-const makeVRowProps = propsFactory({
-  dense: Boolean,
-  noGutters: Boolean,
-  align: {
-    type: String,
-    default: null,
-    validator: alignValidator
-  },
-  ...alignProps,
-  justify: {
-    type: String,
-    default: null,
-    validator: justifyValidator
-  },
-  ...justifyProps,
-  alignContent: {
-    type: String,
-    default: null,
-    validator: alignContentValidator
-  },
-  ...alignContentProps,
-  ...makeComponentProps(),
-  ...makeTagProps()
-}, 'VRow');
-const VRow = genericComponent()({
-  name: 'VRow',
-  props: makeVRowProps(),
-  setup(props, _ref) {
-    let {
-      slots
-    } = _ref;
-    const classes = computed$1(() => {
-      const classList = [];
-
-      // Loop through `align`, `justify`, `alignContent` breakpoint props
-      let type;
-      for (type in propMap) {
-        propMap[type].forEach(prop => {
-          const value = props[prop];
-          const className = breakpointClass(type, prop, value);
-          if (className) classList.push(className);
-        });
-      }
-      classList.push({
-        'v-row--no-gutters': props.noGutters,
-        'v-row--dense': props.dense,
-        [`align-${props.align}`]: props.align,
-        [`justify-${props.justify}`]: props.justify,
-        [`align-content-${props.alignContent}`]: props.alignContent
-      });
-      return classList;
-    });
-    return () => h(props.tag, {
-      class: ['v-row', classes.value, props.class],
-      style: props.style
-    }, slots.default?.());
-  }
-});
-
-const {createElementVNode:_createElementVNode$1,normalizeClass:_normalizeClass,normalizeStyle:_normalizeStyle,Fragment:_Fragment$1,createVNode:_createVNode$1,mergeProps:_mergeProps} = await importShared('vue');
-const {ref: ref$1,toRef,useId} = await importShared('vue');
-const makeVSwitchProps = propsFactory({
-  indeterminate: Boolean,
-  inset: Boolean,
-  flat: Boolean,
-  loading: {
-    type: [Boolean, String],
-    default: false
-  },
-  ...makeVInputProps(),
-  ...makeVSelectionControlProps()
-}, 'VSwitch');
-const VSwitch = genericComponent()({
-  name: 'VSwitch',
-  inheritAttrs: false,
-  props: makeVSwitchProps(),
-  emits: {
-    'update:focused': focused => true,
-    'update:modelValue': value => true,
-    'update:indeterminate': value => true
-  },
-  setup(props, _ref) {
-    let {
-      attrs,
-      slots
-    } = _ref;
-    const indeterminate = useProxiedModel(props, 'indeterminate');
-    const model = useProxiedModel(props, 'modelValue');
-    const {
-      loaderClasses
-    } = useLoader(props);
-    const {
-      isFocused,
-      focus,
-      blur
-    } = useFocus(props);
-    const control = ref$1();
-    const inputRef = ref$1();
-    const isForcedColorsModeActive = SUPPORTS_MATCH_MEDIA && window.matchMedia('(forced-colors: active)').matches;
-    const loaderColor = toRef(() => {
-      return typeof props.loading === 'string' && props.loading !== '' ? props.loading : props.color;
-    });
-    const uid = useId();
-    const id = toRef(() => props.id || `switch-${uid}`);
-    function onChange() {
-      if (indeterminate.value) {
-        indeterminate.value = false;
-      }
-    }
-    function onTrackClick(e) {
-      e.stopPropagation();
-      e.preventDefault();
-      control.value?.input?.click();
-    }
-    useRender(() => {
-      const [rootAttrs, controlAttrs] = filterInputAttrs(attrs);
-      const inputProps = VInput.filterProps(props);
-      const controlProps = VSelectionControl.filterProps(props);
-      return _createVNode$1(VInput, _mergeProps({
-        "ref": inputRef,
-        "class": ['v-switch', {
-          'v-switch--flat': props.flat
-        }, {
-          'v-switch--inset': props.inset
-        }, {
-          'v-switch--indeterminate': indeterminate.value
-        }, loaderClasses.value, props.class]
-      }, rootAttrs, inputProps, {
-        "modelValue": model.value,
-        "onUpdate:modelValue": $event => model.value = $event,
-        "id": id.value,
-        "focused": isFocused.value,
-        "style": props.style
-      }), {
-        ...slots,
-        default: _ref2 => {
-          let {
-            id,
-            messagesId,
-            isDisabled,
-            isReadonly,
-            isValid
-          } = _ref2;
-          const slotProps = {
-            model,
-            isValid
-          };
-          return _createVNode$1(VSelectionControl, _mergeProps({
-            "ref": control
-          }, controlProps, {
-            "modelValue": model.value,
-            "onUpdate:modelValue": [$event => model.value = $event, onChange],
-            "id": id.value,
-            "aria-describedby": messagesId.value,
-            "type": "checkbox",
-            "aria-checked": indeterminate.value ? 'mixed' : undefined,
-            "disabled": isDisabled.value,
-            "readonly": isReadonly.value,
-            "onFocus": focus,
-            "onBlur": blur
-          }, controlAttrs), {
-            ...slots,
-            default: _ref3 => {
-              let {
-                backgroundColorClasses,
-                backgroundColorStyles
-              } = _ref3;
-              return _createElementVNode$1("div", {
-                "class": _normalizeClass(['v-switch__track', !isForcedColorsModeActive ? backgroundColorClasses.value : undefined]),
-                "style": _normalizeStyle(backgroundColorStyles.value),
-                "onClick": onTrackClick
-              }, [slots['track-true'] && _createElementVNode$1("div", {
-                "key": "prepend",
-                "class": "v-switch__track-true"
-              }, [slots['track-true'](slotProps)]), slots['track-false'] && _createElementVNode$1("div", {
-                "key": "append",
-                "class": "v-switch__track-false"
-              }, [slots['track-false'](slotProps)])]);
-            },
-            input: _ref4 => {
-              let {
-                inputNode,
-                icon,
-                backgroundColorClasses,
-                backgroundColorStyles
-              } = _ref4;
-              return _createElementVNode$1(_Fragment$1, null, [inputNode, _createElementVNode$1("div", {
-                "class": _normalizeClass(['v-switch__thumb', {
-                  'v-switch__thumb--filled': icon || props.loading
-                }, props.inset || isForcedColorsModeActive ? undefined : backgroundColorClasses.value]),
-                "style": _normalizeStyle(props.inset ? undefined : backgroundColorStyles.value)
-              }, [slots.thumb ? _createVNode$1(VDefaultsProvider, {
-                "defaults": {
-                  VIcon: {
-                    icon,
-                    size: 'x-small'
-                  }
-                }
-              }, {
-                default: () => [slots.thumb({
-                  ...slotProps,
-                  icon
-                })]
-              }) : _createVNode$1(VScaleTransition, null, {
-                default: () => [!props.loading ? icon && _createVNode$1(VIcon, {
-                  "key": String(icon),
-                  "icon": icon,
-                  "size": "x-small"
-                }, null) : _createVNode$1(LoaderSlot, {
-                  "name": "v-switch",
-                  "active": true,
-                  "color": isValid.value === false ? undefined : loaderColor.value
-                }, {
-                  default: slotProps => slots.loader ? slots.loader(slotProps) : _createVNode$1(VProgressCircular, {
-                    "active": slotProps.isActive,
-                    "color": slotProps.color,
-                    "indeterminate": true,
-                    "size": "16",
-                    "width": "2"
-                  }, null)
-                })]
-              })])]);
-            }
-          });
-        }
-      });
-    });
-    return forwardRefs({}, inputRef);
-  }
-});
-
-const {unref:_unref,openBlock:_openBlock,createBlock:_createBlock,createCommentVNode:_createCommentVNode,createVNode:_createVNode,withCtx:_withCtx,createElementVNode:_createElementVNode,toDisplayString:_toDisplayString,createTextVNode:_createTextVNode,renderList:_renderList,Fragment:_Fragment,createElementBlock:_createElementBlock} = await importShared('vue');
+const {resolveComponent:_resolveComponent,openBlock:_openBlock,createBlock:_createBlock,createCommentVNode:_createCommentVNode,createVNode:_createVNode,withCtx:_withCtx,createElementVNode:_createElementVNode,toDisplayString:_toDisplayString,createTextVNode:_createTextVNode,renderList:_renderList,Fragment:_Fragment,createElementBlock:_createElementBlock} = await importShared('vue');
 
 
 const _hoisted_1 = { class: "d-flex align-center flex-wrap ga-3 mb-4" };
@@ -421,6 +15,9 @@ const _hoisted_8 = { class: "d-flex align-center flex-wrap ga-2" };
 const _hoisted_9 = { class: "text-caption text-medium-emphasis" };
 
 const {computed,nextTick,onMounted,reactive,ref} = await importShared('vue');
+
+// Vuetify 控件由宿主全局注册（MoviePilot-Frontend createVuetify components），
+// 模板直接使用 <v-*> 标签，不再在插件内打包第二份 Vuetify（开发指南 8.2/8.3）。
 
 
 const _sfc_main = {
@@ -710,15 +307,32 @@ async function runCheck() {
 onMounted(load);
 
 return (_ctx, _cache) => {
+  const _component_v_progress_linear = _resolveComponent("v-progress-linear");
+  const _component_v_icon = _resolveComponent("v-icon");
+  const _component_v_avatar = _resolveComponent("v-avatar");
+  const _component_v_alert = _resolveComponent("v-alert");
+  const _component_v_switch = _resolveComponent("v-switch");
+  const _component_v_text_field = _resolveComponent("v-text-field");
+  const _component_v_col = _resolveComponent("v-col");
+  const _component_v_row = _resolveComponent("v-row");
+  const _component_v_divider = _resolveComponent("v-divider");
+  const _component_v_select = _resolveComponent("v-select");
+  const _component_v_btn = _resolveComponent("v-btn");
+  const _component_v_chip = _resolveComponent("v-chip");
+  const _component_v_spacer = _resolveComponent("v-spacer");
+  const _component_v_card_text = _resolveComponent("v-card-text");
+  const _component_v_card = _resolveComponent("v-card");
+  const _component_v_sheet = _resolveComponent("v-sheet");
+
   return (_openBlock(), _createElementBlock("div", {
     ref_key: "panelEl",
     ref: panelEl,
     class: "ra-settings"
   }, [
-    _createVNode(_unref(VSheet), { color: "transparent" }, {
+    _createVNode(_component_v_sheet, { color: "transparent" }, {
       default: _withCtx(() => [
         (loading.value)
-          ? (_openBlock(), _createBlock(_unref(VProgressLinear), {
+          ? (_openBlock(), _createBlock(_component_v_progress_linear, {
               key: 0,
               color: "primary",
               indeterminate: "",
@@ -727,14 +341,14 @@ return (_ctx, _cache) => {
             }))
           : _createCommentVNode("", true),
         _createElementVNode("div", _hoisted_1, [
-          _createVNode(_unref(VAvatar), {
+          _createVNode(_component_v_avatar, {
             color: "primary",
             variant: "tonal",
             rounded: "lg",
             size: "44"
           }, {
             default: _withCtx(() => [
-              _createVNode(_unref(VIcon), {
+              _createVNode(_component_v_icon, {
                 icon: "mdi-movie-open-cog",
                 size: "26"
               })
@@ -747,7 +361,7 @@ return (_ctx, _cache) => {
           ])
         ]),
         (notice.value)
-          ? (_openBlock(), _createBlock(_unref(VAlert), {
+          ? (_openBlock(), _createBlock(_component_v_alert, {
               key: 1,
               type: "success",
               variant: "tonal",
@@ -763,7 +377,7 @@ return (_ctx, _cache) => {
             }))
           : _createCommentVNode("", true),
         (failures.value.length)
-          ? (_openBlock(), _createBlock(_unref(VAlert), {
+          ? (_openBlock(), _createBlock(_component_v_alert, {
               key: 2,
               type: "error",
               variant: "tonal",
@@ -781,7 +395,7 @@ return (_ctx, _cache) => {
               _: 1
             }))
           : _createCommentVNode("", true),
-        _createVNode(_unref(VSwitch), {
+        _createVNode(_component_v_switch, {
           modelValue: form.enabled,
           "onUpdate:modelValue": [
             _cache[1] || (_cache[1] = $event => ((form.enabled) = $event)),
@@ -792,17 +406,17 @@ return (_ctx, _cache) => {
           label: "启用浣熊成人刮削",
           messages: form.enabled ? '已启用：保存后按间隔自动巡检下载目录。' : '已停用：保存后不会开始新的自动巡检。'
         }, null, 8, ["modelValue", "messages"]),
-        _createVNode(_unref(VRow), {
+        _createVNode(_component_v_row, {
           dense: "",
           class: "mt-1"
         }, {
           default: _withCtx(() => [
-            _createVNode(_unref(VCol), {
+            _createVNode(_component_v_col, {
               cols: "12",
               md: "6"
             }, {
               default: _withCtx(() => [
-                _createVNode(_unref(VTextField), {
+                _createVNode(_component_v_text_field, {
                   modelValue: form.url,
                   "onUpdate:modelValue": [
                     _cache[2] || (_cache[2] = $event => ((form.url) = $event)),
@@ -822,12 +436,12 @@ return (_ctx, _cache) => {
               ]),
               _: 1
             }),
-            _createVNode(_unref(VCol), {
+            _createVNode(_component_v_col, {
               cols: "12",
               md: "6"
             }, {
               default: _withCtx(() => [
-                _createVNode(_unref(VTextField), {
+                _createVNode(_component_v_text_field, {
                   modelValue: form.token,
                   "onUpdate:modelValue": [
                     _cache[3] || (_cache[3] = $event => ((form.token) = $event)),
@@ -853,9 +467,9 @@ return (_ctx, _cache) => {
           ]),
           _: 1
         }),
-        _createVNode(_unref(VDivider), { class: "my-4" }),
+        _createVNode(_component_v_divider, { class: "my-4" }),
         _createElementVNode("div", _hoisted_4, [
-          _createVNode(_unref(VIcon), {
+          _createVNode(_component_v_icon, {
             color: "primary",
             icon: "mdi-folder-link-outline",
             class: "mt-1"
@@ -866,19 +480,19 @@ return (_ctx, _cache) => {
           ], -1))
         ]),
         (directories.value.length)
-          ? (_openBlock(), _createBlock(_unref(VRow), {
+          ? (_openBlock(), _createBlock(_component_v_row, {
               key: 3,
               dense: "",
               align: "center",
               class: "mb-2"
             }, {
               default: _withCtx(() => [
-                _createVNode(_unref(VCol), {
+                _createVNode(_component_v_col, {
                   cols: "12",
                   sm: "8"
                 }, {
                   default: _withCtx(() => [
-                    _createVNode(_unref(VSelect), {
+                    _createVNode(_component_v_select, {
                       modelValue: pick.value,
                       "onUpdate:modelValue": [
                         _cache[5] || (_cache[5] = $event => ((pick).value = $event)),
@@ -897,12 +511,12 @@ return (_ctx, _cache) => {
                   ]),
                   _: 1
                 }),
-                _createVNode(_unref(VCol), {
+                _createVNode(_component_v_col, {
                   cols: "12",
                   sm: "4"
                 }, {
                   default: _withCtx(() => [
-                    _createVNode(_unref(VBtn), {
+                    _createVNode(_component_v_btn, {
                       color: "primary",
                       variant: "tonal",
                       block: "",
@@ -924,7 +538,7 @@ return (_ctx, _cache) => {
             }))
           : _createCommentVNode("", true),
         (!form.bindings.length)
-          ? (_openBlock(), _createBlock(_unref(VAlert), {
+          ? (_openBlock(), _createBlock(_component_v_alert, {
               key: 4,
               type: "info",
               variant: "tonal",
@@ -938,17 +552,17 @@ return (_ctx, _cache) => {
             }))
           : _createCommentVNode("", true),
         (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(form.bindings, (row, index) => {
-          return (_openBlock(), _createBlock(_unref(VCard), {
+          return (_openBlock(), _createBlock(_component_v_card, {
             key: row.id,
             variant: "tonal",
             rounded: "lg",
             class: "ra-binding-row mb-3"
           }, {
             default: _withCtx(() => [
-              _createVNode(_unref(VCardText), null, {
+              _createVNode(_component_v_card_text, null, {
                 default: _withCtx(() => [
                   _createElementVNode("div", _hoisted_5, [
-                    _createVNode(_unref(VChip), {
+                    _createVNode(_component_v_chip, {
                       size: "small",
                       color: "primary",
                       variant: "tonal",
@@ -959,8 +573,8 @@ return (_ctx, _cache) => {
                       ]),
                       _: 2
                     }, 1024),
-                    _createVNode(_unref(VSpacer)),
-                    _createVNode(_unref(VSwitch), {
+                    _createVNode(_component_v_spacer),
+                    _createVNode(_component_v_switch, {
                       modelValue: row.enabled,
                       "onUpdate:modelValue": [$event => ((row.enabled) = $event), onEdit],
                       color: "primary",
@@ -969,7 +583,7 @@ return (_ctx, _cache) => {
                       inset: "",
                       "hide-details": ""
                     }, null, 8, ["modelValue", "onUpdate:modelValue"]),
-                    _createVNode(_unref(VBtn), {
+                    _createVNode(_component_v_btn, {
                       variant: "text",
                       color: "error",
                       size: "small",
@@ -982,14 +596,14 @@ return (_ctx, _cache) => {
                       _: 1
                     }, 8, ["onClick"])
                   ]),
-                  _createVNode(_unref(VRow), { dense: "" }, {
+                  _createVNode(_component_v_row, { dense: "" }, {
                     default: _withCtx(() => [
-                      _createVNode(_unref(VCol), {
+                      _createVNode(_component_v_col, {
                         cols: "12",
                         md: "6"
                       }, {
                         default: _withCtx(() => [
-                          _createVNode(_unref(VTextField), {
+                          _createVNode(_component_v_text_field, {
                             modelValue: row.name,
                             "onUpdate:modelValue": [$event => ((row.name) = $event), onEdit],
                             label: "名称",
@@ -1001,12 +615,12 @@ return (_ctx, _cache) => {
                         ]),
                         _: 2
                       }, 1024),
-                      _createVNode(_unref(VCol), {
+                      _createVNode(_component_v_col, {
                         cols: "12",
                         md: "6"
                       }, {
                         default: _withCtx(() => [
-                          _createVNode(_unref(VSelect), {
+                          _createVNode(_component_v_select, {
                             modelValue: row.media_profile,
                             "onUpdate:modelValue": [$event => ((row.media_profile) = $event), onEdit],
                             items: profileItems,
@@ -1018,9 +632,9 @@ return (_ctx, _cache) => {
                         ]),
                         _: 2
                       }, 1024),
-                      _createVNode(_unref(VCol), { cols: "12" }, {
+                      _createVNode(_component_v_col, { cols: "12" }, {
                         default: _withCtx(() => [
-                          _createVNode(_unref(VTextField), {
+                          _createVNode(_component_v_text_field, {
                             modelValue: row.download_root,
                             "onUpdate:modelValue": [$event => ((row.download_root) = $event), onEdit],
                             label: "下载目录（保持只读）",
@@ -1036,9 +650,9 @@ return (_ctx, _cache) => {
                         ]),
                         _: 2
                       }, 1024),
-                      _createVNode(_unref(VCol), { cols: "12" }, {
+                      _createVNode(_component_v_col, { cols: "12" }, {
                         default: _withCtx(() => [
-                          _createVNode(_unref(VTextField), {
+                          _createVNode(_component_v_text_field, {
                             modelValue: row.library_root,
                             "onUpdate:modelValue": [$event => ((row.library_root) = $event), onEdit],
                             label: "媒体库根目录（硬链接目标）",
@@ -1065,7 +679,7 @@ return (_ctx, _cache) => {
           }, 1024))
         }), 128)),
         _createElementVNode("div", _hoisted_6, [
-          _createVNode(_unref(VBtn), {
+          _createVNode(_component_v_btn, {
             variant: "tonal",
             color: "primary",
             "prepend-icon": "mdi-plus",
@@ -1078,9 +692,9 @@ return (_ctx, _cache) => {
           }),
           _cache[15] || (_cache[15] = _createElementVNode("span", { class: "text-caption text-medium-emphasis" }, "两个目录须为真实绝对路径，且互不重叠。", -1))
         ]),
-        _createVNode(_unref(VDivider), { class: "my-4" }),
+        _createVNode(_component_v_divider, { class: "my-4" }),
         _createElementVNode("div", _hoisted_7, [
-          _createVNode(_unref(VIcon), {
+          _createVNode(_component_v_icon, {
             color: "primary",
             icon: "mdi-timer-cog-outline",
             class: "mt-1"
@@ -1090,14 +704,14 @@ return (_ctx, _cache) => {
             _createElementVNode("div", { class: "text-caption text-medium-emphasis" }, "启用且配置完整后，后台定时任务按间隔自动巡检。")
           ], -1))
         ]),
-        _createVNode(_unref(VRow), { dense: "" }, {
+        _createVNode(_component_v_row, { dense: "" }, {
           default: _withCtx(() => [
-            _createVNode(_unref(VCol), {
+            _createVNode(_component_v_col, {
               cols: "12",
               sm: "6"
             }, {
               default: _withCtx(() => [
-                _createVNode(_unref(VTextField), {
+                _createVNode(_component_v_text_field, {
                   modelValue: form.interval,
                   "onUpdate:modelValue": [
                     _cache[6] || (_cache[6] = $event => ((form.interval) = $event)),
@@ -1120,12 +734,12 @@ return (_ctx, _cache) => {
               ]),
               _: 1
             }),
-            _createVNode(_unref(VCol), {
+            _createVNode(_component_v_col, {
               cols: "12",
               sm: "6"
             }, {
               default: _withCtx(() => [
-                _createVNode(_unref(VTextField), {
+                _createVNode(_component_v_text_field, {
                   modelValue: form.limit,
                   "onUpdate:modelValue": [
                     _cache[7] || (_cache[7] = $event => ((form.limit) = $event)),
@@ -1152,7 +766,7 @@ return (_ctx, _cache) => {
           _: 1
         }),
         (checkResult.value)
-          ? (_openBlock(), _createBlock(_unref(VAlert), {
+          ? (_openBlock(), _createBlock(_component_v_alert, {
               key: 5,
               type: checkResult.value.state === 'ok' ? 'success' : checkResult.value.state === 'warn' ? 'warning' : 'error',
               variant: "tonal",
@@ -1171,16 +785,16 @@ return (_ctx, _cache) => {
               _: 1
             }, 8, ["type", "title"]))
           : _createCommentVNode("", true),
-        _createVNode(_unref(VDivider), { class: "my-4" }),
+        _createVNode(_component_v_divider, { class: "my-4" }),
         _createElementVNode("div", _hoisted_8, [
-          _createVNode(_unref(VIcon), {
+          _createVNode(_component_v_icon, {
             size: "small",
             color: "medium-emphasis",
             icon: "mdi-information-outline"
           }),
           _createElementVNode("span", _hoisted_9, _toDisplayString(loading.value ? '正在读取配置…' : summary.value), 1),
-          _createVNode(_unref(VSpacer)),
-          _createVNode(_unref(VBtn), {
+          _createVNode(_component_v_spacer),
+          _createVNode(_component_v_btn, {
             variant: "tonal",
             "prepend-icon": "mdi-shield-check",
             loading: checking.value,
@@ -1192,7 +806,7 @@ return (_ctx, _cache) => {
             ]))]),
             _: 1
           }, 8, ["loading", "disabled"]),
-          _createVNode(_unref(VBtn), {
+          _createVNode(_component_v_btn, {
             color: "primary",
             "prepend-icon": "mdi-content-save",
             loading: saving.value,
@@ -1213,6 +827,6 @@ return (_ctx, _cache) => {
 }
 
 };
-const SettingsPanel = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-3605f116"]]);
+const SettingsPanel = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-9fbc7630"]]);
 
 export { SettingsPanel as S };

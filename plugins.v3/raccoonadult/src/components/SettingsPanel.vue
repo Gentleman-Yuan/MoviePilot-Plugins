@@ -1,9 +1,7 @@
 <script setup>
 import { computed, nextTick, onMounted, reactive, ref } from 'vue'
-import {
-  VAlert, VAvatar, VBtn, VCard, VCardText, VChip, VCol, VDivider, VIcon,
-  VProgressLinear, VRow, VSelect, VSheet, VSpacer, VSwitch, VTextField,
-} from '../ui.js'
+// Vuetify 控件由宿主全局注册（MoviePilot-Frontend createVuetify components），
+// 模板直接使用 <v-*> 标签，不再在插件内打包第二份 Vuetify（开发指南 8.2/8.3）。
 
 const props = defineProps({
   initialConfig: { type: Object, default: () => ({}) },
