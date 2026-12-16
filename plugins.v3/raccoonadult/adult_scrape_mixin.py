@@ -251,12 +251,28 @@ class AdultScrapeMixin:
             # cooldown with UpgradeRequired logins.
             manual_token = str(
                 getattr(self, "_adult_javdb_token", "") or "").strip() or None
+            # JD2 device credentials: reuse the pair this account got
+            # from an earlier registration so the plugin does not
+            # mint a new device on every restart.
+            saved_devices = self._state.get("adult_device_creds") or {}
+            saved_device = (
+                saved_devices.get(user) if isinstance(saved_devices, dict) else None
+            )
+            device_id = device_secret = None
+            if isinstance(saved_device, dict):
+                device_id = str(saved_device.get("device_id") or "").strip() or None
+                device_secret = str(
+                    saved_device.get("device_secret") or "").strip() or None
             client = JavDBClient(user, password, self._jdb_request,
                                  proxies=self._jdb_proxies(),
                                  device_uuid=device_uuid,
                                  log=lambda message: logger.warning(message),
                                  manual_token=manual_token,
-                                 on_token_obtained=self._adult_on_javdb_token)
+                                 on_token_obtained=self._adult_on_javdb_token,
+                                 device_id=device_id,
+                                 device_secret=device_secret,
+                                 on_device_obtained=lambda creds, _user=user:
+                                     self._adult_on_javdb_device(_user, creds))
             hosts = self._state.get("adult_api_hosts") or {}
             cached = hosts.get(user)
             if cached is None and user == str(
@@ -297,6 +313,35 @@ class AdultScrapeMixin:
             self._adult_javdb_token = new
         except Exception as exc:
             logger.warning(f"浣熊 保存 JavDB 令牌失败: {exc}")
+
+    def _adult_on_javdb_device(self, user, credentials):
+        """Persist one account's JD2 device credentials.
+
+        JavDB's JD2 App API signs every request with a device_id and
+        device_secret issued at registration. Keeping the pair in the
+        plugin state lets a restarted plugin (or a re-created client)
+        keep signing without registering a new device every time.
+        Best-effort from the scrape path: a persistence failure only
+        costs one extra registration next time, never the scrape."""
+        if not isinstance(credentials, dict):
+            return
+        device_id = str(credentials.get("device_id") or "").strip()
+        device_secret = str(credentials.get("device_secret") or "").strip()
+        if not device_id or not device_secret:
+            return
+        try:
+            with _state_guard(self):
+                devices = self._state.get("adult_device_creds")
+                if not isinstance(devices, dict):
+                    devices = {}
+                    self._state["adult_device_creds"] = devices
+                devices[user] = {
+                    "device_id": device_id,
+                    "device_secret": device_secret,
+                }
+            self._save_state()
+        except Exception as exc:
+            logger.warning(f"浣熊 保存 JavDB 设备凭证失败: {exc}")
 
     def _adult_direct_client(self):
         """The direct-login client for the current rotation pick,
@@ -2385,4 +2430,3 @@ class AdultScrapeMixin:
                 break
             time.sleep(5)
         self._adult_scrape_pass(limit=20)
-

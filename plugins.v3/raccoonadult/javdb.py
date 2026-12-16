@@ -1,20 +1,24 @@
 """Small, dependency-free JavDB App API client.
 
 The requester is intentionally injected so importing or testing this module never
-makes a network connection. The wire protocol defaults mirror the legacy client
-in ``raccoon.__init__``.
+makes a network connection. The wire protocol follows JavDB's JD2 App API:
+a per-device registration (``POST /api/v2/devices``) followed by HMAC-SHA256
+signed requests carrying the device id/secret issued by that registration.
 """
 from dataclasses import dataclass
 import datetime
 from email.utils import parsedate_to_datetime
 from enum import Enum
 import hashlib
+import hmac
+import json
 import logging
 import re
+import secrets
 import threading
 import time
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlencode, urlparse
 import uuid
 
 
@@ -27,11 +31,19 @@ JAVDB_HOSTS = (
     "https://jdforrepam.com",
     "https://javdb.com",
 )
-JAVDB_SIGNATURE_PREFIX = (
-    "71cf27bb3c0bcdf207b64abecddc970098c7421ee7203b9cdae54478478a199e"
-    "7d5a6e1a57691123c1a931c057842fb73ba3b3c83bcd69c17ccf174081e3d8aa"
+# JD2 App API signing constants (mirrors the official app's libsecurity).
+JAVDB_APP_KEY_ID = "zgderkluz0"
+JAVDB_APP_SIGNING_KEY = (
+    "e1184d85e8e82e466ecc6d6932462eeae0ef6856f15288222234d107b1f812b6"
 )
-JAVDB_SIGNATURE_SUFFIX = "lpw6vgqzsp"
+JAVDB_JD2_VERSION = "JD2"
+JAVDB_DEVICE_REGISTER_PATH = "/api/v2/devices"
+JAVDB_APP_VERSION = "official"
+JAVDB_APP_VERSION_NUMBER = "1.9.44"
+JAVDB_USER_AGENT = "Dart/3.14 (dart:io)"
+JAVDB_ACCEPT_LANGUAGE = "zh-TW"
+JAVDB_NONCE_LENGTH = 24
+JAVDB_NONCE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 
 
 class JavDBError(Exception):
@@ -103,6 +115,40 @@ def _checked_json(response: Any) -> Any:
     return response.json()
 
 
+def _jd2_nonce(length: int = JAVDB_NONCE_LENGTH) -> str:
+    """Return a cryptographically random alphanumeric signing nonce."""
+    return "".join(secrets.choice(JAVDB_NONCE_ALPHABET) for _ in range(length))
+
+
+def _jd2_canonical(
+    method: str,
+    path: str,
+    query: str,
+    body: bytes,
+    timestamp: int,
+    nonce: str,
+    signer_id: str,
+) -> str:
+    """Build the newline-delimited payload covered by ``X-JD-Sign``."""
+    return "\n".join((
+        JAVDB_JD2_VERSION,
+        str(method).upper(),
+        path,
+        query,
+        hashlib.sha256(body).hexdigest(),
+        str(int(timestamp)),
+        nonce,
+        str(signer_id),
+    ))
+
+
+def _jd2_sign(key: str, canonical: str) -> str:
+    """HMAC-SHA256 the canonical request string and return lowercase hex."""
+    return hmac.new(
+        key.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+
 class JavDBClient:
     """JavDB client with injected I/O, time, and sleep functions.
 
@@ -112,8 +158,13 @@ class JavDBClient:
     """
 
     HOSTS = JAVDB_HOSTS
-    SIGNATURE_PREFIX = JAVDB_SIGNATURE_PREFIX
-    SIGNATURE_SUFFIX = JAVDB_SIGNATURE_SUFFIX
+    APP_KEY_ID = JAVDB_APP_KEY_ID
+    APP_SIGNING_KEY = JAVDB_APP_SIGNING_KEY
+    DEVICE_REGISTER_PATH = JAVDB_DEVICE_REGISTER_PATH
+    APP_VERSION = JAVDB_APP_VERSION
+    APP_VERSION_NUMBER = JAVDB_APP_VERSION_NUMBER
+    USER_AGENT = JAVDB_USER_AGENT
+    ACCEPT_LANGUAGE = JAVDB_ACCEPT_LANGUAGE
     HOST_CACHE_SECONDS = 24 * 60 * 60
     HARD_MAX_RETRIES = 5
     HARD_MAX_BACKOFF = 30.0
@@ -156,6 +207,9 @@ class JavDBClient:
         captcha_solve_url: Optional[str] = None,
         login_captcha_attempts: Optional[int] = None,
         on_token_obtained: Optional[Callable[[Optional[str]], None]] = None,
+        device_id: Optional[str] = None,
+        device_secret: Optional[str] = None,
+        on_device_obtained: Optional[Callable[[Dict[str, str]], None]] = None,
     ) -> None:
         if not callable(requester):
             raise TypeError("requester must be callable")
@@ -178,6 +232,19 @@ class JavDBClient:
         # persist it to config. Never required; None keeps the
         # client standalone.
         self._on_token_obtained = on_token_obtained
+        # JD2 device credentials: JavDB's new App API signs every
+        # request with a device_id/device_secret pair issued by
+        # POST /api/v2/devices. The host may hand back a persisted
+        # pair from an earlier run; otherwise the client registers
+        # once (single-flight) on its first request and reports the
+        # new pair through _on_device_obtained so it can be stored.
+        self._device_id = str(device_id or "").strip()
+        self._device_secret = str(device_secret or "").strip()
+        if not (self._device_id and self._device_secret):
+            self._device_id = ""
+            self._device_secret = ""
+        self._on_device_obtained = on_device_obtained
+        self._device_flight: Optional[threading.Event] = None
         self.captcha_solve_url = (
             (captcha_solve_url or self.CAPTCHA_SOLVE_URL).strip()
             or self.CAPTCHA_SOLVE_URL
@@ -277,8 +344,11 @@ class JavDBClient:
     def _public_params(self) -> Dict[str, str]:
         return {
             "app_channel": "official",
-            "app_version": "1.9.44",
-            "app_version_number": "10944",
+            # JD2: the App API expects the channel in app_version and
+            # the version string in app_version_number on EVERY call
+            # (the old 1.9.44/10944 pair now earns UpgradeRequired).
+            "app_version": self.APP_VERSION,
+            "app_version_number": self.APP_VERSION_NUMBER,
             "platform": "android",
             "system_version": "13",
             "device_model": "Pixel 6",
@@ -319,8 +389,15 @@ class JavDBClient:
             for marker in (
                 "unauthorized", "unauthorised", "invalid token", "token expired",
                 "token invalid", "not logged in", "please log in", "login required",
+                "loginrequired", "jwtverificationerror", "jwtexpired", "jwtinvalid",
+                "authrequired", "authenticationfailed", "tokenexpired", "tokeninvalid",
+                "invalidtoken", "invalidcredentials", "invalidpassword",
+                "invalidcaptcha", "captchainvalid", "captchaerror",
                 "未登录", "请登录", "登录失效", "登录已过期", "认证失败",
                 "令牌无效", "令牌过期", "令牌失效",
+                "請登錄", "登錄失效", "登錄已過期", "認證失敗",
+                "令牌無效", "令牌過期", "令牌失效",
+                "验证码错误", "驗證碼錯誤",
             )
         )
 
@@ -429,6 +506,165 @@ class JavDBClient:
             pass
         return exc
 
+    def _signed_headers(
+        self,
+        method: str,
+        path: str,
+        query: str,
+        body: bytes,
+        timestamp: int,
+        signing_key: str,
+        signer_id: str,
+        signer_header: str,
+    ) -> Dict[str, str]:
+        """Build the JD2 signing headers for one request."""
+        nonce = _jd2_nonce()
+        canonical = _jd2_canonical(
+            method, path, query, body, timestamp, nonce, signer_id
+        )
+        return {
+            signer_header: signer_id,
+            "X-JD-Ts": str(int(timestamp)),
+            "X-JD-Nonce": nonce,
+            "X-JD-Sign": _jd2_sign(signing_key, canonical),
+            "user-agent": self.USER_AGENT,
+            "accept-language": self.ACCEPT_LANGUAGE,
+            "connection": "keep-alive",
+        }
+
+    def _register_device(self, host: str, timeout: float) -> Dict[str, str]:
+        """Register this client as a JavDB App API device (JD2).
+
+        The returned device_id/device_secret pair signs every later
+        /api/v1..v4 request. The app key/signing key only authorize
+        this registration call (X-JD-Key).
+        """
+        path = self.DEVICE_REGISTER_PATH
+        body = json.dumps(
+            {
+                "platform": "android",
+                "app_version": self.APP_VERSION,
+                "app_version_number": self.APP_VERSION_NUMBER,
+            },
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        headers = self._signed_headers(
+            "POST", path, "", body, int(self.clock()),
+            self.APP_SIGNING_KEY, self.APP_KEY_ID, "X-JD-Key",
+        )
+        headers["content-type"] = "application/json"
+        try:
+            response = self.requester(
+                "POST", host + path, data=body, headers=headers,
+                proxies=self.proxies, timeout=timeout,
+            )
+        except Exception as exc:
+            raise self._diag_raise(
+                JavDBNetworkError(), host, path,
+                f"device_register_requester:{type(exc).__name__}") from None
+
+        try:
+            status = int(response.status_code)
+        except (AttributeError, TypeError, ValueError):
+            raise self._diag_raise(
+                JavDBProtocolError(), host, path,
+                "device_register_status_parse", response) from None
+        if status == 429:
+            raise self._diag_raise(
+                JavDBRateLimitError(self._retry_after_seconds(response)),
+                host, path, "device_register_status", response)
+        if status == 408 or status >= 500:
+            raise self._diag_raise(
+                JavDBNetworkError(), host, path,
+                "device_register_status", response)
+        # A rejected app key is a protocol/host failure here, not an
+        # account credential problem: keep it rotatable across hosts.
+        if not 200 <= status < 300:
+            raise self._diag_raise(
+                JavDBProtocolError(), host, path,
+                "device_register_status", response)
+
+        content_type = self._header(getattr(response, "headers", None), "Content-Type")
+        if not self._is_json_content_type(content_type):
+            raise self._diag_raise(
+                JavDBProtocolError(), host, path,
+                "device_register_content_type", response)
+        try:
+            payload = _checked_json(response)
+        except JavDBError:
+            raise self._diag_raise(
+                JavDBProtocolError(), host, path,
+                "device_register_body_size", response)
+        except Exception:
+            raise self._diag_raise(
+                JavDBProtocolError(), host, path,
+                "device_register_json_parse", response) from None
+        if not isinstance(payload, dict):
+            raise self._diag_raise(
+                JavDBProtocolError(), host, path,
+                "device_register_payload_type", response)
+        success = payload.get("success")
+        if not (success is True or (type(success) is int and success == 1)):
+            raise self._diag_raise(
+                JavDBProtocolError(), host, path,
+                "device_register_success_flag", response, payload)
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise self._diag_raise(
+                JavDBProtocolError(), host, path,
+                "device_register_data_type", response, payload)
+        device_id = data.get("device_id")
+        device_secret = data.get("device_secret")
+        if (not isinstance(device_id, str) or not device_id.strip()
+                or not isinstance(device_secret, str) or not device_secret.strip()):
+            raise self._diag_raise(
+                JavDBProtocolError(), host, path,
+                "device_register_credentials", response, payload)
+        return {
+            "device_id": device_id.strip(),
+            "device_secret": device_secret.strip(),
+        }
+
+    def _ensure_device(self, host: str, timeout: float) -> tuple:
+        """Return the JD2 device credentials, registering once if needed.
+
+        Registration is single-flight: concurrent callers wait for the
+        leader's attempt instead of each minting an extra device.
+        """
+        while True:
+            with self._lock:
+                if self._device_id and self._device_secret:
+                    return self._device_id, self._device_secret
+                flight = self._device_flight
+                if flight is None:
+                    flight = threading.Event()
+                    self._device_flight = flight
+                    leader = True
+                else:
+                    leader = False
+            if not leader:
+                if not flight.wait(timeout=max(float(timeout), 1.0)):
+                    raise JavDBNetworkError()
+                continue
+            try:
+                credentials = self._register_device(host, timeout)
+                with self._lock:
+                    self._device_id = credentials["device_id"]
+                    self._device_secret = credentials["device_secret"]
+                callback = self._on_device_obtained
+                if callback is not None:
+                    try:
+                        callback(dict(credentials))
+                    except Exception:
+                        pass
+                return credentials["device_id"], credentials["device_secret"]
+            finally:
+                with self._lock:
+                    if self._device_flight is flight:
+                        self._device_flight = None
+                flight.set()
+
     def _jdb_req(
         self,
         host: str,
@@ -439,46 +675,49 @@ class JavDBClient:
         form: Optional[Mapping[str, Any]] = None,
         timeout: float = 30,
     ) -> Dict[str, Any]:
-        """Issue one protocol request and validate the complete response envelope."""
+        """Issue one JD2-signed protocol request and validate the response envelope."""
         if host not in self.HOSTS:
             raise JavDBProtocolError()
-        timestamp = int(self.clock())
-        signature = hashlib.md5(
-            f"{timestamp}{self.SIGNATURE_PREFIX}".encode("utf-8")
-        ).hexdigest()
-        headers = {
-            "jdsignature": f"{timestamp}.{self.SIGNATURE_SUFFIX}.{signature}",
-            "user-agent": "Dart/3.4 (dart:io)",
-            "accept-language": "zh-CN",
-            "connection": "keep-alive",
-        }
-        if token:
-            headers["authorization"] = "Bearer " + token
+        method = str(method).upper()
+        device_id, device_secret = self._ensure_device(host, timeout)
         query = self._public_params()
         if params:
             query.update(params)
-        if path == "/api/v1/sessions":
-            # New login protocol: the version fields carry different
-            # meanings here than in the public params — app_version is
-            # the channel and app_version_number is the version string
-            # (cf. javdb-cli auth.go LoginWithCaptcha). Sending the
-            # public 1.9.44/10944 pair makes JavDB answer
-            # UpgradeRequired on login. The working value is
-            # official/1.9.43 (verified by the manual captcha login
-            # that obtained a token on 2026-12-13).
-            query["app_version"] = "official"
-            query["app_version_number"] = "1.9.43"
+        # JD2 signs the exact query string and body bytes, so encode
+        # both here (in Go url.Values.Encode order) and send the same
+        # bytes we signed instead of letting requests re-encode them.
+        query_string = urlencode(sorted(
+            (str(key), str(value))
+            for key, value in query.items()
+            if value is not None
+        ))
+        if form is None:
+            body = b""
+        else:
+            body = urlencode(sorted(
+                (str(key), str(value))
+                for key, value in form.items()
+                if value is not None
+            )).encode("utf-8")
+        headers = self._signed_headers(
+            method, path, query_string, body, int(self.clock()),
+            device_secret, device_id, "X-JD-Device",
+        )
+        if token:
+            headers["authorization"] = "Bearer " + token
+        if form is not None:
+            headers["content-type"] = "application/x-www-form-urlencoded"
         try:
             request_kwargs = {
-                "params": query,
-                "data": form,
+                "data": body if form is not None else None,
                 "headers": headers,
                 "proxies": self.proxies,
                 "timeout": timeout,
             }
             if path == "/api/v1/sessions":
                 request_kwargs["allow_redirects"] = False
-            response = self.requester(method, host + path, **request_kwargs)
+            url = host + path + ("?" + query_string if query_string else "")
+            response = self.requester(method, url, **request_kwargs)
         except Exception as exc:
             # Requester exceptions can contain request bodies or credential-bearing URLs.
             raise self._diag_raise(
