@@ -23,6 +23,7 @@ from .common import (FALLBACK_RETRY_SECONDS, _pass_serialized,
 from .javdb import JavDBProtocolError, JavDBRateLimitError
 from .safety import (SafetyError, cleanup_empty_dirs, is_within, parse_identity_key,
                      safe_remove_file, validate_path, verify_written_file)
+from .metadata import CoverFetchError
 
 
 # --- Delivered-set reconciliation (RT39) -------------------
@@ -580,7 +581,7 @@ class AdultMixin:
                 # 在管线内惰性下载——DMM pl 或 AVE 命中时字节根本
                 # 用不上，原先在管线外先全量下载、再整张丢弃。管
                 # 线真需要它时（DMM ps 命中作背景图、全落空作裁切
-                # 源）下载失败抛 JavDBProtocolError，落到下面的
+                # 源）下载失败抛 CoverFetchError，落到下面的
                 # except 里不打封面已备标记，与原先管线外预下载失
                 # 败被吞掉的净效果一致：落盘步照常重试完整管线。
                 poster_source = self._adult_place_cover_images(
@@ -598,7 +599,8 @@ class AdultMixin:
                         self._last_cover_detail
                 # 两张产物图与 Emby 文件夹级图片的目标名已在
                 # 上面的统一保留里防撞（RT16）。
-            except (OSError, SafetyError, JavDBProtocolError) as exc:
+            except (OSError, SafetyError, CoverFetchError,
+                    JavDBProtocolError) as exc:
                 logger.warning(f"浣熊 成人封面预置失败（不阻塞整理） {name}: {exc}")
                 chain = getattr(self, "_cover_chain", None)
                 if chain:
@@ -918,11 +920,14 @@ class AdultMixin:
                         except Exception as exc:
                             landing_hard = isinstance(
                                 exc, JavDBProtocolError)
+                            detail = " ".join(str(exc).split())
                             landing_error = (
-                                f"刮削落盘失败：{type(exc).__name__}")
+                                f"刮削落盘失败：{type(exc).__name__}"
+                                + (f"（{detail[:100]}）" if detail else ""))
                             logger.warning(
                                 f"浣熊 成人入库刮削落盘失败 {name}: "
-                                f"{type(exc).__name__}")
+                                f"{type(exc).__name__}"
+                                + (f": {detail[:300]}" if detail else ""))
                         if landing_error is None and apply_outcome \
                                 not in ("ok", "fallback"):
                             landing_error = (

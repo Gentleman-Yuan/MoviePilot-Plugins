@@ -120,12 +120,31 @@ def _public_ip(address):
     return mapped is None or _public_ip(str(mapped))
 
 
-def _validated_cover_url(url, resolver):
+_TUN_FAKE_IPV4_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _is_tun_fake_ipv4(ip):
+    """Recognise the RFC 2544 range used by local TUN fake-IP DNS.
+
+    This is deliberately IPv4-only and separate from ``_public_ip``: on a
+    transparent proxy the synthetic address is mapped back to the TLS SNI
+    hostname. The cover caller opts in explicitly; the default stays strict.
+    """
+    return isinstance(ip, ipaddress.IPv4Address) and ip in _TUN_FAKE_IPV4_NETWORK
+
+
+def _validated_cover_url(url, resolver, *, allow_fake_ip=False):
     """Validate a cover URL and its DNS answers.
 
     Returns ``(normalized_url, host, addresses)`` — the addresses are
     the exact IPs that passed the public-IP check, so a pinned
     transport can connect to one of them without re-resolving.
+
+    ``allow_fake_ip=True`` additionally accepts IPv4 answers in the
+    RFC 2544 198.18.0.0/15 range. MoviePilot behind a TUN proxy (Clash /
+    Mihomo fake-IP, sing-box) receives these synthetic addresses and the
+    proxy maps the pinned connection back by its SNI hostname. It does
+    not permit RFC 1918, loopback, link-local, CGNAT or any IPv6 address.
     """
     if not isinstance(url, str) or not url or "\\" in url or "#" in url or any(
         ord(ch) <= 32 or ord(ch) == 127 for ch in url
@@ -161,7 +180,9 @@ def _validated_cover_url(url, resolver):
             if family == socket.AF_INET6 and len(address) > 3 and address[3]:
                 raise ValueError("Scoped address")
             ip = ipaddress.ip_address(address[0])
-            if ip.version != (4 if family == socket.AF_INET else 6) or not _public_ip(str(ip)):
+            if ip.version != (4 if family == socket.AF_INET else 6) or not (
+                    _public_ip(str(ip))
+                    or (allow_fake_ip and _is_tun_fake_ipv4(ip))):
                 raise ValueError("Non-public address")
     except Exception:
         raise CoverFetchError("Cover DNS did not resolve exclusively to public IPs") from None
@@ -331,7 +352,8 @@ def _decode_app_image(content):
 
 
 def safe_fetch_cover(url, requester, proxies=None, resolver=socket.getaddrinfo,
-                     max_bytes=8 * 1024 * 1024, transport=None) -> bytes:
+                     max_bytes=8 * 1024 * 1024, transport=None, *,
+                     allow_fake_ip=False) -> bytes:
     """GET an allowlisted HTTPS image with at most three validated redirects.
 
     ``requester(method, url, **kwargs)`` returns a requests-like response with
@@ -346,6 +368,9 @@ def safe_fetch_cover(url, requester, proxies=None, resolver=socket.getaddrinfo,
     ``transport="pinned"`` (direct path only, no proxies) connects to the
     DNS answer validated for each hop instead of letting the requester
     re-resolve the host name — see _pinned_get.
+
+    ``allow_fake_ip=True`` opts in to IPv4 fake-IP answers in 198.18.0.0/15
+    (local TUN DNS), with the same allowlist, per-hop validation and pinning.
     """
     if type(max_bytes) is not int or max_bytes <= 0:
         raise ValueError("max_bytes must be a positive integer")
@@ -354,7 +379,8 @@ def safe_fetch_cover(url, requester, proxies=None, resolver=socket.getaddrinfo,
     if transport == "pinned" and proxies:
         raise ValueError("pinned transport cannot be combined with proxies")
     for redirects in range(4):
-        url, host, addresses = _validated_cover_url(url, resolver)
+        url, host, addresses = _validated_cover_url(
+            url, resolver, allow_fake_ip=allow_fake_ip)
         try:
             if transport == "pinned":
                 response = _pinned_get(url, host, addresses, (5, 20), max_bytes)

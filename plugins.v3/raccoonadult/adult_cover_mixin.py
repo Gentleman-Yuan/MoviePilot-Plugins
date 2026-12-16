@@ -15,7 +15,6 @@ from .adult import (ADULT_VIDEO_EXTS, atomic_write_bytes,
                     frame_candidate_timestamps)
 from .common import logger
 from .facedetect import detect_faces
-from .javdb import JavDBProtocolError
 from .javrate import cover_url_candidates
 from .metadata import (CoverFetchError, ave_bigcover_urls,
                        build_poster_detail,
@@ -128,11 +127,16 @@ class AdultCoverMixin:
         """safe_fetch_cover with the transport chosen by route: the
         direct path pins the connection to the DNS answer the SSRF
         check validated (review 2026-11-30 J-3); the proxied path
-        resolves at the (trusted) proxy and cannot pin."""
+        resolves at the (trusted) proxy and cannot pin.
+
+        allow_fake_ip covers MoviePilot itself running behind a TUN
+        fake-IP proxy: the resolver returns 198.18.0.0/15 synthetic
+        addresses, and the pinned connection carries the real hostname
+        in SNI so the TUN maps it back to the allowlisted cover host."""
         try:
             return safe_fetch_cover(
                 url, self._jdb_request, proxies=proxies,
-                transport=None if proxies else "pinned")
+                transport=None if proxies else "pinned", allow_fake_ip=True)
         except CoverFetchError as exc:
             if exc.status is not None:
                 raise
@@ -144,7 +148,7 @@ class AdultCoverMixin:
             # answer and never retries.
             return safe_fetch_cover(
                 url, self._jdb_request, proxies=proxies,
-                transport=None if proxies else "pinned")
+                transport=None if proxies else "pinned", allow_fake_ip=True)
 
     def _adult_fetch_cover(self, url):
         """Download only recognizable image content; never persist HTML as a poster."""
@@ -153,13 +157,13 @@ class AdultCoverMixin:
         try:
             return self._fetch_cover(url, proxies=self._jdb_proxies())
         except CoverFetchError as exc:
-            # RT27 diagnostics: the re-raise as JavDBProtocolError
-            # used to swallow the actual reason (DNS validation,
-            # HTTP status, content type) — log it before wrapping.
+            # 封面失败不是 JavDB 协议错误：保留 CoverFetchError，
+            # 不触发 JavDB 线路熔断，并记录实际原因（DNS 校验、
+            # HTTP 状态、内容类型等）。
             logger.warning(
                 f"浣熊 封面下载失败诊断: {exc} "
                 f"status={getattr(exc, 'status', None)}")
-            raise JavDBProtocolError() from exc
+            raise
 
     def _dmm_proxies(self):
         # DMM 的图床从插件容器直连不通、走 MoviePilot 全局代理可达
@@ -959,7 +963,7 @@ class AdultCoverMixin:
         except Exception as exc:
             logger.warning(
                 f"浣熊 西方封面解码失败: {type(exc).__name__}")
-            raise JavDBProtocolError() from exc
+            raise CoverFetchError("Western cover could not be decoded") from exc
         self._note_route("western_cover", "ok", data)
         for stem in stems:
             self._adult_write_image(stem + "-poster.jpg", data)
