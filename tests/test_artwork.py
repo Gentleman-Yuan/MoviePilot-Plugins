@@ -1,0 +1,631 @@
+# -*- coding: utf-8 -*-
+"""Offline unit tests for the standalone MetaTube-only artwork module."""
+import io
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parents[1]
+PLUGIN_DIR = ROOT / "plugins.v3" / "raccoonadult"
+if str(PLUGIN_DIR) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_DIR))
+
+import artwork  # noqa: E402
+
+
+def jpeg_bytes(size=(320, 180), color=(100, 120, 140)):
+    buffer = io.BytesIO()
+    Image.new("RGB", size, color).save(buffer, "JPEG", quality=90)
+    return buffer.getvalue()
+
+
+class TempDirCase(unittest.TestCase):
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp(prefix="artwork-test-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+    def make_lib(self, folder="ABC-123"):
+        lib_dir = os.path.join(self.root, folder)
+        os.makedirs(lib_dir, exist_ok=True)
+        return lib_dir
+
+
+class ImportTest(unittest.TestCase):
+    def test_module_imports_with_stdlib_logging_only(self):
+        self.assertEqual(artwork.logger.name, "artwork")
+        self.assertNotIn("app.sdk.logging", sys.modules)
+
+
+class FetchCoverTest(unittest.TestCase):
+    def test_uses_pinned_safe_fetch_and_retries_network_once(self):
+        calls = []
+
+        def fake(url, requester, **kwargs):
+            calls.append((url, requester, kwargs))
+            if len(calls) == 1:
+                raise artwork.CoverFetchError("temporary reset")
+            return b"image-bytes"
+
+        sentinel = object()
+        with mock.patch.object(artwork, "safe_fetch_cover", side_effect=fake):
+            result = artwork.fetch_cover("https://pics.dmm.co.jp/a.jpg", sentinel)
+        self.assertEqual(result, b"image-bytes")
+        self.assertEqual(len(calls), 2)
+        for url, requester, kwargs in calls:
+            self.assertEqual(url, "https://pics.dmm.co.jp/a.jpg")
+            self.assertIs(requester, sentinel)
+            self.assertEqual(kwargs["transport"], "pinned")
+            self.assertIs(kwargs["allow_fake_ip"], True)
+            self.assertIsNone(kwargs["proxies"])
+
+    def test_origin_status_is_not_retried(self):
+        calls = []
+
+        def fake(*args, **kwargs):
+            calls.append(1)
+            raise artwork.CoverFetchError("origin 404", status=404)
+
+        with mock.patch.object(artwork, "safe_fetch_cover", side_effect=fake):
+            with self.assertRaises(artwork.CoverFetchError):
+                artwork.fetch_cover("https://pics.dmm.co.jp/a.jpg", None)
+        self.assertEqual(len(calls), 1)
+
+
+class PlaceMetatubeCoverTest(TempDirCase):
+    def test_emby_writes_stems_and_aliases_from_metatube_url_only(self):
+        lib_dir = self.make_lib()
+        stem1 = os.path.join(lib_dir, "ABC-123")
+        stem2 = os.path.join(lib_dir, "ABC-123-2")
+        cover = jpeg_bytes((800, 438), (70, 90, 110))
+        poster = jpeg_bytes((300, 430), (200, 180, 170))
+        requester = object()
+        with mock.patch.object(artwork, "fetch_cover", return_value=cover) as fetch, \
+                mock.patch.object(artwork, "detect_faces", return_value=[(0.1, 0.1, 0.2, 0.2, 0.9)]), \
+                mock.patch.object(artwork, "proportion_poster",
+                                  return_value=(poster, {"reason": "ok"})):
+            source = artwork.place_metatube_cover(
+                requester, lib_dir, [stem1, stem2], self.root, "emby",
+                cover_url="https://pics.dmm.co.jp/digital/video/abc.jpg",
+                previews=["https://pics.dmm.co.jp/never-used.jpg"],
+                code="ABC-123", name="ABC-123")
+        self.assertEqual(source, "prop")
+        fetch.assert_called_once_with(
+            "https://pics.dmm.co.jp/digital/video/abc.jpg", requester)
+        # Both stems get poster + jacket; later stems are hard links.
+        # Under Emby the first stem's Feiniu-named jacket is renamed away
+        # below, so it is checked through the aliases instead.
+        for stem in (stem1, stem2):
+            with open(stem + "-poster.jpg", "rb") as fh:
+                self.assertEqual(fh.read(), poster)
+        with open(stem2 + ".jpg", "rb") as fh:
+            self.assertEqual(fh.read(), cover)
+        self.assertEqual(os.stat(stem1 + "-poster.jpg").st_ino,
+                         os.stat(stem2 + "-poster.jpg").st_ino)
+        # Emby aliases; first stem's Feiniu-named jacket is renamed away.
+        for alias in ("poster.jpg", "folder.jpg"):
+            path = os.path.join(lib_dir, alias)
+            self.assertTrue(os.path.isfile(path))
+            self.assertEqual(os.stat(path).st_ino,
+                             os.stat(stem1 + "-poster.jpg").st_ino)
+        for alias in ("backdrop.jpg", "ABC-123-fanart.jpg"):
+            path = os.path.join(lib_dir, alias)
+            self.assertTrue(os.path.isfile(path))
+            with open(path, "rb") as fh:
+                self.assertEqual(fh.read(), cover)
+        self.assertFalse(os.path.lexists(stem1 + ".jpg"))
+        self.assertTrue(os.path.lexists(stem2 + ".jpg"))
+
+    def test_feiniu_keeps_stem_names_and_cleans_legacy_folder_jpg(self):
+        lib_dir = self.make_lib()
+        stem = os.path.join(lib_dir, "ABC-123")
+        with open(os.path.join(lib_dir, "folder.jpg"), "wb") as fh:
+            fh.write(b"stale-folder-cover")
+        cover = jpeg_bytes((800, 438))
+        poster = jpeg_bytes((300, 430), (10, 20, 30))
+        with mock.patch.object(artwork, "fetch_cover", return_value=cover), \
+                mock.patch.object(artwork, "detect_faces", return_value=None), \
+                mock.patch.object(artwork, "proportion_poster",
+                                  return_value=(poster, {"reason": "ok"})):
+            source = artwork.place_metatube_cover(
+                None, lib_dir, [stem], self.root, "feiniu",
+                cover_url="https://pics.dmm.co.jp/a.jpg", code="ABC-123")
+        self.assertEqual(source, "prop")
+        self.assertTrue(os.path.isfile(stem + "-poster.jpg"))
+        self.assertTrue(os.path.isfile(stem + ".jpg"))
+        self.assertFalse(os.path.lexists(os.path.join(lib_dir, "folder.jpg")))
+        for alias in ("poster.jpg", "backdrop.jpg", "ABC-123-fanart.jpg"):
+            self.assertFalse(os.path.lexists(os.path.join(lib_dir, alias)))
+
+    def test_existing_cover_is_not_overwritten(self):
+        lib_dir = self.make_lib()
+        stem = os.path.join(lib_dir, "ABC-123")
+        poster_target = stem + "-poster.jpg"
+        with open(poster_target, "wb") as fh:
+            fh.write(b"keep-existing-poster")
+        cover = jpeg_bytes((800, 438))
+        poster = jpeg_bytes((300, 430), (1, 2, 3))
+        with mock.patch.object(artwork, "fetch_cover", return_value=cover), \
+                mock.patch.object(artwork, "detect_faces", return_value=None), \
+                mock.patch.object(artwork, "proportion_poster",
+                                  return_value=(poster, {"reason": "ok"})):
+            source = artwork.place_metatube_cover(
+                None, lib_dir, [stem], self.root, "feiniu",
+                cover_url="https://pics.dmm.co.jp/a.jpg")
+        self.assertEqual(source, "prop")
+        with open(poster_target, "rb") as fh:
+            self.assertEqual(fh.read(), b"keep-existing-poster")
+        with open(stem + ".jpg", "rb") as fh:
+            self.assertEqual(fh.read(), cover)
+
+    def test_download_failure_returns_none_without_writing(self):
+        lib_dir = self.make_lib()
+        stem = os.path.join(lib_dir, "ABC-123")
+        with mock.patch.object(artwork, "fetch_cover",
+                               side_effect=artwork.CoverFetchError("down")):
+            result = artwork.place_metatube_cover(
+                None, lib_dir, [stem], self.root, "feiniu",
+                cover_url="https://pics.dmm.co.jp/a.jpg")
+        self.assertIsNone(result)
+        self.assertEqual(os.listdir(lib_dir), [])
+
+    def test_missing_cover_url_does_not_fetch(self):
+        lib_dir = self.make_lib()
+        with mock.patch.object(artwork, "fetch_cover") as fetch:
+            self.assertIsNone(artwork.place_metatube_cover(
+                None, lib_dir, [os.path.join(lib_dir, "x")], self.root,
+                "feiniu", cover_url=None, previews=["https://pics.dmm.co.jp/p.jpg"]))
+        fetch.assert_not_called()
+
+    def test_low_quality_faceless_cover_uses_face_bearing_preview(self):
+        lib_dir = self.make_lib()
+        stem = os.path.join(lib_dir, "FC2-PPV-123")
+        cover = jpeg_bytes((800, 438), (20, 20, 20))
+        preview_bad = jpeg_bytes((800, 450), (30, 30, 30))
+        preview_good = jpeg_bytes((800, 450), (180, 160, 150))
+        preview_poster = jpeg_bytes((300, 430), (90, 80, 70))
+        urls = {
+            "https://pics.dmm.co.jp/cover.jpg": preview_good,
+            "https://pics.dmm.co.jp/p1.jpg": preview_bad,
+            "https://pics.dmm.co.jp/p2.jpg": preview_good,
+        }
+        calls = []
+
+        def fetch(url, requester):
+            calls.append(url)
+            if url.endswith("cover.jpg"):
+                return cover
+            return urls[url]
+
+        def faces(data):
+            if data == preview_good or data == preview_poster:
+                return [(0.4, 0.2, 0.2, 0.2, 0.9)]
+            return []
+
+        def build(data, code=None, faces=None):
+            if data == preview_good:
+                return preview_poster, "face", {"source_size": [800, 450]}
+            return cover, "original", {"source_size": [800, 438]}
+
+        with mock.patch.object(artwork, "fetch_cover", side_effect=fetch), \
+                mock.patch.object(artwork, "detect_faces", side_effect=faces), \
+                mock.patch.object(artwork, "proportion_poster",
+                                  return_value=(None, {"reason": "ratio_reject"})), \
+                mock.patch.object(artwork, "build_poster_detail", side_effect=build):
+            source = artwork.place_metatube_cover(
+                None, lib_dir, [stem], self.root, "feiniu",
+                cover_url="https://pics.dmm.co.jp/cover.jpg",
+                previews=["https://pics.dmm.co.jp/p1.jpg",
+                          "https://pics.dmm.co.jp/p2.jpg"],
+                code="FC2-PPV-123")
+        self.assertEqual(source, "face-preview")
+        self.assertEqual(calls, [
+            "https://pics.dmm.co.jp/cover.jpg",
+            "https://pics.dmm.co.jp/p1.jpg",
+            "https://pics.dmm.co.jp/p2.jpg",
+        ])
+        with open(stem + "-poster.jpg", "rb") as fh:
+            self.assertEqual(fh.read(), preview_poster)
+        with open(stem + ".jpg", "rb") as fh:
+            self.assertEqual(fh.read(), cover)
+
+    def test_faceless_cover_without_preview_uses_explicit_source_frame(self):
+        lib_dir = self.make_lib()
+        stem = os.path.join(lib_dir, "FC2-PPV-123")
+        cover = jpeg_bytes((800, 438), (10, 10, 10))
+        frame = jpeg_bytes((1280, 720), (210, 170, 150))
+        with mock.patch.object(artwork, "fetch_cover", return_value=cover), \
+                mock.patch.object(artwork, "detect_faces", return_value=[]), \
+                mock.patch.object(artwork, "proportion_poster",
+                                  return_value=(None, {"reason": "ratio_reject"})), \
+                mock.patch.object(artwork, "build_poster_detail",
+                                  return_value=(cover, "original",
+                                                {"source_size": [800, 438]})), \
+                mock.patch.object(artwork, "_frame_poster_bytes",
+                                  return_value=frame) as frame_mock:
+            source = artwork.place_metatube_cover(
+                None, lib_dir, [stem], self.root, "feiniu",
+                cover_url="https://pics.dmm.co.jp/cover.jpg",
+                code="FC2-PPV-123", source_video="/downloads/source.mp4")
+        self.assertEqual(source, "frame")
+        frame_mock.assert_called_once()
+        for suffix in ("-poster.jpg", ".jpg"):
+            with open(stem + suffix, "rb") as fh:
+                self.assertEqual(fh.read(), frame)
+
+    def test_landscape_still_is_reused_whole(self):
+        lib_dir = self.make_lib()
+        stem = os.path.join(lib_dir, "ABC-123")
+        cover = jpeg_bytes((1600, 900), (120, 130, 140))
+        with mock.patch.object(artwork, "fetch_cover", return_value=cover), \
+                mock.patch.object(artwork, "detect_faces",
+                                  return_value=[(0.1, 0.1, 0.2, 0.2, 0.9)]), \
+                mock.patch.object(artwork, "proportion_poster",
+                                  return_value=(None, {"reason": "ratio_reject"})), \
+                mock.patch.object(artwork, "build_poster_detail",
+                                  return_value=(cover, "face", {
+                                      "source_size": [1600, 900],
+                                      "image_class": "still",
+                                      "layout": None,
+                                      "panel_confident": False,
+                                  })):
+            source = artwork.place_metatube_cover(
+                None, lib_dir, [stem], self.root, "feiniu",
+                cover_url="https://pics.dmm.co.jp/still.jpg", code="ABC-123")
+        self.assertEqual(source, "original")
+        for suffix in ("-poster.jpg", ".jpg"):
+            with open(stem + suffix, "rb") as fh:
+                self.assertEqual(fh.read(), cover)
+
+    def test_target_outside_root_fails_closed(self):
+        outside = os.path.join(self.root, "outside")
+        os.makedirs(outside)
+        other_root = os.path.realpath(tempfile.mkdtemp(prefix="artwork-root-"))
+        self.addCleanup(shutil.rmtree, other_root, True)
+        cover = jpeg_bytes()
+        poster = jpeg_bytes((300, 430))
+        with mock.patch.object(artwork, "fetch_cover", return_value=cover), \
+                mock.patch.object(artwork, "detect_faces", return_value=None), \
+                mock.patch.object(artwork, "proportion_poster",
+                                  return_value=(poster, {"reason": "ok"})):
+            with self.assertRaises(artwork.SafetyError if hasattr(artwork, "SafetyError")
+                                   else Exception):
+                artwork.place_metatube_cover(
+                    None, outside, [os.path.join(outside, "stem")], other_root,
+                    "feiniu", cover_url="https://pics.dmm.co.jp/a.jpg")
+        self.assertEqual(os.listdir(outside), [])
+
+
+class FrameExtractionTest(TempDirCase):
+    def _tools(self):
+        return mock.patch.object(
+            artwork.shutil, "which",
+            side_effect=lambda name: "/usr/bin/" + name)
+
+    def test_face_frame_writes_artwork_and_emby_aliases(self):
+        lib_dir = self.make_lib()
+        stem = os.path.join(lib_dir, "ABC-123")
+        source_video = os.path.join(self.root, "source.mp4")
+        with open(source_video, "wb") as fh:
+            fh.write(b"video")
+        probe = jpeg_bytes((320, 180), (100, 120, 140))
+        full = jpeg_bytes((1280, 720), (110, 130, 150))
+        ffmpeg_calls = []
+
+        def runner(argv, timeout):
+            if os.path.basename(argv[0]) == "ffprobe":
+                return subprocess.CompletedProcess(argv, 0, b"1000.0\n", b"")
+            ffmpeg_calls.append(argv)
+            target = argv[argv.index("-y") + 1]
+            data = probe if "scale=320:-2" in argv else full
+            with open(target, "wb") as fh:
+                fh.write(data)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        def faces(data):
+            return [(0.4, 0.2, 0.2, 0.2, 0.9)] if data == probe else None
+
+        with self._tools(), mock.patch.object(artwork, "detect_faces", side_effect=faces):
+            result = artwork.extract_frame_poster(
+                source_video, lib_dir, [stem], self.root, "emby",
+                tool_runner=runner)
+        self.assertEqual(result, {"face": True})
+        # First candidate carried a face: one probe + one full-size grab.
+        self.assertEqual(len(ffmpeg_calls), 2)
+        for alias in ("poster.jpg", "folder.jpg", "backdrop.jpg",
+                      "ABC-123-fanart.jpg"):
+            path = os.path.join(lib_dir, alias)
+            self.assertTrue(os.path.isfile(path), alias)
+            with open(path, "rb") as fh:
+                self.assertEqual(fh.read(), full)
+        # Emby keeps the native -poster.jpg but renames the jacket away.
+        self.assertFalse(os.path.lexists(stem + ".jpg"))
+        self.assertTrue(os.path.isfile(stem + "-poster.jpg"))
+
+    def test_no_face_uses_first_non_black_probe_and_marks_face_false(self):
+        lib_dir = self.make_lib()
+        stem = os.path.join(lib_dir, "ABC-123")
+        source_video = os.path.join(self.root, "source.mp4")
+        with open(source_video, "wb") as fh:
+            fh.write(b"video")
+        dark = jpeg_bytes((320, 180), (0, 0, 0))
+        bright = jpeg_bytes((320, 180), (210, 210, 210))
+        full = jpeg_bytes((640, 360), (200, 200, 200))
+        full_grabs = []
+
+        def runner(argv, timeout):
+            if os.path.basename(argv[0]) == "ffprobe":
+                return subprocess.CompletedProcess(argv, 0, b"1000.0\n", b"")
+            target = argv[argv.index("-y") + 1]
+            ts = argv[argv.index("-ss") + 1]
+            if "scale=320:-2" in argv:
+                data = dark if ts == "150.00" else bright
+            else:
+                full_grabs.append(ts)
+                data = full
+            with open(target, "wb") as fh:
+                fh.write(data)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        with self._tools(), \
+                mock.patch.object(artwork, "detect_faces", return_value=None):
+            result = artwork.extract_frame_poster(
+                source_video, lib_dir, [stem], self.root, "feiniu",
+                tool_runner=runner)
+        self.assertEqual(result, {"face": False})
+        self.assertEqual(full_grabs, ["300.00"])
+        with open(stem + "-poster.jpg", "rb") as fh:
+            self.assertEqual(fh.read(), full)
+        with open(stem + ".jpg", "rb") as fh:
+            self.assertEqual(fh.read(), full)
+        self.assertFalse(os.path.lexists(os.path.join(lib_dir, "poster.jpg")))
+
+    def test_extract_does_not_overwrite_existing_poster(self):
+        lib_dir = self.make_lib()
+        stem = os.path.join(lib_dir, "ABC-123")
+        source_video = os.path.join(self.root, "source.mp4")
+        with open(source_video, "wb") as fh:
+            fh.write(b"video")
+        with open(stem + "-poster.jpg", "wb") as fh:
+            fh.write(b"existing-poster")
+        frame = jpeg_bytes((640, 360), (150, 150, 150))
+
+        def runner(argv, timeout):
+            if os.path.basename(argv[0]) == "ffprobe":
+                return subprocess.CompletedProcess(argv, 0, b"1000.0\n", b"")
+            target = argv[argv.index("-y") + 1]
+            with open(target, "wb") as fh:
+                fh.write(frame)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        with self._tools(), \
+                mock.patch.object(artwork, "detect_faces", return_value=None):
+            result = artwork.extract_frame_poster(
+                source_video, lib_dir, [stem], self.root, "feiniu",
+                tool_runner=runner)
+        self.assertEqual(result, {"face": False})
+        with open(stem + "-poster.jpg", "rb") as fh:
+            self.assertEqual(fh.read(), b"existing-poster")
+        with open(stem + ".jpg", "rb") as fh:
+            self.assertEqual(fh.read(), frame)
+
+    def test_missing_tools_or_source_returns_none(self):
+        lib_dir = self.make_lib()
+        stem = os.path.join(lib_dir, "ABC-123")
+        source_video = os.path.join(self.root, "source.mp4")
+        with open(source_video, "wb") as fh:
+            fh.write(b"video")
+        with mock.patch.object(artwork.shutil, "which", return_value=None):
+            self.assertIsNone(artwork.extract_frame_poster(
+                source_video, lib_dir, [stem], self.root, "feiniu"))
+        self.assertIsNone(artwork.extract_frame_poster(
+            os.path.join(self.root, "missing.mp4"), lib_dir, [stem],
+            self.root, "feiniu"))
+        self.assertEqual(os.listdir(lib_dir), [])
+
+    def test_ffmpeg_exceptions_do_not_propagate(self):
+        lib_dir = self.make_lib()
+        stem = os.path.join(lib_dir, "ABC-123")
+        source_video = os.path.join(self.root, "source.mp4")
+        with open(source_video, "wb") as fh:
+            fh.write(b"video")
+
+        def runner(argv, timeout):
+            raise RuntimeError("ffmpeg exploded")
+
+        with self._tools():
+            self.assertIsNone(artwork.extract_frame_poster(
+                source_video, lib_dir, [stem], self.root, "feiniu",
+                tool_runner=runner))
+        self.assertEqual(os.listdir(lib_dir), [])
+
+
+class ActorThumbsTest(TempDirCase):
+    def setUp(self):
+        super().setUp()
+        self.lib_dir = self.make_lib()
+        self.pool = os.path.join(self.root, ".actors")
+        os.makedirs(self.pool, exist_ok=True)
+
+    def test_reuses_valid_pool_avatar_without_fetching(self):
+        pooled = os.path.join(self.pool, "甲.jpg")
+        with open(pooled, "wb") as fh:
+            fh.write(b"\xff\xd8\xff\xe0" + b"0" * 16)
+        meta = {"actors": ["甲"], "actor_avatars": {"甲": "https://pics.dmm.co.jp/a.jpg"}}
+        with mock.patch.object(artwork, "fetch_cover") as fetch:
+            thumbs = artwork.actor_thumbs(None, meta, self.lib_dir, self.root)
+        self.assertEqual(thumbs, {"甲": pooled})
+        fetch.assert_not_called()
+
+    def test_downloads_avatar_into_sanitized_pool_path(self):
+        data = b"\xff\xd8\xff\xe0" + b"1" * 16
+        requested = []
+        requester = object()
+
+        def fetch(url, req):
+            requested.append((url, req))
+            return data
+
+        meta = {"actors": ["乙/Test"], "actor_avatars": {"乙/Test": "https://avking.xyz/a.jpg"}}
+        with mock.patch.object(artwork, "fetch_cover", side_effect=fetch):
+            thumbs = artwork.actor_thumbs(requester, meta, self.lib_dir, self.root)
+        target = os.path.join(self.pool, "乙_Test.jpg")
+        self.assertEqual(thumbs, {"乙/Test": target})
+        self.assertEqual(requested, [("https://avking.xyz/a.jpg", requester)])
+        with open(target, "rb") as fh:
+            self.assertEqual(fh.read(), data)
+
+    def test_missing_invalid_or_failed_avatar_is_skipped(self):
+        meta = {
+            "actors": ["丙", "丁", "戊"],
+            "actor_avatars": {
+                "丙": "javascript:alert(1)",
+                "丁": "https://avking.xyz/fail.jpg",
+            },
+        }
+        calls = []
+
+        def fetch(url, req):
+            calls.append(url)
+            raise artwork.CoverFetchError("network down")
+
+        with mock.patch.object(artwork, "fetch_cover", side_effect=fetch):
+            thumbs = artwork.actor_thumbs(None, meta, self.lib_dir, self.root)
+        self.assertEqual(thumbs, {})
+        self.assertEqual(calls, ["https://avking.xyz/fail.jpg"])
+        self.assertEqual(os.listdir(self.pool), [])
+
+    def test_bad_pool_signature_triggers_download(self):
+        target = os.path.join(self.pool, "己.jpg")
+        with open(target, "wb") as fh:
+            fh.write(b"not-an-image")
+        data = b"\x89PNG\r\n\x1a\n" + b"2" * 16
+        meta = {"actors": ["己"], "actor_avatars": {"己": "https://avking.xyz/a.png"}}
+        with mock.patch.object(artwork, "fetch_cover", return_value=data):
+            thumbs = artwork.actor_thumbs(None, meta, self.lib_dir, self.root)
+        self.assertEqual(thumbs, {"己": target})
+        with open(target, "rb") as fh:
+            self.assertEqual(fh.read(), data)
+
+
+class MetadataFilesTest(TempDirCase):
+    META = {
+        "title": "MetaTube 原标题",
+        "title_zh": "中文标题",
+        "plot": "剧情简介",
+        "date": "2026-05-21",
+        "maker": "Maker",
+        "series": "Series",
+        "score": "",
+        "source": "metatube",
+        "metatube_id": "JavBus:ABC-123",
+        "actors": ["甲"],
+        "tags": ["剧情"],
+    }
+
+    def test_movie_feiniu_replaces_stem_nfo_and_removes_legacy(self):
+        lib_dir = self.make_lib()
+        stem1 = os.path.join(lib_dir, "ABC-123")
+        stem2 = os.path.join(lib_dir, "ABC-123-2")
+        with open(stem1 + ".nfo", "wb") as fh:
+            fh.write(b"old-nfo")
+        legacy = os.path.join(lib_dir, "movie.nfo")
+        with open(legacy, "wb") as fh:
+            fh.write(b"old-legacy")
+        thumb = os.path.join(self.root, ".actors", "甲.jpg")
+        written = artwork.write_metadata_files(
+            lib_dir, [stem1, stem2], self.META, "ABC-123", {"甲": thumb},
+            root=self.root, profile="feiniu")
+        self.assertEqual(set(written), {stem1 + ".nfo", stem2 + ".nfo"})
+        with open(stem1 + ".nfo", encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("<movie>", text)
+        self.assertIn("<title>中文标题</title>", text)
+        self.assertIn('<uniqueid type="metatube">JavBus:ABC-123</uniqueid>', text)
+        self.assertIn(f"<thumb>{thumb}</thumb>", text)
+        self.assertNotIn("old-nfo", text)
+        self.assertEqual(os.stat(stem1 + ".nfo").st_ino,
+                         os.stat(stem2 + ".nfo").st_ino)
+        self.assertFalse(os.path.lexists(legacy))
+
+    def test_movie_emby_links_movie_nfo_to_first_stem(self):
+        lib_dir = self.make_lib()
+        stem1 = os.path.join(lib_dir, "ABC-123")
+        stem2 = os.path.join(lib_dir, "ABC-123-2")
+        legacy = os.path.join(lib_dir, "movie.nfo")
+        with open(legacy, "wb") as fh:
+            fh.write(b"old-legacy")
+        written = artwork.write_metadata_files(
+            lib_dir, [stem1, stem2], self.META, "ABC-123", None,
+            root=self.root, profile="emby")
+        self.assertIn(legacy, written)
+        self.assertEqual(os.stat(legacy).st_ino, os.stat(stem1 + ".nfo").st_ino)
+        self.assertEqual(os.stat(legacy).st_ino, os.stat(stem2 + ".nfo").st_ino)
+        with open(legacy, encoding="utf-8") as fh:
+            self.assertIn('<uniqueid type="metatube">JavBus:ABC-123</uniqueid>',
+                          fh.read())
+
+    def test_tv_form_writes_tvshow_episodes_and_missing_series_aliases(self):
+        lib_dir = self.make_lib()
+        stem1 = os.path.join(lib_dir, "ABC-123 S01E01")
+        stem2 = os.path.join(lib_dir, "ABC-123 S01E02")
+        legacy = os.path.join(lib_dir, "movie.nfo")
+        with open(legacy, "wb") as fh:
+            fh.write(b"old-legacy")
+        portrait = os.path.join(lib_dir, "ABC-123-poster.jpg")
+        jacket = os.path.join(lib_dir, "ABC-123.jpg")
+        with open(portrait, "wb") as fh:
+            fh.write(b"portrait")
+        with open(jacket, "wb") as fh:
+            fh.write(b"jacket")
+        # Existing folder-level alias must be kept (create-if-missing).
+        poster_alias = os.path.join(lib_dir, "poster.jpg")
+        with open(poster_alias, "wb") as fh:
+            fh.write(b"custom")
+        written = artwork.write_metadata_files(
+            lib_dir, [stem1, stem2], self.META, "ABC-123", None,
+            root=self.root, profile="feiniu",
+            episode_map={stem1: (1, 1), stem2: (1, 2)})
+        tvshow = os.path.join(lib_dir, "tvshow.nfo")
+        self.assertIn(tvshow, written)
+        with open(tvshow, encoding="utf-8") as fh:
+            tv_text = fh.read()
+        self.assertIn("<tvshow>", tv_text)
+        self.assertIn('<uniqueid type="metatube">JavBus:ABC-123</uniqueid>',
+                      tv_text)
+        for stem, episode in ((stem1, 1), (stem2, 2)):
+            self.assertIn(stem + ".nfo", written)
+            with open(stem + ".nfo", encoding="utf-8") as fh:
+                ep_text = fh.read()
+            self.assertIn("<episodedetails>", ep_text)
+            self.assertIn(f"<episode>{episode}</episode>", ep_text)
+            self.assertNotIn("<uniqueid", ep_text)
+        self.assertFalse(os.path.lexists(legacy))
+        with open(poster_alias, "rb") as fh:
+            self.assertEqual(fh.read(), b"custom")
+        folder_alias = os.path.join(lib_dir, "folder.jpg")
+        backdrop = os.path.join(lib_dir, "backdrop.jpg")
+        self.assertEqual(os.stat(folder_alias).st_ino, os.stat(portrait).st_ino)
+        self.assertEqual(os.stat(backdrop).st_ino, os.stat(jacket).st_ino)
+        self.assertIn(folder_alias, written)
+        self.assertIn(backdrop, written)
+
+    def test_write_outside_root_fails_closed(self):
+        other = os.path.realpath(tempfile.mkdtemp(prefix="artwork-other-"))
+        self.addCleanup(shutil.rmtree, other, True)
+        target_stem = os.path.join(other, "ABC-123")
+        with self.assertRaises(Exception):
+            artwork.write_metadata_files(
+                other, [target_stem], self.META, "ABC-123", None,
+                root=self.root, profile="feiniu")
+        self.assertFalse(os.path.lexists(target_stem + ".nfo"))
+
+
+if __name__ == "__main__":
+    unittest.main()

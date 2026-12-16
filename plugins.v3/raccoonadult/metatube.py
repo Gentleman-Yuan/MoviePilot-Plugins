@@ -508,3 +508,75 @@ class MetatubeClient:
             return MetatubeOutcome(MetatubeOutcomeKind.NOT_FOUND)
         return MetatubeOutcome(MetatubeOutcomeKind.FOUND,
                                _merge_records(records))
+
+    def search(self, query: str, limit: int = 12) -> List[Dict[str, Any]]:
+        """List candidate movies for the manual-match picker.
+
+        Search results are intentionally kept small and sanitized.  They
+        are only suggestions: the chosen candidate is fetched again by
+        provider and id before anything is written to the library.
+        """
+        if not isinstance(query, str):
+            raise MetatubeProtocolError()
+        text = query.strip()
+        if not text or len(text) > 200 or any(ord(ch) < 32 for ch in text):
+            raise MetatubeProtocolError()
+        try:
+            size = max(1, min(int(limit), 20))
+        except (TypeError, ValueError):
+            size = 12
+        try:
+            data = self._get("/v1/movies/search", {"q": text}, list)
+        except _MetatubeNotFoundError:
+            return []
+        results: List[Dict[str, Any]] = []
+        seen = set()
+        for item in data:
+            if not isinstance(item, dict):
+                raise MetatubeProtocolError()
+            provider = _identifier(item.get("provider"))
+            movie_id = _identifier(item.get("id"))
+            title = _text(item.get("title"))
+            if not provider or not movie_id or not title:
+                continue
+            if len(provider) > 128 or len(movie_id) > 255:
+                continue
+            identity = (provider, movie_id)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            cover = ""
+            for field in ("big_cover_url", "cover_url",
+                          "big_thumb_url", "thumb_url"):
+                cover = cover_url(item.get(field))
+                if cover:
+                    break
+            results.append({
+                "provider": provider,
+                "movie_id": movie_id,
+                "number": _text(item.get("number")) or movie_id,
+                "title": title,
+                "date": _text(item.get("release_date"))[:10],
+                "cover": cover,
+                "actors": _names(item.get("actors"))[:6],
+            })
+            if len(results) >= size:
+                break
+        return results
+
+    def lookup_identity(self, provider: str, movie_id: str) -> MetatubeOutcome:
+        """Fetch the detail record selected by a human from search results."""
+        provider_text = _identifier(provider)
+        id_text = _identifier(movie_id)
+        if not provider_text or not id_text or len(provider_text) > 128 \
+                or len(id_text) > 255 or any(
+                    ord(ch) < 32 for ch in provider_text + id_text):
+            raise MetatubeProtocolError()
+        path = "/v1/movies/" + quote(provider_text, safe="") + "/" \
+            + quote(id_text, safe="")
+        try:
+            item = self._get(path, {"lazy": "false"}, dict)
+        except _MetatubeNotFoundError:
+            return MetatubeOutcome(MetatubeOutcomeKind.NOT_FOUND)
+        meta = _normalize_movie(item, provider_text, id_text)
+        return MetatubeOutcome(MetatubeOutcomeKind.FOUND, meta)

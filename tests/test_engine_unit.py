@@ -1,0 +1,454 @@
+"""Tests for the 0.2 organizing engine.  No real network or ffmpeg is used."""
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+PLUGIN_DIR = ROOT / "plugins.v3" / "raccoonadult"
+# Load the package directory without executing its MoviePilot-facing __init__.py.
+if "raccoonadult" not in sys.modules:
+    _pkg = types.ModuleType("raccoonadult")
+    _pkg.__path__ = [str(PLUGIN_DIR)]
+    sys.modules["raccoonadult"] = _pkg
+
+from raccoonadult import artwork, engine as engine_mod
+from raccoonadult.engine import (
+    ScrapeEngine, UnsupportedEntry, code_for_entry, discover_downloads,
+    normalize_config, plan_destination,
+)
+from raccoonadult.bindings import compile_bindings
+from raccoonadult.metatube import (
+    MetatubeAuthError, MetatubeOutcome, MetatubeOutcomeKind,
+)
+from raccoonadult.store import StateStore
+
+
+FOUND = MetatubeOutcome(MetatubeOutcomeKind.FOUND, {
+    "title": "示例作品", "cover": "", "previews": [], "actors": ["演员甲"],
+    "tags": ["剧情"], "metatube_provider": "javbus", "metatube_id": "abc123",
+})
+NOT_FOUND = MetatubeOutcome(MetatubeOutcomeKind.NOT_FOUND)
+
+
+class FakeClient:
+    def __init__(self, answers):
+        self.answers = list(answers)
+        self.calls = []
+
+    def lookup(self, code):
+        self.calls.append(code)
+        answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+class ManualClient(FakeClient):
+    def __init__(self, answers, results=None):
+        super().__init__(answers)
+        self.results = list(results or [])
+        self.search_calls = []
+        self.identity_calls = []
+
+    def search(self, query, limit=12):
+        self.search_calls.append((query, limit))
+        return self.results
+
+    def lookup_identity(self, provider, movie_id):
+        self.identity_calls.append((provider, movie_id))
+        return self.answers[0]
+
+
+class EngineCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(os.path.realpath(self.tmp.name))
+        (self.root / "downloads").mkdir()
+        (self.root / "library").mkdir()
+        self.now = 10000.0
+        self.config = {
+            "enabled": True, "metatube_url": "http://mt.local:8080",
+            "metatube_token": "local-test", "scan_interval": 5, "run_limit": 5,
+            "bindings": [{"id": "anime", "name": "下载", "enabled": True,
+                          "download_root": str(self.root / "downloads"),
+                          "library_root": str(self.root / "library"),
+                          "media_profile": "emby"}],
+        }
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def engine(self, client):
+        return ScrapeEngine(self.config, [], str(self.root / "data" / "state-v2.json"),
+                            requester=lambda *a, **k: None, clock=lambda: self.now,
+                            sleeper=lambda *_: None,
+                            client_factory=lambda url, token: client)
+
+    def download(self, name, *names):
+        folder = self.root / "downloads" / name
+        folder.mkdir(parents=True)
+        for item in names or ("movie.mp4",):
+            (folder / item).write_bytes(b"video-" + item.encode())
+        return folder
+
+    def test_normalize_config_clamps_and_rejects_bad_url(self):
+        cfg = normalize_config({"enabled": 1, "metatube_url": "ftp://x",
+                                "scan_interval": 0, "run_limit": 1000}, [])
+        self.assertTrue(cfg["enabled"])
+        self.assertEqual(cfg["scan_interval"], 3)
+        self.assertEqual(cfg["run_limit"], 50)
+        self.assertEqual(cfg["metatube_url"], "")
+        self.assertIn("MetaTube", cfg["url_error"])
+        good = normalize_config({"metatube_url": "https://meta.example/v1/"}, [])
+        self.assertEqual(good["metatube_url"], "https://meta.example")
+        self.assertEqual(good["url_error"], "")
+
+    def test_legacy_directory_is_migrated_and_compiles(self):
+        dirs = [{"name": "旧目录", "download_path": str(self.root / "downloads"),
+                 "library_path": str(self.root / "library")}]
+        cfg = normalize_config({"adult_directory": "旧目录", "adult_enabled": True}, dirs)
+        compiled = compile_bindings(cfg["bindings"])
+        self.assertEqual(len(compiled.bindings), 1)
+        self.assertTrue(compiled.bindings[0].id.startswith("legacy-"))
+        self.assertEqual(compiled.bindings[0].media_profile, "feiniu")
+
+    def test_status_explains_disabled_binding_and_missing_url(self):
+        self.config["bindings"][0]["enabled"] = False
+        status = self.engine(FakeClient([FOUND])).status()
+        self.assertEqual(status["version"], "0.2.13")
+        self.assertFalse(status["configured"])
+        self.assertEqual(status["bindings"], [])
+        self.assertIn("尚未配置有效的下载目录与媒体库绑定", status["problems"])
+        self.config["metatube_url"] = ""
+        status = self.engine(FakeClient([FOUND])).status()
+        self.assertIn("尚未配置 MetaTube 服务地址", status["problems"])
+        self.assertEqual(len(status["problems"]), 2)
+
+    def test_status_reports_binding_error_and_generic_problem_once(self):
+        self.config["bindings"][0]["library_root"] = "relative/library"
+        status = self.engine(FakeClient([FOUND])).status()
+        self.assertFalse(status["configured"])
+        self.assertEqual(len(status["binding_errors"]), 1)
+        self.assertIn(self.config["bindings"][0]["name"] + "：", status["binding_errors"][0])
+        self.assertEqual(status["problems"].count("尚未配置有效的下载目录与媒体库绑定"), 1)
+        self.assertEqual(status["problems"][1], status["binding_errors"][0])
+
+    def test_discover_ignores_hidden_incomplete_and_symlinks(self):
+        self.download("SSIS-001", "a.mp4", ".hidden.mp4", "b.mp4.!qB", "cover.jpg")
+        self.download("ABP-123")
+        (self.root / "downloads" / "readme.txt").write_text("x")
+        (self.root / "downloads" / "bad.mkv").symlink_to(
+            self.root / "downloads" / "ABP-123" / "movie.mp4")
+        binding = compile_bindings(self.config["bindings"]).bindings[0]
+        entries, problems = discover_downloads(binding)
+        self.assertEqual([e.name for e in entries], ["ABP-123", "SSIS-001"])
+        self.assertEqual(problems, [])
+        names = sorted(os.path.basename(p) for p in entries[1].files)
+        self.assertEqual(names, ["a.mp4", "cover.jpg"])
+
+    def test_code_conflicts_and_multi_code_folder_are_unsupported(self):
+        self.download("SSIS-001 ABP-123")
+        self.download("mix", "SSIS-001.mp4", "ABP-123.mp4")
+        binding = compile_bindings(self.config["bindings"]).bindings[0]
+        entries, _ = discover_downloads(binding)
+        for entry in entries:
+            with self.assertRaises(UnsupportedEntry):
+                code_for_entry(entry)
+        folder_with_code = self.download("SSIS-002", "part.mp4")
+        (folder_with_code / "part.mp4").rename(folder_with_code / "另名.mp4")
+        self.assertEqual(code_for_entry(discover_downloads(binding)[0][1]), "SSIS-002")
+
+    def test_plan_multi_video_subtitles_and_sidecars(self):
+        self.download("mix", "SSIS-001-CD1.mp4", "SSIS-001-CD2.mp4",
+                      "SSIS-001-CD1.chs.srt", "SSIS-001-CD2.ass", "info.nfo", "notes.txt")
+        binding = compile_bindings(self.config["bindings"]).bindings[0]
+        entry = [e for e in discover_downloads(binding)[0] if e.name == "mix"][0]
+        plan = plan_destination(binding, entry, "SSIS-001")
+        self.assertEqual(plan.stems, ("SSIS-001 S01E01", "SSIS-001 S01E02"))
+        self.assertEqual(plan.episode_map, {"SSIS-001 S01E01": (1, 1), "SSIS-001 S01E02": (1, 2)})
+        rels = {os.path.relpath(k, entry.path): os.path.basename(v) for k, v in plan.dest_rels.items()}
+        self.assertEqual(rels["SSIS-001-CD1.chs.srt"], "SSIS-001 S01E01.chs.srt")
+        self.assertEqual(rels["SSIS-001-CD2.ass"], "SSIS-001 S01E02.ass")
+        self.assertEqual(rels["notes.txt"], "notes.txt")
+
+    def test_end_to_end_hardlink_nfo_and_skip_done(self):
+        folder = self.download("SSIS-001", "movie.mp4", "movie.chs.srt", "cover.jpg")
+        client = FakeClient([FOUND])
+        engine = self.engine(client)
+        seen = {}
+
+        def fake_write(lib_dir, stems, meta, code, thumbs, **kwargs):
+            seen.update(lib_dir=lib_dir, stems=list(stems), meta=meta, code=code,
+                        thumbs=thumbs, kwargs=kwargs)
+            Path(stems[0] + ".nfo").write_text("nfo")
+
+        with patch.object(artwork, "place_metatube_cover", return_value="cover") as place, \
+             patch.object(artwork, "extract_frame_poster") as extract, \
+             patch.object(artwork, "actor_thumbs", return_value={"演员甲": "a.jpg"}) as thumbs, \
+             patch.object(artwork, "write_metadata_files", side_effect=fake_write):
+            run = engine.run_once()
+            self.assertEqual(run["done"], 1)
+            self.assertEqual(run["failed"], 0)
+            lib = self.root / "library" / "SSIS-001"
+            for src_name, dst_name in (("movie.mp4", "SSIS-001.mp4"),
+                                       ("movie.chs.srt", "SSIS-001.chs.srt"),
+                                       ("cover.jpg", "cover.jpg")):
+                src = os.stat(folder / src_name)
+                dst = os.stat(lib / dst_name)
+                self.assertEqual((src.st_dev, src.st_ino), (dst.st_dev, dst.st_ino))
+            self.assertTrue((folder / "movie.mp4").exists())
+            place.assert_called_once()
+            expected_stem = str(self.root / "library" / "SSIS-001" / "SSIS-001")
+            self.assertEqual(place.call_args.args[2], [expected_stem])
+            self.assertEqual(place.call_args.args[1], str(self.root / "library" / "SSIS-001"))
+            self.assertEqual(place.call_args.args[3], str(self.root / "library"))
+            self.assertIsNone(place.call_args.kwargs["cover_url"])
+            self.assertEqual(place.call_args.kwargs["source_video"], str(folder / "movie.mp4"))
+            extract.assert_not_called()
+            thumbs.assert_called_once()
+            self.assertEqual(seen["stems"], [expected_stem])
+            self.assertTrue(Path(expected_stem + ".nfo").is_file())
+            self.assertEqual(seen["code"], "SSIS-001")
+            self.assertEqual(seen["kwargs"]["profile"], "emby")
+            self.assertIsNone(seen["kwargs"]["episode_map"])
+            self.assertEqual(seen["thumbs"], {"演员甲": "a.jpg"})
+            self.assertEqual(client.calls, ["SSIS-001"])
+            status = engine.status()
+            self.assertEqual(status["counts"], {"done": 1})
+            self.assertEqual(status["items"][0]["poster"], "cover")
+            self.assertEqual(status["items"][0]["title"], "示例作品")
+
+            second = engine.run_once()
+            self.assertEqual(second["processed"], 0)
+            self.assertEqual(client.calls, ["SSIS-001"])
+
+    def test_cover_fallback_to_extracted_frame(self):
+        self.download("ABP-123")
+        meta = dict(FOUND.metadata, cover="https://img.example.invalid/cover.jpg", previews=["https://img.example.invalid/p1.jpg"])
+        client = FakeClient([MetatubeOutcome(MetatubeOutcomeKind.FOUND, meta)])
+        engine = self.engine(client)
+        with patch.object(artwork, "place_metatube_cover", return_value=None) as place, \
+             patch.object(artwork, "extract_frame_poster", return_value={"face": True}) as extract, \
+             patch.object(artwork, "actor_thumbs", return_value={}), \
+             patch.object(artwork, "write_metadata_files"):
+            run = engine.run_once()
+            self.assertEqual(run["done"], 1)
+            self.assertEqual(place.call_args.kwargs["previews"], meta["previews"])
+            extract.assert_called_once()
+            self.assertEqual(engine.status()["items"][0]["poster"], "frame")
+            self.assertEqual(engine.status()["items"][0]["providers"], ["javbus"])
+
+    def test_not_found_backoff_and_retry(self):
+        self.download("ABP-123")
+        client = FakeClient([NOT_FOUND, FOUND])
+        engine = self.engine(client)
+        with patch.object(artwork, "place_metatube_cover", return_value=None), \
+             patch.object(artwork, "extract_frame_poster", return_value=None), \
+             patch.object(artwork, "actor_thumbs", return_value={}), \
+             patch.object(artwork, "write_metadata_files"):
+            first = engine.run_once()
+            self.assertEqual(first["failed"], 1)
+            row = engine.status()["items"][0]
+            self.assertEqual(row["status"], "failed")
+            self.assertEqual(row["stage"], "查询 MetaTube")
+            self.assertEqual(row["attempts"], 1)
+            self.assertEqual(row["next_retry"], self.now + 300)
+            self.assertEqual(client.calls, ["ABP-123"])
+            # Same manifest and within backoff: no repeated remote call.
+            engine.run_once()
+            self.assertEqual(client.calls, ["ABP-123"])
+            # New download content is a new retry context and is tried immediately.
+            (self.root / "downloads" / "ABP-123" / "movie.mp4").write_bytes(b"changed")
+            self.now += 1
+            run = engine.run_once()
+            self.assertEqual(run["done"], 1)
+            self.assertEqual(len(client.calls), 2)
+            # Failed -> manual retry also resets attempts and allows immediate work.
+            client.answers = [NOT_FOUND, FOUND]
+            other = self.download("SSIS-222")
+            client.calls.clear()
+            engine.run_once()
+            failed = [r for r in engine.status()["items"] if r["status"] == "failed"]
+            self.assertEqual(len(failed), 1)
+            self.assertEqual(failed[0]["attempts"], 1)
+            retried = engine.retry()
+            self.assertEqual(retried["changed"], 1)
+            self.now += 1
+            self.assertEqual(engine.run_once()["done"], 1)
+            self.assertEqual(engine.status()["counts"].get("failed", 0), 0)
+
+    def test_transport_failure_is_not_cached_as_not_found(self):
+        self.download("SSIS-001")
+        self.download("SSIS-001-copy")
+        # Both directory names map to the same unique code only if the extra
+        # text is not a second code; use two bindings instead would be overkill.
+        # Rename second to a same-code alias that resolves equal.
+        (self.root / "downloads" / "SSIS-001-copy").rename(self.root / "downloads" / "SSIS-001 副本")
+        # "副本" has no code letters, so both resolve SSIS-001.
+        binding = compile_bindings(self.config["bindings"]).bindings[0]
+        self.assertEqual([code_for_entry(e) for e in discover_downloads(binding)[0]],
+                         ["SSIS-001", "SSIS-001"])
+        from raccoonadult.metatube import MetatubeNetworkError
+        client = FakeClient([MetatubeNetworkError(), FOUND])
+        engine = self.engine(client)
+        with patch.object(artwork, "place_metatube_cover", return_value=None), \
+             patch.object(artwork, "extract_frame_poster", return_value=None), \
+             patch.object(artwork, "actor_thumbs", return_value={}), \
+             patch.object(artwork, "write_metadata_files"):
+            run = engine.run_once()
+            self.assertEqual(run["failed"], 1)
+            self.assertEqual(run["done"], 1)
+            self.assertEqual(len(client.calls), 2)
+        status = engine.status()
+        failed = [r for r in status["items"] if r["status"] == "failed"]
+        self.assertEqual(len(failed), 1)
+        self.assertNotIn("未找到", failed[0]["reason"])
+
+    def test_auth_failure_aborts_remaining_entries(self):
+        self.download("ABP-123")
+        self.download("SSIS-001")
+        client = FakeClient([MetatubeAuthError(), FOUND])
+        engine = self.engine(client)
+        run = engine.run_once()
+        self.assertTrue(run["aborted"])
+        self.assertEqual(run["processed"], 1)
+        self.assertEqual(run["failed"], 1)
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(engine.status()["counts"], {"failed": 1})
+
+    def test_existing_different_library_file_is_not_overwritten(self):
+        folder = self.download("SSIS-001")
+        lib = self.root / "library" / "SSIS-001"
+        lib.mkdir(parents=True)
+        existing = lib / "SSIS-001.mp4"
+        existing.write_bytes(b"another version")
+        client = FakeClient([FOUND])
+        engine = self.engine(client)
+        with patch.object(artwork, "place_metatube_cover") as place, \
+             patch.object(artwork, "extract_frame_poster") as extract, \
+             patch.object(artwork, "write_metadata_files") as write:
+            run = engine.run_once()
+            self.assertEqual(run["failed"], 1)
+            self.assertIn("已存在不同文件", engine.status()["items"][0]["reason"])
+            self.assertEqual(existing.read_bytes(), b"another version")
+            self.assertEqual((folder / "movie.mp4").read_bytes(), b"video-movie.mp4")
+            place.assert_not_called(); extract.assert_not_called(); write.assert_not_called()
+
+    def test_existing_same_inode_is_idempotent_after_partial_delivery(self):
+        folder = self.download("SSIS-001")
+        lib = self.root / "library" / "SSIS-001"
+        lib.mkdir(parents=True)
+        os.link(folder / "movie.mp4", lib / "SSIS-001.mp4")
+        client = FakeClient([FOUND])
+        engine = self.engine(client)
+
+        def boom(*a, **k):
+            raise OSError("disk full")
+
+        with patch.object(artwork, "place_metatube_cover", return_value=None), \
+             patch.object(artwork, "extract_frame_poster", return_value=None), \
+             patch.object(artwork, "actor_thumbs", return_value={}), \
+             patch.object(artwork, "write_metadata_files", side_effect=boom):
+            first = engine.run_once()
+            self.assertEqual(first["failed"], 1)
+        self.now += 301
+        client.answers = [FOUND]
+        with patch.object(artwork, "place_metatube_cover", return_value=None), \
+             patch.object(artwork, "extract_frame_poster", return_value=None), \
+             patch.object(artwork, "actor_thumbs", return_value={}), \
+             patch.object(artwork, "write_metadata_files"):
+            second = engine.run_once()
+            self.assertEqual(second["done"], 1)
+        self.assertEqual(os.stat(folder / "movie.mp4").st_ino, os.stat(lib / "SSIS-001.mp4").st_ino)
+
+    def test_manual_search_and_selected_provider_match(self):
+        folder = self.download("MIDA-649", "movie.mp4")
+        candidate = {"provider": "JavBus", "movie_id": "abc123", "number": "MIDA-649",
+                     "title": "示例作品", "actors": ["演员甲"]}
+        client = ManualClient([NOT_FOUND], results=[candidate])
+        engine = self.engine(client)
+
+        searched = engine.search_meta("  MIDA-649  ")
+        self.assertTrue(searched["success"])
+        self.assertEqual(searched["items"], [candidate])
+        self.assertEqual(client.search_calls, [("MIDA-649", 12)])
+        self.assertFalse(engine.search_meta("x")["success"])
+        self.assertEqual(len(client.search_calls), 1)
+
+        first = engine.run_once()
+        self.assertEqual(first["failed"], 1)
+        key = engine.status()["items"][0]["key"]
+        self.assertFalse(engine.start_manual(key, "MIDA-649", "JavBus")["started"])
+        self.assertFalse(engine.start_manual(key, "", "JavBus", "abc123")["started"])
+
+        client.answers = [FOUND]
+        with patch.object(artwork, "place_metatube_cover", return_value="cover"), \
+             patch.object(artwork, "extract_frame_poster") as extract, \
+             patch.object(artwork, "actor_thumbs", return_value={}), \
+             patch.object(artwork, "write_metadata_files"):
+            engine._run_manual_locked(key, "MIDA-649", "JavBus", "abc123")
+
+        self.assertEqual(client.identity_calls, [("JavBus", "abc123")])
+        extract.assert_not_called()
+        item = engine.status()["items"][0]
+        self.assertEqual(item["status"], "done")
+        self.assertEqual(item["stage"], "手动匹配完成")
+        self.assertEqual(item["title"], "示例作品")
+        self.assertEqual(item["code"], "MIDA-649")
+        self.assertFalse((folder / "unexpected").exists())
+        linked = self.root / "library" / "MIDA-649" / "MIDA-649.mp4"
+        self.assertEqual(os.stat(folder / "movie.mp4").st_ino, os.stat(linked).st_ino)
+
+    def test_unsupported_entries_are_reported_not_linked(self):
+        self.download("SSIS-001 ABP-123")
+        client = FakeClient([FOUND])
+        engine = self.engine(client)
+        run = engine.run_once()
+        self.assertEqual(run["unsupported"], 1)
+        self.assertEqual(client.calls, [])
+        self.assertEqual(list((self.root / "library").iterdir()), [])
+        self.assertEqual(engine.status()["items"][0]["status"], "unsupported")
+        # Unsupported does not hammer MetaTube on every tick for same content.
+        engine.run_once()
+        self.assertEqual(client.calls, [])
+
+    def test_store_corruption_is_quarantined(self):
+        path = self.root / "state.json"
+        path.write_text("{not valid json")
+        store = StateStore(str(path))
+        self.assertEqual(store.snapshot()["items"], {})
+        backups = list(self.root.glob("state.json.corrupt-*"))
+        self.assertEqual(len(backups), 1)
+        store.log("恢复")
+        store.save()
+        self.assertEqual(StateStore(str(path)).snapshot()["logs"][-1]["message"], "恢复")
+
+    def test_async_start_is_single_flight_and_stop(self):
+        self.download("SSIS-001")
+        gate = __import__("threading").Event()
+
+        class Slow:
+            def lookup(self, code):
+                gate.wait(2)
+                return NOT_FOUND
+
+        engine = self.engine(Slow())
+        first = engine.start_run()
+        self.assertTrue(first["started"])
+        second = engine.start_run()
+        self.assertFalse(second["started"])
+        self.assertIn("正在进行", second["message"])
+        gate.set()
+        engine._worker.join(3)
+        self.assertFalse(engine._worker.is_alive())
+        self.assertFalse(engine.running)
+        self.assertTrue(engine.status()["last_run"]["finished_at"])
+
+
+if __name__ == "__main__":
+    unittest.main()

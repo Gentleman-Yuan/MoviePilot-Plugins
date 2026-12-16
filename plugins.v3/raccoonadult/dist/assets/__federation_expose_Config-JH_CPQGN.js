@@ -1,0 +1,47 @@
+import { importShared } from './__federation_fn_import-JrT3xvdd.js';
+import { S as SettingsPanel } from './SettingsPanel-BKCkuHuQ.js';
+import { a8 as _export_sfc } from './_plugin-vue_export-helper-f9jHzkqn.js';
+
+const {createVNode:_createVNode,openBlock:_openBlock,createElementBlock:_createElementBlock} = await importShared('vue');
+
+
+const _hoisted_1 = { class: "ra-gear-settings" };
+
+const {computed} = await importShared('vue');
+
+
+const _sfc_main = {
+  __name: 'Config',
+  props: {
+  api: { type: Object, default: () => ({}) },
+  pluginId: { type: String, default: 'RaccoonAdult' },
+  sourcePluginId: { type: String, default: '' },
+  initialConfig: { type: Object, default: () => ({}) },
+},
+  emits: ['save', 'close'],
+  setup(__props, { emit: __emit }) {
+
+// 插件列表齿轮 / 菜单「设置」加载 ./Config：保存由 MoviePilot 宿主完成；
+// 与卡片入口复用同一个紧凑的配置面板。
+const props = __props;
+const emit = __emit;
+const effectivePluginId = computed(() => props.pluginId || props.sourcePluginId || 'RaccoonAdult');
+function forwardSave(model) { emit('save', model); }
+
+return (_ctx, _cache) => {
+  return (_openBlock(), _createElementBlock("div", _hoisted_1, [
+    _createVNode(SettingsPanel, {
+      api: __props.api,
+      "plugin-id": effectivePluginId.value,
+      "initial-config": __props.initialConfig,
+      surface: "dialog",
+      onSave: forwardSave
+    }, null, 8, ["api", "plugin-id", "initial-config"])
+  ]))
+}
+}
+
+};
+const Config = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-5a794f98"]]);
+
+export { Config as default };

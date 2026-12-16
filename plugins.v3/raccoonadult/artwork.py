@@ -1,0 +1,862 @@
+# -*- coding: utf-8 -*-
+"""Artwork and NFO delivery for the MetaTube-only adult pipeline.
+
+This module is deliberately standalone: it takes every dependency as an
+explicit argument, uses only stdlib logging, and never imports the old
+scraper mixins or any non-MetaTube metadata source.  The only images it
+ever fetches are the URLs handed to it by the caller (MetaTube's cover,
+previews and optional actor avatar URLs), all through the shared
+``metadata.safe_fetch_cover`` safety gate.
+
+Public entry points
+-------------------
+fetch_cover(url, requester)
+place_metatube_cover(requester, lib_dir, stems, root, profile, ...)
+extract_frame_poster(source_video, lib_dir, stems, root, profile)
+actor_thumbs(requester, meta, lib_dir, root)
+write_metadata_files(lib_dir, stems, meta, code, actor_thumbs=None, ...)
+write_movie_nfos / write_tv_nfos / alias_series_images
+"""
+import io
+import logging
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from urllib.parse import urlsplit
+
+try:  # package import
+    from . import metadata as _metadata
+    from .adult import (atomic_write_bytes, frame_candidate_timestamps,
+                        serialize_episode_nfo, serialize_nfo,
+                        serialize_tvshow_nfo)
+    from .facedetect import detect_faces
+    from .safety import SafetyError, validate_path, verify_written_file
+except ImportError:  # standalone import for offline unit tests
+    import metadata as _metadata
+    from adult import (atomic_write_bytes, frame_candidate_timestamps,
+                       serialize_episode_nfo, serialize_nfo,
+                       serialize_tvshow_nfo)
+    from facedetect import detect_faces
+    from safety import SafetyError, validate_path, verify_written_file
+
+logger = logging.getLogger(__name__)
+
+CoverFetchError = _metadata.CoverFetchError
+build_poster_detail = _metadata.build_poster_detail
+safe_fetch_cover = _metadata.safe_fetch_cover
+
+FRAME_NEAR_BLACK_LUMA = 12.0
+_EMBY = "emby"
+_FEINIU = "feiniu"
+
+__all__ = [
+    "fetch_cover", "place_metatube_cover", "extract_frame_poster",
+    "actor_thumbs", "write_metadata_files", "write_movie_nfos",
+    "write_tv_nfos", "alias_series_images", "proportion_poster",
+    "FRAME_NEAR_BLACK_LUMA",
+]
+
+
+def _profile(value):
+    return _EMBY if str(value or "").strip().lower() == _EMBY else _FEINIU
+
+
+# ---------------------------------------------------------------------------
+# Cover download
+# ---------------------------------------------------------------------------
+
+def fetch_cover(url, requester, *, proxies=None):
+    """Fetch one allowlisted cover with the shared SSRF-safe fetcher.
+
+    Same retry rule as the old ``_adult_fetch_cover``: a network-class
+    failure (``CoverFetchError.status is None``) is retried once on the
+    same route; a definitive origin HTTP answer is never retried.
+    """
+    transport = None if proxies else "pinned"
+    for attempt in range(2):
+        try:
+            return safe_fetch_cover(
+                url, requester, proxies=proxies, transport=transport,
+                allow_fake_ip=True)
+        except CoverFetchError as exc:
+            if exc.status is not None or attempt:
+                raise
+
+
+def _fetch_or_none(url, requester):
+    """Best-effort image fetch: logs and returns None on any failure."""
+    try:
+        return fetch_cover(url, requester)
+    except Exception as exc:  # CoverFetchError and transport failures
+        logger.warning("封面下载失败 (%s): %s", type(exc).__name__, exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Proportion-first jacket crop (pure helpers, moved from the old cover mixin)
+# ---------------------------------------------------------------------------
+
+def _proportion_cover_box(rgb):
+    """Peel only near-uniform strips continuous with their edge colour."""
+    import numpy as np
+
+    height, width = rgb.shape[:2]
+    full = (0, 0, width, height)
+
+    def strip_count(lines):
+        seed = lines[0].mean(axis=0)
+        count = 0
+        for line in lines:
+            if np.max(line.std(axis=0)) > 2.0 \
+                    or np.max(np.abs(line.mean(axis=0) - seed)) > 4.0:
+                break
+            count += 1
+        return count
+
+    top = strip_count(rgb)
+    if top == height:
+        return full
+    bottom = height - strip_count(rgb[top:][::-1])
+    if top >= bottom:
+        return full
+    middle = rgb[top:bottom].transpose(1, 0, 2)
+    left = strip_count(middle)
+    if left == width:
+        return full
+    right = width - strip_count(middle[left:][::-1])
+    if left >= right or top >= bottom:
+        return full
+    return left, top, right, bottom
+
+
+def _proportion_black_edge(gray):
+    """Leading shadow-ramp columns at one edge, capped at 8% width."""
+    import numpy as np
+
+    height, width = gray.shape
+    limit = int(width * 0.08)
+    if limit <= 0:
+        return 0
+    means = gray.mean(axis=0)
+
+    def _third_band(rows):
+        if rows.size == 0:
+            return None
+        t_means = rows.mean(axis=0)
+        t_median = float(np.median(t_means[width // 4:3 * width // 4]))
+        return (t_means < t_median * 0.55) & ((rows > 150).mean(axis=0) < 0.05)
+
+    thirds = [gray[:height // 3], gray[height // 3:2 * height // 3],
+              gray[2 * height // 3:]]
+    masks = [_third_band(t) for t in thirds]
+    masks = [m for m in masks if m is not None]
+    if masks:
+        black = masks[0].copy()
+        for mask in masks[1:]:
+            black &= mask
+    else:
+        median = float(np.median(means[width // 4:3 * width // 4]))
+        black = (means < median * 0.55) & ((gray > 150).mean(axis=0) < 0.05)
+    ok = np.zeros(width, dtype=bool)
+    for i in range(width):
+        if not black[i]:
+            continue
+        if i < 3 or (i + 2 < width and means[i + 2] > means[i] + 2.0):
+            ok[i] = True
+    start = 0
+    while start < min(2, limit) and not ok[start]:
+        start += 1
+    if start >= limit or not ok[start]:
+        return 0
+    end = start
+    while end < limit and ok[end]:
+        end += 1
+    return end
+
+
+def proportion_poster(data):
+    """RT63 jacket v3: ``(poster_bytes, detail)`` or ``(None, detail)``.
+
+    The box must measure as a DVD/Blu-ray jacket and the predicted spine
+    neighbourhood (0.524 origin) must carry enough gradient evidence;
+    otherwise the caller falls back to ``build_poster_detail``.
+    """
+    detail = {"source_size": None, "box": None, "family": None,
+              "ratio": None, "confirmation": None, "window": None,
+              "crop_box": None, "trim": None, "black_trim": None,
+              "reason": "error"}
+    try:
+        import numpy as np
+        from PIL import Image, JpegImagePlugin
+
+        with Image.open(io.BytesIO(data)) as image:
+            width, height = image.size
+            detail["source_size"] = [width, height]
+            if width * height > 50_000_000 or width < 3 or height < 1:
+                return None, detail
+            image.load()
+            rgb = image.convert("RGB")
+            box = _proportion_cover_box(np.asarray(rgb, dtype=np.float32))
+            detail["box"] = list(box)
+            bx, by, right, bottom = box
+            bw, bh = right - bx, bottom - by
+            ratio = bw / bh
+            detail["ratio"] = ratio
+            if 1.45 <= ratio <= 1.52:
+                detail["family"] = "dvd"
+            elif 1.75 <= ratio <= 1.85:
+                detail["family"] = "bluray"
+            else:
+                detail["reason"] = "ratio_reject"
+                return None, detail
+
+            gray = np.asarray(rgb.crop(box).convert("L"), dtype=np.float32)
+            gradient = np.abs(np.diff(gray, axis=1)).mean(axis=0)
+            gradient = np.convolve(gradient, np.ones(3) / 3, mode="same")
+            margin = int(bw * 0.04)
+            interior = gradient[margin:len(gradient) - margin]
+            global_max = float(interior.max()) if interior.size else 0.0
+            predicted = int(bw * 0.524)
+            radius = int(bw * 0.03)
+            nearby = gradient[max(margin, predicted - radius):
+                              min(len(gradient) - margin,
+                                  predicted + radius + 1)]
+            confidence = (float(nearby.max()) / global_max
+                          if global_max > 0 and nearby.size else 0.0)
+            detail["confirmation"] = confidence
+            if confidence < 0.4:
+                detail["reason"] = "spine_reject"
+                return None, detail
+
+            left = predicted + 2
+            window = gray[:, left:]
+            trim_left = _proportion_black_edge(window)
+            window = window[:, trim_left:]
+            trim_right = _proportion_black_edge(window[:, ::-1])
+            x0, x1 = bx + left + trim_left, right - trim_right
+            crop_box = (x0, by, x1, bottom)
+            detail.update(window=[x0, x1], crop_box=list(crop_box),
+                          trim=[2 + trim_left, trim_right],
+                          black_trim=[trim_left, trim_right])
+            poster = image.crop(crop_box)
+            out = io.BytesIO()
+            options = {}
+            if image.info.get("icc_profile"):
+                options["icc_profile"] = image.info["icc_profile"]
+            if image.format == "JPEG":
+                options["quality"] = 88
+                options["subsampling"] = JpegImagePlugin.get_sampling(image)
+            poster.save(out, format=image.format, **options)
+            detail["reason"] = "ok"
+            return out.getvalue(), detail
+    except Exception as exc:
+        detail["reason"] = "error"
+        detail["error"] = str(exc)
+        return None, detail
+
+
+# ---------------------------------------------------------------------------
+# Image path / alias helpers
+# ---------------------------------------------------------------------------
+
+def _validate(target, root):
+    validate_path(target, root, include_root=False)
+
+
+def _link_verified(source, target, root, *, replace=True):
+    """Hard-link ``source`` at ``target`` after validating the target."""
+    source_stat = os.lstat(source)
+    _validate(target, root)
+    if os.path.lexists(target):
+        if not replace:
+            return False
+        os.unlink(target)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    os.link(source, target)
+    verify_written_file(target, root,
+                        (source_stat.st_dev, source_stat.st_ino))
+    return True
+
+
+def _write_new_image(target, payload, root):
+    """Atomic, verified write that never replaces an existing path."""
+    _validate(target, root)
+    if os.path.lexists(target):
+        return False
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    atomic_write_bytes(target, payload)
+    verify_written_file(target, root)
+    return True
+
+
+def _alias_emby_images(lib_dir, stem, root, profile):
+    """Expose the first stem's artwork under Emby's names (hard links)."""
+    if _profile(profile) != _EMBY:
+        return
+    stem_base = os.path.basename(str(stem).rstrip("/\\"))
+    poster = os.path.join(lib_dir, stem_base + "-poster.jpg")
+    jacket = os.path.join(lib_dir, stem_base + ".jpg")
+    fanart = os.path.join(lib_dir, stem_base + "-fanart.jpg")
+    if os.path.lexists(poster):
+        for alias in ("poster.jpg", "folder.jpg"):
+            _link_verified(poster, os.path.join(lib_dir, alias), root)
+    if os.path.lexists(jacket):
+        _link_verified(jacket, os.path.join(lib_dir, "backdrop.jpg"), root)
+        _link_verified(jacket, fanart, root)
+        # Emby prefers Feiniu's same-name jacket in the Primary slot.
+        _validate(jacket, root)
+        os.unlink(jacket)
+
+
+def _cleanup_feiniu_folder(lib_dir, root, profile):
+    """Under Feiniu, drop a legacy folder-level cover if one lingers."""
+    if _profile(profile) != _FEINIU:
+        return
+    legacy = os.path.join(lib_dir, "folder.jpg")
+    if not os.path.lexists(legacy):
+        return
+    try:
+        _validate(legacy, root)
+        os.unlink(legacy)
+    except (OSError, SafetyError):
+        logger.warning("旧 folder.jpg 清理失败: %s", legacy)
+
+
+def _preview_poster(previews, code, requester):
+    """First preview still carrying a real face becomes the poster."""
+    for url in list(previews or [])[:6]:
+        try:
+            data = fetch_cover(url, requester)
+        except Exception as exc:
+            logger.warning("预览图下载失败 (%s): %s", type(exc).__name__, exc)
+            continue
+        faces = detect_faces(data)
+        if not faces:
+            continue
+        poster, kind, detail = build_poster_detail(data, code, faces)
+        if kind in ("original", "nocrop"):
+            continue
+        if kind != "asis":
+            poster_faces = detect_faces(poster)
+            if poster_faces is not None and not poster_faces:
+                continue
+        return poster, kind + "-preview", detail
+    return None
+
+
+# ---------------------------------------------------------------------------
+# MetaTube cover placement
+# ---------------------------------------------------------------------------
+
+def place_metatube_cover(requester, lib_dir, stems, root, profile="feiniu",
+                         cover_url=None, previews=None, code=None, name=None,
+                         *, source_video=None, tool_runner=None):
+    """Place artwork for one work using ONLY its MetaTube cover/previews.
+
+    Returns the poster provenance string (``prop``, ``face``, ``original``,
+    ``frame``, ...), or None when no cover could be produced.  Download
+    failures never propagate; filesystem safety violations during the write
+    phase do (fail closed).  Existing cover files are never overwritten.
+    """
+    stems = [str(stem) for stem in (stems or [])]
+    if not stems:
+        return None
+    if not isinstance(cover_url, str) or not cover_url.strip():
+        return None
+    cover_url = cover_url.strip()
+    try:
+        crop_bytes = fetch_cover(cover_url, requester)
+    except Exception as exc:
+        logger.warning("MetaTube 封面下载失败 (%s): %s",
+                       type(exc).__name__, exc)
+        return None
+    if not crop_bytes:
+        return None
+
+    cover_bytes = crop_bytes
+    faces = detect_faces(crop_bytes)
+    poster_try, detail = proportion_poster(crop_bytes)
+    if poster_try is not None:
+        poster_bytes, source = poster_try, "prop"
+        build_detail = detail
+    else:
+        poster_bytes, kind, build_detail = build_poster_detail(
+            crop_bytes, code, faces)
+        source = kind
+    backdrop_bytes = crop_bytes
+    if source == "nocrop":
+        # Nothing could be positively established: ship the cover untouched.
+        poster_bytes, source = crop_bytes, "original"
+
+    # Horizontal-cover reuse: a landscape still / jacket-less wide cover
+    # ships whole rather than being cut into a guessed window.
+    reuse_horizontal = False
+    if source not in ("prop", "original", "asis") and build_detail:
+        size = build_detail.get("source_size") or [0, 0]
+        ratio = size[0] / size[1] if size[1] else 0
+        reuse_horizontal = (
+            build_detail.get("image_class") == "still"
+            or (not build_detail.get("layout")
+                and not build_detail.get("panel_confident")
+                and ratio >= 1.65))
+    if reuse_horizontal:
+        poster_bytes, source = crop_bytes, "original"
+        build_detail = dict(build_detail, window=None)
+    else:
+        if faces and source in ("face", "face-wide", "wrap"):
+            poster_faces = detect_faces(poster_bytes)
+            if poster_faces is not None and not poster_faces:
+                first_outcome = (source, tuple(
+                    (build_detail or {}).get("window") or ()))
+                poster_bytes, kind, build_detail = build_poster_detail(
+                    crop_bytes, code, None)
+                source = kind + "-redo"
+                if (kind, tuple((build_detail or {}).get(
+                        "window") or ())) == first_outcome:
+                    frame = (_frame_poster_bytes(source_video, tool_runner)
+                             if source_video else None)
+                    if frame is not None:
+                        poster_bytes = backdrop_bytes = frame
+                        source = "frame"
+                    else:
+                        poster_bytes = crop_bytes
+                        source = "original"
+                elif kind == "center":
+                    frame = (_frame_poster_bytes(source_video, tool_runner)
+                             if source_video else None)
+                    if frame is not None:
+                        poster_bytes = backdrop_bytes = frame
+                        source = "frame"
+        if cover_bytes is not None and faces is not None and not faces:
+            preview = (_preview_poster(previews, code, requester)
+                       if previews else None)
+            if preview is not None:
+                poster_bytes, source, build_detail = preview
+            else:
+                frame = (_frame_poster_bytes(source_video, tool_runner)
+                         if source_video else None)
+                if frame is not None:
+                    poster_bytes = backdrop_bytes = frame
+                    source = "frame"
+
+    # Place <stem>-poster.jpg and <stem>.jpg without replacing existing files.
+    first = {}
+    for stem in stems:
+        for suffix, payload in (("-poster.jpg", poster_bytes),
+                                (".jpg", backdrop_bytes)):
+            target = stem + suffix
+            _validate(target, root)
+            if os.path.lexists(target):
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            if suffix not in first:
+                atomic_write_bytes(target, payload)
+                verify_written_file(target, root)
+                first[suffix] = target
+            else:
+                _link_verified(first[suffix], target, root, replace=False)
+
+    _alias_emby_images(lib_dir, stems[0], root, profile)
+    _cleanup_feiniu_folder(lib_dir, root, profile)
+    return source
+
+
+# ---------------------------------------------------------------------------
+# Frame extraction
+# ---------------------------------------------------------------------------
+
+def _tool_run(argv, timeout, tool_runner=None):
+    if tool_runner is not None:
+        return tool_runner(argv, timeout)
+    return subprocess.run(argv, capture_output=True, timeout=timeout)
+
+
+def _probe_duration(ffprobe, video, tool_runner=None):
+    """Container duration in seconds via ffprobe, or None."""
+    try:
+        proc = _tool_run(
+            [ffprobe, "-v", "error", "-show_entries",
+             "format=duration", "-of",
+             "default=noprint_wrappers=1:nokey=1", video],
+            timeout=30, tool_runner=tool_runner)
+        if proc.returncode != 0:
+            return None
+        return float(proc.stdout.decode("utf-8", "replace").strip())
+    except Exception:
+        return None
+
+
+def _grab_frame(ffmpeg, video, ts, target, width=None, tool_runner=None):
+    """Grab one frame at ``ts`` seconds into ``target`` as JPEG."""
+    argv = [ffmpeg, "-ss", f"{ts:.2f}", "-i", video, "-frames:v", "1"]
+    if width:
+        argv += ["-vf", f"scale={width}:-2"]
+    argv += ["-q:v", "4", "-y", target]
+    try:
+        proc = _tool_run(argv, timeout=90, tool_runner=tool_runner)
+        return proc.returncode == 0 and os.path.isfile(target) \
+            and os.path.getsize(target) > 0
+    except Exception:
+        return False
+
+
+def _frame_mean_luma(data):
+    """Mean luminance (0-255), measured on a 64px thumbnail, or None."""
+    try:
+        from PIL import Image, ImageStat
+        with Image.open(io.BytesIO(data)) as image:
+            gray = image.convert("L")
+            gray.thumbnail((64, 64))
+            return ImageStat.Stat(gray).mean[0]
+    except Exception:
+        return None
+
+
+def _frame_probe_faces(data):
+    """Faces in a probe frame as fractions of its size, or None."""
+    faces = detect_faces(data)
+    if not faces:
+        return None
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(data)) as image:
+            width, height = image.size
+    except Exception:
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    return [(f[0] / width, f[1] / height, f[2] / width,
+             f[3] / height, f[4]) for f in faces]
+
+
+def _frame_poster_images(frame, faces=None):
+    """``(poster, fanart, has_face)`` for one extracted frame; no crop."""
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(frame)) as image:
+            image.verify()
+    except Exception:
+        return None
+    return frame, frame, bool(faces)
+
+
+def _extract_frame_bytes(ffmpeg, ffprobe, video, tool_runner=None):
+    """``(frame_bytes, has_face)`` for one programme frame, or None."""
+    duration = _probe_duration(ffprobe, video, tool_runner) if ffprobe else None
+    probes = []
+    face_hit = None
+    with tempfile.TemporaryDirectory(prefix="raccoon-frame-") as tmp:
+        for index, ts in enumerate(frame_candidate_timestamps(duration)):
+            probe = os.path.join(tmp, f"probe{index}.jpg")
+            if not _grab_frame(ffmpeg, video, ts, probe, width=320,
+                               tool_runner=tool_runner):
+                continue
+            try:
+                with open(probe, "rb") as fh:
+                    data = fh.read()
+            except OSError:
+                continue
+            probes.append((ts, data, _frame_mean_luma(data)))
+            normalised = _frame_probe_faces(data)
+            if normalised:
+                face_hit = (ts, normalised)
+                break
+        if not probes:
+            return None
+        if face_hit is not None:
+            chosen, normalised = face_hit
+        else:
+            normalised = None
+            chosen = next(
+                (ts for ts, _data, luma in probes
+                 if luma is not None and luma >= FRAME_NEAR_BLACK_LUMA),
+                probes[0][0])
+        data = None
+        full = os.path.join(tmp, "frame.jpg")
+        if _grab_frame(ffmpeg, video, chosen, full, tool_runner=tool_runner):
+            try:
+                with open(full, "rb") as fh:
+                    data = fh.read()
+            except OSError:
+                data = None
+        if data is None:
+            for ts, probe_data, _luma in probes:
+                if ts == chosen:
+                    data = probe_data
+                    break
+            else:
+                data = probes[0][1]
+        return data, normalised is not None
+
+
+def _frame_poster_bytes(source_video, tool_runner=None):
+    """Face-bearing frame bytes of the explicit source video, or None."""
+    try:
+        if not source_video:
+            return None
+        if not os.path.isfile(source_video) or os.path.islink(source_video):
+            return None
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            return None
+        extracted = _extract_frame_bytes(
+            ffmpeg, shutil.which("ffprobe"), str(source_video), tool_runner)
+        if not extracted:
+            return None
+        frame, has_face = extracted
+        if not has_face:
+            return None
+        built = _frame_poster_images(frame, True)
+        if not built:
+            return None
+        return built[0]
+    except Exception as exc:
+        logger.warning("抽帧候选失败 (%s): %s", type(exc).__name__, exc)
+        return None
+
+
+def extract_frame_poster(source_video, lib_dir, stems, root, profile="feiniu",
+                         *, tool_runner=None):
+    """Extract a frame from an explicit source video and write its artwork.
+
+    The caller passes the download-side source path, so this works even
+    before the library hard link exists.  The frame ships uncropped as
+    both poster and jacket; face detection only selects the frame.  Returns
+    ``{"face": bool}`` or None.  Every failure is a warning and None so a
+    frame problem never blocks metadata delivery.
+    """
+    stems = [str(stem) for stem in (stems or [])]
+    try:
+        if not stems or not source_video:
+            return None
+        if not os.path.isfile(source_video) or os.path.islink(source_video):
+            return None
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            return None
+        extracted = _extract_frame_bytes(
+            ffmpeg, shutil.which("ffprobe"), str(source_video), tool_runner)
+        if not extracted:
+            return None
+        frame, has_face = extracted
+        built = _frame_poster_images(frame, has_face)
+        if not built:
+            return None
+        poster, fanart, has_face = built
+        for stem in stems:
+            _write_new_image(stem + "-poster.jpg", poster, root)
+            _write_new_image(stem + ".jpg", fanart, root)
+        _alias_emby_images(lib_dir, stems[0], root, profile)
+        _cleanup_feiniu_folder(lib_dir, root, profile)
+        return {"face": has_face}
+    except Exception as exc:
+        logger.warning("抽帧海报失败，不影响元数据: %s: %s",
+                       type(exc).__name__, exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Actor avatar pool
+# ---------------------------------------------------------------------------
+
+def _actor_filename(actor):
+    safe = re.sub(r'[\\/:*?"<>|]', "_", str(actor)).strip() or "actor"
+    return safe + ".jpg"
+
+
+def _pooled_avatar(root, actor):
+    """Existing pool file when it starts with a real image signature."""
+    target = os.path.join(root, ".actors", _actor_filename(actor))
+    try:
+        with open(target, "rb") as fh:
+            head = fh.read(12)
+    except OSError:
+        return None
+    if head[:2] == b"\xff\xd8" or head[:4] == b"\x89PNG" \
+            or head[:4] == b"GIF8" or (
+                head[:4] == b"RIFF" and head[8:12] == b"WEBP"):
+        return target
+    return None
+
+
+def _http_url(value):
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not text:
+        return ""
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return ""
+    if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+        return ""
+    return text
+
+
+def actor_thumbs(requester, meta, lib_dir, root):
+    """Resolve actor thumbnails from the local pool or meta.actor_avatars.
+
+    MetaTube normally carries no avatar URLs; in that case only an
+    already-pooled local photo is reused, otherwise the actor is skipped.
+    Nothing here ever searches JavDB or any other metadata source.
+    """
+    meta = meta or {}
+    avatars = meta.get("actor_avatars")
+    if not isinstance(avatars, dict):
+        avatars = {}
+    actors_dir = os.path.join(root, ".actors")
+    thumbs = {}
+    for actor in meta.get("actors") or []:
+        pooled = _pooled_avatar(root, actor)
+        if pooled:
+            thumbs[actor] = pooled
+            continue
+        url = _http_url(avatars.get(actor))
+        if not url:
+            continue
+        data = _fetch_or_none(url, requester)
+        if not data:
+            continue
+        target = os.path.join(actors_dir, _actor_filename(actor))
+        try:
+            _validate(target, root)
+            os.makedirs(actors_dir, exist_ok=True)
+            atomic_write_bytes(target, data)
+            verify_written_file(target, root)
+            thumbs[actor] = target
+        except (OSError, SafetyError) as exc:
+            logger.warning("演员头像写池失败 %s: %s", actor, exc)
+    return thumbs
+
+
+# ---------------------------------------------------------------------------
+# NFO delivery (replace NFOs; covers remain non-overwriting)
+# ---------------------------------------------------------------------------
+
+def write_movie_nfos(lib_dir, stems, nfo_text, root, profile="feiniu"):
+    """Write same-name movie NFOs, hard-linking extra stems and Emby's movie.nfo.
+
+    Existing stem NFOs are replaced atomically.  Under Feiniu a legacy
+    folder-level ``movie.nfo`` is removed; under Emby it is recreated as a
+    hard link to the first stem NFO.  Returns the written/linked paths.
+    """
+    stems = [str(stem) for stem in (stems or [])]
+    payload = nfo_text.encode("utf-8") if isinstance(nfo_text, str) else bytes(nfo_text)
+    written = []
+    first = None
+    for stem in stems:
+        target = stem + ".nfo"
+        _validate(target, root)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        if first is None:
+            atomic_write_bytes(target, payload)
+            verify_written_file(target, root)
+            first = target
+            written.append(target)
+        else:
+            if os.path.lexists(target):
+                os.unlink(target)
+            os.link(first, target)
+            first_stat = os.lstat(first)
+            verify_written_file(target, root,
+                                (first_stat.st_dev, first_stat.st_ino))
+            written.append(target)
+    legacy = os.path.join(lib_dir, "movie.nfo")
+    if _profile(profile) == _EMBY and first is not None:
+        _validate(legacy, root)
+        os.makedirs(lib_dir, exist_ok=True)
+        if os.path.lexists(legacy):
+            os.unlink(legacy)
+        os.link(first, legacy)
+        first_stat = os.lstat(first)
+        verify_written_file(legacy, root,
+                            (first_stat.st_dev, first_stat.st_ino))
+        written.append(legacy)
+    elif os.path.lexists(legacy):
+        _validate(legacy, root)
+        try:
+            os.unlink(legacy)
+        except OSError:
+            logger.warning("旧 movie.nfo 清理失败: %s", legacy)
+    return written
+
+
+def alias_series_images(lib_dir, root):
+    """Create-if-missing folder artwork aliases for a TV-form work."""
+    folder = os.path.basename(os.path.normpath(lib_dir))
+    portrait = os.path.join(lib_dir, folder + "-poster.jpg")
+    jacket = os.path.join(lib_dir, folder + ".jpg")
+    created = []
+    for target_name, source in (("poster.jpg", portrait),
+                                ("folder.jpg", portrait),
+                                ("backdrop.jpg", jacket)):
+        if not os.path.lexists(source):
+            continue
+        target = os.path.join(lib_dir, target_name)
+        _validate(target, root)
+        if os.path.lexists(target):
+            continue
+        if _link_verified(source, target, root, replace=False):
+            created.append(target)
+    return created
+
+
+def write_tv_nfos(lib_dir, episodes, tvshow_text, root, profile="feiniu",
+                  *, alias_images=True):
+    """Write ``tvshow.nfo`` and per-episode NFOs for a TV-form work.
+
+    ``episodes`` maps episode stem -> NFO text/bytes.  Existing files are
+    replaced atomically; a folder-level ``movie.nfo`` must not coexist and
+    is removed.  Series artwork aliases are created only when missing.
+    """
+    written = []
+    tvshow = os.path.join(lib_dir, "tvshow.nfo")
+    _validate(tvshow, root)
+    os.makedirs(lib_dir, exist_ok=True)
+    payload = tvshow_text.encode("utf-8") if isinstance(tvshow_text, str) else bytes(tvshow_text)
+    atomic_write_bytes(tvshow, payload)
+    verify_written_file(tvshow, root)
+    written.append(tvshow)
+    legacy = os.path.join(lib_dir, "movie.nfo")
+    if os.path.lexists(legacy):
+        _validate(legacy, root)
+        try:
+            os.unlink(legacy)
+        except OSError:
+            logger.warning("旧 movie.nfo 清理失败: %s", legacy)
+    for stem, nfo_text in (episodes or {}).items():
+        target = str(stem) + ".nfo"
+        _validate(target, root)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        episode_payload = nfo_text.encode("utf-8") if isinstance(nfo_text, str) else bytes(nfo_text)
+        atomic_write_bytes(target, episode_payload)
+        verify_written_file(target, root)
+        written.append(target)
+    if alias_images:
+        written.extend(alias_series_images(lib_dir, root))
+    return written
+
+
+def write_metadata_files(lib_dir, stems, meta, code, actor_thumbs=None, *,
+                         root, profile="feiniu", episode_map=None):
+    """Serialize and deliver NFOs for one work.
+
+    ``episode_map`` is ``{stem: (season, episode)}`` for TV-form works;
+    None/empty means movie form.  Movie NFOs are hard-linked across stems
+    and (Emby only) to ``movie.nfo``; TV form writes ``tvshow.nfo`` plus
+    one same-name episode NFO per stem.  Returns written paths.
+    """
+    stems = [str(stem) for stem in (stems or [])]
+    if episode_map:
+        tvshow_text = serialize_tvshow_nfo(meta, code, actor_thumbs)
+        episodes = {
+            stem: serialize_episode_nfo(
+                meta, code, season, episode, actor_thumbs)
+            for stem, (season, episode) in episode_map.items()
+        }
+        return write_tv_nfos(lib_dir, episodes, tvshow_text, root, profile)
+    nfo_text = serialize_nfo(meta, code, actor_thumbs)
+    return write_movie_nfos(lib_dir, stems, nfo_text, root, profile)
