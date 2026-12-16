@@ -40,7 +40,7 @@ const props = __props;
 const emit = __emit;
 
 const base = computed(() => `plugin/${props.pluginId || 'RaccoonAdult'}`);
-const version = ref('0.2.19');
+const version = ref('0.2.21');
 const form = reactive({
   enabled: false,
   url: '',
@@ -677,6 +677,6 @@ return (_ctx, _cache) => {
 }
 
 };
-const SettingsPanel = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-b5344176"]]);
+const SettingsPanel = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-4db9d286"]]);
 
 export { SettingsPanel as S };

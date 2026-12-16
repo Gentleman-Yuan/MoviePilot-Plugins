@@ -120,7 +120,7 @@ class EngineCase(unittest.TestCase):
     def test_status_explains_disabled_binding_and_missing_url(self):
         self.config["bindings"][0]["enabled"] = False
         status = self.engine(FakeClient([FOUND])).status()
-        self.assertEqual(status["version"], "0.2.19")
+        self.assertEqual(status["version"], "0.2.21")
         self.assertFalse(status["configured"])
         self.assertEqual(status["bindings"], [])
         self.assertIn("尚未配置有效的下载目录与媒体库绑定", status["problems"])
@@ -242,6 +242,29 @@ class EngineCase(unittest.TestCase):
             extract.assert_called_once()
             self.assertEqual(engine.status()["items"][0]["poster"], "frame")
             self.assertEqual(engine.status()["items"][0]["providers"], ["javbus"])
+
+    def test_multi_video_delivery_writes_episode_nfos_under_library(self):
+        """Regression: TV-form episode_map keys must be absolute stems.
+
+        The bare plan keys made artwork target relative ``*.nfo`` paths,
+        which failed the library-root safety check during 整理入库.
+        """
+        self.download("mix", "SSIS-001-CD1.mp4", "SSIS-001-CD2.mp4")
+        engine = self.engine(FakeClient([FOUND]))
+        with patch.object(artwork, "place_metatube_cover", return_value=None), \
+             patch.object(artwork, "extract_frame_poster", return_value=None), \
+             patch.object(artwork, "actor_thumbs", return_value={}):
+            run = engine.run_once()
+            self.assertEqual(run["done"], 1)
+            self.assertEqual(run["failed"], 0)
+            lib = self.root / "library" / "SSIS-001"
+            self.assertTrue((lib / "tvshow.nfo").is_file())
+            self.assertTrue((lib / "SSIS-001 S01E01.nfo").is_file())
+            self.assertTrue((lib / "SSIS-001 S01E02.nfo").is_file())
+            self.assertFalse((lib / "movie.nfo").exists())
+            row = engine.status()["items"][0]
+            self.assertEqual(row["status"], "done")
+            self.assertEqual(row["lib_dir"], str(lib))
 
     def test_not_found_backoff_and_retry(self):
         self.download("ABP-123")

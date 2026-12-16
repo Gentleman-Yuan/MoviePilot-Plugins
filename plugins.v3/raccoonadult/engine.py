@@ -328,7 +328,7 @@ class ScrapeEngine:
                  sleeper: Callable[[float], None] = time.sleep,
                  tool_runner: Optional[Callable[..., Any]] = None,
                  client_factory: Optional[Callable[..., Any]] = None,
-                 version: str = "0.2.19") -> None:
+                 version: str = "0.2.21") -> None:
         self.config = normalize_config(config, directories)
         self.version = version
         self.store = StateStore(state_path)
@@ -922,7 +922,14 @@ class ScrapeEngine:
             if extracted:
                 poster = "frame"
         thumbs = artwork.actor_thumbs(self.requester, meta, plan.lib_dir, root)
+        # plan.episode_map is keyed by bare stems, while artwork expects the
+        # same absolute stems it receives in ``stems`` (otherwise TV-form NFO
+        # targets are relative paths and fail the library-root safety check).
+        episode_map = (
+            {os.path.join(plan.lib_dir, name): season_episode
+             for name, season_episode in plan.episode_map.items()}
+            if plan.episode_map else None)
         artwork.write_metadata_files(
             plan.lib_dir, stems, meta, code, thumbs, root=root, profile=profile,
-            episode_map=plan.episode_map)
+            episode_map=episode_map)
         return poster

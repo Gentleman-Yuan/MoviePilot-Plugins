@@ -253,6 +253,28 @@ class ClientLookupTest(unittest.TestCase):
         self.assertTrue(result.found)
         self.assertEqual(result.metadata["metatube_provider"], "JAV321")
 
+    def test_forbidden_detail_provider_is_skipped_when_another_succeeds(self):
+        req = QueueRequester(
+            FakeResponse(payload={"data": [
+                search_item("fc2hub", "2097082-4930744", "FC2-4930744"),
+                search_item("FC2", "4930744", "FC2-4930744")]}),
+            FakeResponse(status=403, payload={"error": {"code": 403, "message": "Forbidden"}}),
+            FakeResponse(payload={"data": detail_item("FC2", "4930744", number="FC2-4930744")}),
+        )
+        result = make_client(req).lookup("FC2-PPV-4930744")
+        self.assertTrue(result.found)
+        self.assertEqual(result.metadata["metatube_provider"], "FC2")
+        self.assertEqual(len(req.calls), 3)
+
+    def test_all_detail_providers_forbidden_reports_auth_error(self):
+        req = QueueRequester(
+            FakeResponse(payload={"data": [
+                search_item("fc2hub", "2097082-4930744", "FC2-4930744")]}),
+            FakeResponse(status=403, payload={"error": {"code": 403, "message": "Forbidden"}}),
+        )
+        with self.assertRaises(mt.MetatubeAuthError):
+            make_client(req).lookup("FC2-PPV-4930744")
+
     def test_detail_404_only_is_definite_miss_but_network_error_is_unresolved(self):
         for answer, expected in (
                 (FakeResponse(status=404, payload={}), mt.MetatubeOutcomeKind.NOT_FOUND),

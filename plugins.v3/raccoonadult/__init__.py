@@ -32,7 +32,7 @@ class RaccoonAdult(_PluginBase):
     plugin_name = "浣熊成人刮削"
     plugin_desc = "仅用 MetaTube 聚合源刮削，多下载/媒体库目录绑定，硬链接入库"
     plugin_icon = "raccoonadult.png"
-    plugin_version = "0.2.19"
+    plugin_version = "0.2.21"
     plugin_author = "feng & Muse"
     author_url = "https://github.com/amufeng/MoviePilot-Plugins"
     plugin_config_prefix = "raccoonadult_"

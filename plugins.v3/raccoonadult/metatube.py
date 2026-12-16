@@ -498,6 +498,12 @@ class MetatubeClient:
                     _normalize_movie(item, provider, movie_id))
             except _MetatubeNotFoundError:
                 continue
+            except MetatubeAuthError as exc:
+                # A provider's detail endpoint can reject access (for example
+                # fc2hub returns 403) while its search entry is still listed
+                # and other providers return usable metadata.  Do not let one
+                # unavailable provider abort the whole lookup.
+                errors.append(exc)
             except MetatubeProtocolError as exc:
                 errors.append(exc)
             except MetatubeNetworkError as exc:
