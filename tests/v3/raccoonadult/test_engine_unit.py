@@ -120,7 +120,7 @@ class EngineCase(unittest.TestCase):
     def test_status_explains_disabled_binding_and_missing_url(self):
         self.config["bindings"][0]["enabled"] = False
         status = self.engine(FakeClient([FOUND])).status()
-        self.assertEqual(status["version"], "0.2.13")
+        self.assertEqual(status["version"], "0.2.14")
         self.assertFalse(status["configured"])
         self.assertEqual(status["bindings"], [])
         self.assertIn("尚未配置有效的下载目录与媒体库绑定", status["problems"])

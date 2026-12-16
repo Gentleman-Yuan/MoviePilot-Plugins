@@ -1,4 +1,6 @@
-# 浣熊成人刮削 RaccoonAdult 0.2.13 · MoviePilot V3 插件
+# 浣熊成人刮削 RaccoonAdult 0.2.14 · MoviePilot V3 插件
+
+> **0.2.14** 配置页改用 MoviePilot 宿主全局注册的 Vuetify 控件，不再随插件打包 Vuetify/MDI 样式：修复输入框被拉高、标签错位，以及「从 MoviePilot 已配置目录选择」「输出方案」下拉菜单被弹窗遮挡的问题。字段标签去掉「（可留空）」「（保持只读）」「（硬链接目标）」等括注，提示单独放在下方；输出方案选项只显示「飞牛影视」「Emby」。配置格式与入库数据不变，可直接覆盖升级。
 
 > **0.2.0 是不兼容旧配置的 MetaTube 专用版。** 元数据、封面和演员头像只来自你配置的 MetaTube 服务；多目录硬链接入库；带独立的 Vue 管理页。旧版的 JavDB / Javrate / ThePornDB / javtxt / 原站刮削及旧账号、Cookie、Passkey 配置不再使用，也不会被复制进新引擎。
 >

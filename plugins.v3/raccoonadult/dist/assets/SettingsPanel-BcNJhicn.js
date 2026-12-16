@@ -123,7 +123,7 @@ const intervalText = computed(() => {
   if (n % 60 === 0) return `${n / 60} 分钟`
   return `${Math.floor(n / 60)} 分 ${n % 60} 秒`
 });
-const summary = computed(() => `${enabledBindings.value} 条启用绑定（共 ${form.bindings.length} 条）· 每 ${intervalText.value}巡检一次`);
+const summary = computed(() => `已启用 ${enabledBindings.value} 条，共 ${form.bindings.length} 条 · 每 ${intervalText.value}巡检一次`);
 
 function clearFeedback() {
   notice.value = '';
@@ -221,8 +221,8 @@ function directoryLabel(d) {
 }
 const directoryItems = computed(() => directories.value.map(d => ({ title: directoryLabel(d), value: d.key })));
 const profileItems = [
-  { title: '飞牛影视（feiniu）', value: 'feiniu' },
-  { title: 'Emby（emby）', value: 'emby' },
+  { title: '飞牛影视', value: 'feiniu' },
+  { title: 'Emby', value: 'emby' },
 ];
 async function load(quiet = false) {
   if (!quiet) loading.value = true;
@@ -447,7 +447,7 @@ return (_ctx, _cache) => {
                     _cache[3] || (_cache[3] = $event => ((form.token) = $event)),
                     onEdit
                   ],
-                  label: "MetaTube 访问令牌（可留空）",
+                  label: "MetaTube 访问令牌",
                   variant: "outlined",
                   density: "comfortable",
                   color: "primary",
@@ -455,7 +455,7 @@ return (_ctx, _cache) => {
                   type: showToken.value ? 'text' : 'password',
                   "append-inner-icon": showToken.value ? 'mdi-eye-off-outline' : 'mdi-eye-outline',
                   placeholder: "填写 MetaTube 设置里的 Token",
-                  hint: "令牌不会显示在日志或状态页面中",
+                  hint: "服务端无鉴权时可留空；令牌不会显示在日志或状态页面中",
                   "persistent-hint": "",
                   autocomplete: "new-password",
                   spellcheck: "false",
@@ -637,7 +637,7 @@ return (_ctx, _cache) => {
                           _createVNode(_component_v_text_field, {
                             modelValue: row.download_root,
                             "onUpdate:modelValue": [$event => ((row.download_root) = $event), onEdit],
-                            label: "下载目录（保持只读）",
+                            label: "下载目录",
                             variant: "outlined",
                             density: "comfortable",
                             color: "primary",
@@ -645,7 +645,7 @@ return (_ctx, _cache) => {
                             placeholder: "下载目录绝对路径",
                             spellcheck: "false",
                             "persistent-hint": "",
-                            hint: "只读取下载目录，不会移动或改名其中的原文件。"
+                            hint: "只读，不会移动或改名其中的原文件。"
                           }, null, 8, ["modelValue", "onUpdate:modelValue"])
                         ]),
                         _: 2
@@ -655,7 +655,7 @@ return (_ctx, _cache) => {
                           _createVNode(_component_v_text_field, {
                             modelValue: row.library_root,
                             "onUpdate:modelValue": [$event => ((row.library_root) = $event), onEdit],
-                            label: "媒体库根目录（硬链接目标）",
+                            label: "媒体库根目录",
                             variant: "outlined",
                             density: "comfortable",
                             color: "primary",
@@ -663,7 +663,7 @@ return (_ctx, _cache) => {
                             placeholder: "媒体库根目录绝对路径",
                             spellcheck: "false",
                             "persistent-hint": "",
-                            hint: "成品通过硬链接落入媒体库，两个目录不能相同或相互包含。"
+                            hint: "成品通过硬链接入库，不能与下载目录相同或相互包含。"
                           }, null, 8, ["modelValue", "onUpdate:modelValue"])
                         ]),
                         _: 2
@@ -689,8 +689,7 @@ return (_ctx, _cache) => {
               _createTextVNode("手动添加绑定", -1)
             ]))]),
             _: 1
-          }),
-          _cache[15] || (_cache[15] = _createElementVNode("span", { class: "text-caption text-medium-emphasis" }, "两个目录须为真实绝对路径，且互不重叠。", -1))
+          })
         ]),
         _createVNode(_component_v_divider, { class: "my-4" }),
         _createElementVNode("div", _hoisted_7, [
@@ -699,7 +698,7 @@ return (_ctx, _cache) => {
             icon: "mdi-timer-cog-outline",
             class: "mt-1"
           }),
-          _cache[16] || (_cache[16] = _createElementVNode("div", null, [
+          _cache[15] || (_cache[15] = _createElementVNode("div", null, [
             _createElementVNode("div", { class: "text-subtitle-1 font-weight-bold" }, "巡检与入库"),
             _createElementVNode("div", { class: "text-caption text-medium-emphasis" }, "启用且配置完整后，后台定时任务按间隔自动巡检。")
           ], -1))
@@ -801,7 +800,7 @@ return (_ctx, _cache) => {
             disabled: checking.value || loading.value,
             onClick: runCheck
           }, {
-            default: _withCtx(() => [...(_cache[17] || (_cache[17] = [
+            default: _withCtx(() => [...(_cache[16] || (_cache[16] = [
               _createTextVNode("检测配置", -1)
             ]))]),
             _: 1
@@ -813,7 +812,7 @@ return (_ctx, _cache) => {
             disabled: saving.value || loading.value,
             onClick: save
           }, {
-            default: _withCtx(() => [...(_cache[18] || (_cache[18] = [
+            default: _withCtx(() => [...(_cache[17] || (_cache[17] = [
               _createTextVNode("保存设置", -1)
             ]))]),
             _: 1
@@ -827,6 +826,6 @@ return (_ctx, _cache) => {
 }
 
 };
-const SettingsPanel = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-9fbc7630"]]);
+const SettingsPanel = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-d544cdd7"]]);
 
 export { SettingsPanel as S };

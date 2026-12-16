@@ -100,7 +100,7 @@ const intervalText = computed(() => {
   if (n % 60 === 0) return `${n / 60} 分钟`
   return `${Math.floor(n / 60)} 分 ${n % 60} 秒`
 })
-const summary = computed(() => `${enabledBindings.value} 条启用绑定（共 ${form.bindings.length} 条）· 每 ${intervalText.value}巡检一次`)
+const summary = computed(() => `已启用 ${enabledBindings.value} 条，共 ${form.bindings.length} 条 · 每 ${intervalText.value}巡检一次`)
 
 function clearFeedback() {
   notice.value = ''
@@ -198,8 +198,8 @@ function directoryLabel(d) {
 }
 const directoryItems = computed(() => directories.value.map(d => ({ title: directoryLabel(d), value: d.key })))
 const profileItems = [
-  { title: '飞牛影视（feiniu）', value: 'feiniu' },
-  { title: 'Emby（emby）', value: 'emby' },
+  { title: '飞牛影视', value: 'feiniu' },
+  { title: 'Emby', value: 'emby' },
 ]
 async function load(quiet = false) {
   if (!quiet) loading.value = true
@@ -337,7 +337,7 @@ onMounted(load)
         <v-col cols="12" md="6">
           <v-text-field
             v-model="form.token"
-            label="MetaTube 访问令牌（可留空）"
+            label="MetaTube 访问令牌"
             variant="outlined"
             density="comfortable"
             color="primary"
@@ -345,7 +345,7 @@ onMounted(load)
             :type="showToken ? 'text' : 'password'"
             :append-inner-icon="showToken ? 'mdi-eye-off-outline' : 'mdi-eye-outline'"
             placeholder="填写 MetaTube 设置里的 Token"
-            hint="令牌不会显示在日志或状态页面中"
+            hint="服务端无鉴权时可留空；令牌不会显示在日志或状态页面中"
             persistent-hint
             autocomplete="new-password"
             spellcheck="false"
@@ -414,10 +414,10 @@ onMounted(load)
               <v-select v-model="row.media_profile" :items="profileItems" label="输出方案" variant="outlined" density="comfortable" color="primary" @update:model-value="onEdit" />
             </v-col>
             <v-col cols="12">
-              <v-text-field v-model="row.download_root" label="下载目录（保持只读）" variant="outlined" density="comfortable" color="primary" prepend-inner-icon="mdi-download-outline" placeholder="下载目录绝对路径" spellcheck="false" persistent-hint hint="只读取下载目录，不会移动或改名其中的原文件。" @update:model-value="onEdit" />
+              <v-text-field v-model="row.download_root" label="下载目录" variant="outlined" density="comfortable" color="primary" prepend-inner-icon="mdi-download-outline" placeholder="下载目录绝对路径" spellcheck="false" persistent-hint hint="只读，不会移动或改名其中的原文件。" @update:model-value="onEdit" />
             </v-col>
             <v-col cols="12">
-              <v-text-field v-model="row.library_root" label="媒体库根目录（硬链接目标）" variant="outlined" density="comfortable" color="primary" prepend-inner-icon="mdi-library-outline" placeholder="媒体库根目录绝对路径" spellcheck="false" persistent-hint hint="成品通过硬链接落入媒体库，两个目录不能相同或相互包含。" @update:model-value="onEdit" />
+              <v-text-field v-model="row.library_root" label="媒体库根目录" variant="outlined" density="comfortable" color="primary" prepend-inner-icon="mdi-library-outline" placeholder="媒体库根目录绝对路径" spellcheck="false" persistent-hint hint="成品通过硬链接入库，不能与下载目录相同或相互包含。" @update:model-value="onEdit" />
             </v-col>
           </v-row>
         </v-card-text>
@@ -425,7 +425,6 @@ onMounted(load)
 
       <div class="d-flex align-center flex-wrap ga-3">
         <v-btn variant="tonal" color="primary" prepend-icon="mdi-plus" @click="addBlank">手动添加绑定</v-btn>
-        <span class="text-caption text-medium-emphasis">两个目录须为真实绝对路径，且互不重叠。</span>
       </div>
 
       <v-divider class="my-4" />
