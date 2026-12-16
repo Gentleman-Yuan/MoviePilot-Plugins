@@ -363,7 +363,8 @@ def _preview_poster(previews, code, requester):
 
 def place_metatube_cover(requester, lib_dir, stems, root, profile="feiniu",
                          cover_url=None, previews=None, code=None, name=None,
-                         *, source_video=None, tool_runner=None):
+                         *, source_video=None, tool_runner=None,
+                         cover_override=None):
     """Place artwork for one work using ONLY its MetaTube cover/previews.
 
     Returns the poster provenance string (``prop``, ``face``, ``original``,
@@ -374,17 +375,24 @@ def place_metatube_cover(requester, lib_dir, stems, root, profile="feiniu",
     stems = [str(stem) for stem in (stems or [])]
     if not stems:
         return None
-    if not isinstance(cover_url, str) or not cover_url.strip():
-        return None
-    cover_url = cover_url.strip()
-    try:
-        crop_bytes = fetch_cover(cover_url, requester)
-    except Exception as exc:
-        logger.warning("MetaTube 封面下载失败 (%s): %s",
-                       type(exc).__name__, exc)
-        return None
-    if not crop_bytes:
-        return None
+    override = (bytes(cover_override)
+                if isinstance(cover_override, (bytes, bytearray)) else b"")
+    if override:
+        # Already rendered by MetaTube's primary-image endpoint (e.g. with
+        # the Chinese-subtitle badge); no second cover download is needed.
+        crop_bytes = override
+    else:
+        if not isinstance(cover_url, str) or not cover_url.strip():
+            return None
+        cover_url = cover_url.strip()
+        try:
+            crop_bytes = fetch_cover(cover_url, requester)
+        except Exception as exc:
+            logger.warning("MetaTube 封面下载失败 (%s): %s",
+                           type(exc).__name__, exc)
+            return None
+        if not crop_bytes:
+            return None
 
     cover_bytes = crop_bytes
     faces = detect_faces(crop_bytes)

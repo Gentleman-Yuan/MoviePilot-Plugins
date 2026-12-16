@@ -14,7 +14,26 @@ const props = defineProps({
 const emit = defineEmits(['save', 'close', 'saved', 'open-dashboard', 'layout'])
 
 const base = computed(() => `plugin/${props.pluginId || 'RaccoonAdult'}`)
-const version = ref('0.2.27')
+const version = ref('0.2.28')
+const featureDefaults = {
+  enable_ratings: false,
+  enable_badges: false,
+  badge_url: 'zimu.png',
+  enable_template: false,
+  name_template: '{number} {title}',
+  tagline_template: '配信開始日 {date}',
+  translation_mode: 'disabled',
+  translation_engine: 'googlefree',
+  translation_baidu_app_id: '',
+  translation_baidu_app_key: '',
+  translation_google_api_key: '',
+  translation_google_api_url: '',
+  translation_deepl_api_key: '',
+  translation_deepl_api_url: '',
+  translation_openai_api_key: '',
+  translation_openai_api_url: '',
+  translation_openai_model: '',
+}
 const form = reactive({
   enabled: false,
   url: '',
@@ -22,6 +41,7 @@ const form = reactive({
   interval: 5,
   limit: 5,
   bindings: [],
+  ...featureDefaults,
 })
 const directories = ref([])
 const pick = ref('')
@@ -68,6 +88,21 @@ function apply(value) {
   form.interval = asInt(c.scan_interval ?? 5, 5)
   form.limit = asInt(c.run_limit ?? 5, 5)
   form.bindings = rowsFrom(c.bindings)
+  form.enable_ratings = Boolean(c.enable_ratings)
+  form.enable_badges = Boolean(c.enable_badges)
+  form.badge_url = c.badge_url || featureDefaults.badge_url
+  form.enable_template = Boolean(c.enable_template)
+  form.name_template = c.name_template || featureDefaults.name_template
+  form.tagline_template = c.tagline_template || featureDefaults.tagline_template
+  form.translation_mode = c.translation_mode || featureDefaults.translation_mode
+  form.translation_engine = c.translation_engine || featureDefaults.translation_engine
+  for (const key of [
+    'translation_baidu_app_id', 'translation_baidu_app_key',
+    'translation_google_api_key', 'translation_google_api_url',
+    'translation_deepl_api_key', 'translation_deepl_api_url',
+    'translation_openai_api_key', 'translation_openai_api_url',
+    'translation_openai_model',
+  ]) form[key] = c[key] ?? featureDefaults[key]
   directories.value = Array.isArray(c.directories) ? c.directories : []
   if (c.version) version.value = String(c.version)
   loadedSnapshot.value = signature()
@@ -86,6 +121,23 @@ function collectModel() {
     scan_interval: Number(form.interval),
     run_limit: Number(form.limit),
     media_profile: 'feiniu',
+    enable_ratings: Boolean(form.enable_ratings),
+    enable_badges: Boolean(form.enable_badges),
+    badge_url: (form.badge_url || '').trim(),
+    enable_template: Boolean(form.enable_template),
+    name_template: (form.name_template || '').trim(),
+    tagline_template: (form.tagline_template || '').trim(),
+    translation_mode: form.translation_mode,
+    translation_engine: form.translation_engine,
+    translation_baidu_app_id: (form.translation_baidu_app_id || '').trim(),
+    translation_baidu_app_key: (form.translation_baidu_app_key || '').trim(),
+    translation_google_api_key: (form.translation_google_api_key || '').trim(),
+    translation_google_api_url: (form.translation_google_api_url || '').trim(),
+    translation_deepl_api_key: (form.translation_deepl_api_key || '').trim(),
+    translation_deepl_api_url: (form.translation_deepl_api_url || '').trim(),
+    translation_openai_api_key: (form.translation_openai_api_key || '').trim(),
+    translation_openai_api_url: (form.translation_openai_api_url || '').trim(),
+    translation_openai_model: (form.translation_openai_model || '').trim(),
   }
 }
 function signature() {
@@ -100,7 +152,29 @@ const intervalText = computed(() => {
   if (n % 60 === 0) return `${n / 60} 分钟`
   return `${Math.floor(n / 60)} 分 ${n % 60} 秒`
 })
-const summary = computed(() => `已启用 ${enabledBindings.value}/${form.bindings.length} 条 · 每 ${intervalText.value}巡检一次`)
+const featureBadges = computed(() => {
+  const active = []
+  if (form.enable_ratings) active.push('评分')
+  if (form.enable_badges) active.push('徽章')
+  if (form.enable_template) active.push('模板')
+  if (form.translation_mode !== 'disabled') active.push('翻译')
+  return active
+})
+const summary = computed(() => `已启用 ${enabledBindings.value}/${form.bindings.length} 条 · 每 ${intervalText.value}巡检一次${featureBadges.value.length ? ' · 增强：' + featureBadges.value.join('/') : ''}`)
+
+const translationModeItems = [
+  { title: '关闭翻译', value: 'disabled' },
+  { title: 'Title 仅标题', value: 'title' },
+  { title: 'Summary 仅简介', value: 'summary' },
+  { title: 'Title and Summary 标题和摘要', value: 'both' },
+]
+const translationEngineItems = [
+  { title: 'Google (Free) 谷歌（免费）', value: 'googlefree' },
+  { title: 'Google 谷歌', value: 'google' },
+  { title: 'Baidu 百度翻译', value: 'baidu' },
+  { title: 'DeepL', value: 'deepl' },
+  { title: 'OpenAI', value: 'openai' },
+]
 
 function clearFeedback() {
   notice.value = ''
@@ -164,6 +238,31 @@ function collectProblems(requireReady) {
   })
   if (requireReady && !model.bindings.some(row => row.enabled)) {
     problems.push('至少需要一条启用的目录绑定。')
+  }
+  if (model.enable_badges) {
+    if (!model.badge_url) problems.push('启用徽章时请填写徽章图片名称或 URL（例如 zimu.png）。')
+    else if (model.badge_url.length > 2048) problems.push('徽章图片地址不能超过 2048 个字符。')
+  }
+  if (model.enable_template) {
+    if (!model.name_template) problems.push('启用模板时请填写名称模板。')
+    else if (model.name_template.length > 300) problems.push('名称模板不能超过 300 个字符。')
+    if (!model.tagline_template) problems.push('启用模板时请填写标语模板。')
+    else if (model.tagline_template.length > 300) problems.push('标语模板不能超过 300 个字符。')
+  }
+  if (model.translation_mode !== 'disabled') {
+    const engine = model.translation_engine
+    if (engine === 'baidu' && (!model.translation_baidu_app_id || !model.translation_baidu_app_key)) {
+      problems.push('使用百度翻译时请填写 App ID 和 App Key。')
+    }
+    if (engine === 'google' && !model.translation_google_api_key) {
+      problems.push('使用 Google 翻译时请填写 API Key。')
+    }
+    if (engine === 'deepl' && !model.translation_deepl_api_key) {
+      problems.push('使用 DeepL 翻译时请填写 API Key。')
+    }
+    if (engine === 'openai' && !model.translation_openai_api_key) {
+      problems.push('使用 OpenAI 翻译时请填写 API Key。')
+    }
   }
   return problems
 }
@@ -353,6 +452,162 @@ onMounted(() => {
       </div>
 
       <div class="ra-section-title">
+        <v-icon color="primary" size="20" icon="mdi-tune-variant" />
+        <span>MetaTube 增强</span>
+      </div>
+      <div class="ra-hint text-body-2 text-medium-emphasis">按需启用 MetaTube 的评分、中文字幕徽章、模板和翻译能力；关闭时保持原有刮削行为。</div>
+
+      <div class="ra-feature-grid">
+        <div class="ra-feature-row">
+          <div class="ra-feature-copy">
+            <div class="ra-feature-label">启用评分 <span class="ra-feature-en">Enable ratings</span></div>
+            <div class="ra-feature-desc text-caption text-medium-emphasis">将 MetaTube 社区评分换算为 0–10 写入 NFO，来源标记为 metatube。</div>
+          </div>
+          <v-switch
+            v-model="form.enable_ratings"
+            color="primary"
+            inset
+            hide-details
+            aria-label="启用评分"
+            @update:model-value="onEdit"
+          />
+        </div>
+        <div class="ra-feature-row">
+          <div class="ra-feature-copy">
+            <div class="ra-feature-label">启用徽章 <span class="ra-feature-en">Enable badges</span></div>
+            <div class="ra-feature-desc text-caption text-medium-emphasis">检测到中文字幕时，通过 MetaTube 主图接口把徽章合成到海报，并添加「中文字幕」标签。</div>
+          </div>
+          <v-switch
+            v-model="form.enable_badges"
+            color="primary"
+            inset
+            hide-details
+            aria-label="启用徽章"
+            @update:model-value="onEdit"
+          />
+        </div>
+      </div>
+
+      <div v-if="form.enable_badges" class="ra-stack-field">
+        <v-text-field
+          v-model="form.badge_url"
+          label="徽章图片（Badge url）"
+          variant="outlined"
+          color="primary"
+          prepend-inner-icon="mdi-badge-account-horizontal-outline"
+          placeholder="zimu.png"
+          hint="MetaTube 内置徽章名（如 zimu.png），或服务端可访问的徽章图片地址"
+          persistent-hint
+          spellcheck="false"
+          autocomplete="off"
+          @update:model-value="onEdit"
+        />
+      </div>
+
+      <div class="ra-feature-grid ra-feature-single">
+        <div class="ra-feature-row">
+          <div class="ra-feature-copy">
+            <div class="ra-feature-label">启用模板 <span class="ra-feature-en">Enable template</span></div>
+            <div class="ra-feature-desc text-caption text-medium-emphasis">开启后按模板生成作品标题与标语；关闭时保留 MetaTube 原始标题，不写入标语。</div>
+          </div>
+          <v-switch
+            v-model="form.enable_template"
+            color="primary"
+            inset
+            hide-details
+            aria-label="启用模板"
+            @update:model-value="onEdit"
+          />
+        </div>
+      </div>
+
+      <div v-if="form.enable_template" class="ra-stack-field">
+        <v-text-field
+          v-model="form.name_template"
+          label="名称模板（Name template）"
+          variant="outlined"
+          color="primary"
+          prepend-inner-icon="mdi-format-title"
+          placeholder="{number} {title}"
+          hide-details
+          spellcheck="false"
+          autocomplete="off"
+          @update:model-value="onEdit"
+        />
+        <v-text-field
+          v-model="form.tagline_template"
+          label="标语模板（Tagline template）"
+          variant="outlined"
+          color="primary"
+          prepend-inner-icon="mdi-format-quote-open-outline"
+          placeholder="配信開始日 {date}"
+          hide-details
+          spellcheck="false"
+          autocomplete="off"
+          @update:model-value="onEdit"
+        />
+        <div class="ra-hint text-caption text-medium-emphasis ra-hint-tight">
+          可用变量：{number} {title} {series} {maker} {label} {director} {actors} {first_actor} {date} {year} {month} {provider} {id}
+        </div>
+      </div>
+
+      <div class="ra-stack-field ra-translation-block">
+        <div class="ra-two-col ra-two-col-tight">
+          <v-select
+            v-model="form.translation_mode"
+            :items="translationModeItems"
+            label="翻译模式（Translation mode）"
+            variant="outlined"
+            color="primary"
+            prepend-inner-icon="mdi-translate"
+            hide-details
+            @update:model-value="onEdit"
+          />
+          <v-select
+            v-if="form.translation_mode !== 'disabled'"
+            v-model="form.translation_engine"
+            :items="translationEngineItems"
+            label="翻译引擎（Translation engine）"
+            variant="outlined"
+            color="primary"
+            prepend-inner-icon="mdi-cog-transfer-outline"
+            hide-details
+            @update:model-value="onEdit"
+          />
+        </div>
+        <div v-if="form.translation_mode !== 'disabled'" class="ra-hint text-caption text-medium-emphasis ra-hint-tight">
+          {{ form.translation_engine === 'googlefree'
+            ? '使用 MetaTube 内置的 Google 免费翻译通道，无需填写密钥。'
+            : '翻译由 MetaTube 服务端调用所选引擎完成；请填写对应引擎的凭据。' }}
+        </div>
+        <template v-if="form.translation_mode !== 'disabled' && form.translation_engine === 'baidu'">
+          <div class="ra-two-col ra-two-col-tight ra-field-row">
+            <v-text-field v-model="form.translation_baidu_app_id" label="百度翻译 App ID" variant="outlined" color="primary" hide-details autocomplete="off" spellcheck="false" @update:model-value="onEdit" />
+            <v-text-field v-model="form.translation_baidu_app_key" label="百度翻译 App Key" variant="outlined" color="primary" type="password" hide-details autocomplete="new-password" spellcheck="false" @update:model-value="onEdit" />
+          </div>
+        </template>
+        <template v-if="form.translation_mode !== 'disabled' && form.translation_engine === 'google'">
+          <div class="ra-two-col ra-two-col-tight ra-field-row">
+            <v-text-field v-model="form.translation_google_api_key" label="Google 翻译 API Key" variant="outlined" color="primary" type="password" hide-details autocomplete="new-password" spellcheck="false" @update:model-value="onEdit" />
+            <v-text-field v-model="form.translation_google_api_url" label="Google API 地址（可选）" variant="outlined" color="primary" placeholder="留空使用服务端默认" hide-details autocomplete="off" spellcheck="false" @update:model-value="onEdit" />
+          </div>
+        </template>
+        <template v-if="form.translation_mode !== 'disabled' && form.translation_engine === 'deepl'">
+          <div class="ra-two-col ra-two-col-tight ra-field-row">
+            <v-text-field v-model="form.translation_deepl_api_key" label="DeepL API Key" variant="outlined" color="primary" type="password" hide-details autocomplete="new-password" spellcheck="false" @update:model-value="onEdit" />
+            <v-text-field v-model="form.translation_deepl_api_url" label="DeepL API 地址（可选）" variant="outlined" color="primary" placeholder="留空使用服务端默认" hide-details autocomplete="off" spellcheck="false" @update:model-value="onEdit" />
+          </div>
+        </template>
+        <template v-if="form.translation_mode !== 'disabled' && form.translation_engine === 'openai'">
+          <div class="ra-two-col ra-two-col-tight ra-field-row">
+            <v-text-field v-model="form.translation_openai_api_key" label="OpenAI API Key" variant="outlined" color="primary" type="password" hide-details autocomplete="new-password" spellcheck="false" @update:model-value="onEdit" />
+            <v-text-field v-model="form.translation_openai_api_url" label="OpenAI API 地址（可选）" variant="outlined" color="primary" placeholder="留空使用服务端默认" hide-details autocomplete="off" spellcheck="false" @update:model-value="onEdit" />
+            <v-text-field v-model="form.translation_openai_model" label="OpenAI 模型（可选）" variant="outlined" color="primary" placeholder="留空使用服务端默认" hide-details autocomplete="off" spellcheck="false" @update:model-value="onEdit" />
+          </div>
+        </template>
+      </div>
+
+      <div class="ra-section-title">
         <v-icon color="primary" size="20" icon="mdi-folder-link-outline" />
         <span>目录绑定</span>
       </div>
@@ -457,8 +712,21 @@ onMounted(() => {
 .ra-subtitle { line-height: 18px; }
 .ra-section-title { display: flex; align-items: center; gap: 8px; font-size: 16px; font-weight: 600; line-height: 24px; margin-bottom: 6px; }
 .ra-hint { line-height: 20px; margin-bottom: 14px; }
+.ra-hint-tight { margin-bottom: 0; }
 .ra-actions-row { display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 24px; }
 .ra-two-col { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; margin-bottom: 24px; }
+.ra-two-col-tight { margin-bottom: 0; }
+.ra-feature-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; margin-bottom: 16px; }
+.ra-feature-grid.ra-feature-single { grid-template-columns: minmax(0, 1fr); }
+.ra-feature-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 1px solid rgba(128, 128, 128, .28); border-radius: 12px; min-width: 0; }
+.ra-feature-copy { flex: 1 1 auto; min-width: 0; }
+.ra-feature-label { font-size: 14px; font-weight: 500; line-height: 20px; }
+.ra-feature-en { margin-left: 4px; font-size: 12px; font-weight: 400; opacity: .6; }
+.ra-feature-desc { line-height: 18px; margin-top: 2px; }
+.ra-feature-row :deep(.v-switch) { flex: 0 0 auto; margin: 0; }
+.ra-stack-field { display: flex; flex-direction: column; gap: 16px; margin-bottom: 24px; }
+.ra-field-row { margin-bottom: 0; }
+.ra-translation-block { gap: 12px; }
 .ra-binding-row { padding: 16px; }
 .ra-bind-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .ra-bind-foot { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 16px; }
@@ -467,6 +735,6 @@ onMounted(() => {
 .ra-foot { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding-top: 8px; }
 @media (max-width: 600px) {
   .ra-sheet { padding: 20px 16px 16px; }
-  .ra-two-col, .ra-bind-fields { grid-template-columns: 1fr; }
+  .ra-two-col, .ra-bind-fields, .ra-feature-grid { grid-template-columns: 1fr; }
 }
 </style>

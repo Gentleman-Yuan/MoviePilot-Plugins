@@ -24,7 +24,7 @@ from raccoonadult.engine import (
 )
 from raccoonadult.bindings import compile_bindings
 from raccoonadult.metatube import (
-    MetatubeAuthError, MetatubeOutcome, MetatubeOutcomeKind,
+    MetatubeAuthError, MetatubeNetworkError, MetatubeOutcome, MetatubeOutcomeKind,
 )
 from raccoonadult.store import StateStore
 
@@ -63,6 +63,19 @@ class ManualClient(FakeClient):
     def lookup_identity(self, provider, movie_id):
         self.identity_calls.append((provider, movie_id))
         return self.answers[0]
+
+
+class FeatureClient(FakeClient):
+    def __init__(self, answers, image=b"BADGE-IMAGE"):
+        super().__init__(answers)
+        self.image = image
+        self.image_calls = []
+
+    def fetch_primary_image(self, provider, movie_id, **kwargs):
+        self.image_calls.append((provider, movie_id, kwargs))
+        if isinstance(self.image, Exception):
+            raise self.image
+        return self.image
 
 
 class EngineCase(unittest.TestCase):
@@ -134,7 +147,7 @@ class EngineCase(unittest.TestCase):
     def test_status_explains_disabled_binding_and_missing_url(self):
         self.config["bindings"][0]["enabled"] = False
         status = self.engine(FakeClient([FOUND])).status()
-        self.assertEqual(status["version"], "0.2.27")
+        self.assertEqual(status["version"], "0.2.28")
         self.assertFalse(status["configured"])
         self.assertEqual(status["bindings"], [])
         self.assertIn("尚未配置有效的下载目录与媒体库绑定", status["problems"])
@@ -639,6 +652,63 @@ class EngineCase(unittest.TestCase):
         self.assertFalse(empty["success"])
         self.assertIn("缺少", empty["message"])
         self.assertIn(key, engine.store.snapshot()["items"])
+
+    def test_meta_features_badge_override_rating_template_and_tag_in_delivery(self):
+        self.download("SSIS-001", "movie.mp4", "movie.chs.srt")
+        meta = dict(FOUND.metadata)
+        meta.update({"title": "Original", "plot": "Plot", "date": "2026-05-21",
+                     "actors": ["演员甲"], "tags": ["剧情"],
+                     "metatube_score": 4.2, "metatube_movie_id": "abc123",
+                     "metatube_number": "SSIS-001", "score": 4.2})
+        client = FeatureClient([MetatubeOutcome(MetatubeOutcomeKind.FOUND, meta)])
+        self.config.update({
+            "enable_ratings": True, "enable_badges": True, "badge_url": "zimu.png",
+            "enable_template": True, "name_template": "{number} {title}",
+            "tagline_template": "配信開始日 {date}",
+        })
+        engine = self.engine(client)
+        seen = {}
+
+        def fake_write(lib_dir, stems, metadata, code, thumbs, **kwargs):
+            seen.update(metadata=metadata)
+            Path(stems[0] + ".nfo").write_text("nfo", encoding="utf-8")
+
+        with patch.object(artwork, "place_metatube_cover", return_value="cover") as place, \
+             patch.object(artwork, "extract_frame_poster") as extract, \
+             patch.object(artwork, "actor_thumbs", return_value={}), \
+             patch.object(artwork, "write_metadata_files", side_effect=fake_write):
+            run = engine.run_once()
+        self.assertEqual((run["done"], run["failed"]), (1, 0))
+        self.assertEqual(client.image_calls, [
+            ("javbus", "abc123", {"badge": "zimu.png", "quality": 90})])
+        self.assertEqual(place.call_args.kwargs["cover_override"], b"BADGE-IMAGE")
+        extract.assert_not_called()
+        self.assertEqual(seen["metadata"]["title"], "SSIS-001 Original")
+        self.assertEqual(seen["metadata"]["tagline"], "配信開始日 2026-05-21")
+        self.assertEqual(seen["metadata"]["metatube_rating"], 8.4)
+        self.assertIn("中文字幕", seen["metadata"]["tags"])
+        row = engine.status()["items"][0]
+        self.assertEqual(row["title"], "SSIS-001 Original")
+
+    def test_badge_fetch_failure_falls_back_to_ordinary_cover_delivery(self):
+        self.download("SSIS-001", "movie.mp4", "movie.chs.srt")
+        meta = dict(FOUND.metadata)
+        meta.update({"title": "Original", "tags": ["剧情"],
+                     "metatube_movie_id": "abc123", "metatube_score": 4.2})
+        client = FeatureClient(
+            [MetatubeOutcome(MetatubeOutcomeKind.FOUND, meta)],
+            image=MetatubeNetworkError())
+        self.config.update({"enable_badges": True})
+        engine = self.engine(client)
+        with patch.object(artwork, "place_metatube_cover", return_value="cover") as place, \
+             patch.object(artwork, "extract_frame_poster"), \
+             patch.object(artwork, "actor_thumbs", return_value={}), \
+             patch.object(artwork, "write_metadata_files"):
+            run = engine.run_once()
+        self.assertEqual((run["done"], run["failed"]), (1, 0))
+        self.assertEqual(len(client.image_calls), 1)
+        self.assertIsNone(place.call_args.kwargs["cover_override"])
+        self.assertEqual(engine.status()["items"][0]["status"], "done")
 
 
 if __name__ == "__main__":

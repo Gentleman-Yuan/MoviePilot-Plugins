@@ -16,6 +16,7 @@ from app.sdk.plugin import _PluginBase
 from .bindings import effective_specs, legacy_binding_spec, raw_specs
 from .engine import ScrapeEngine, normalize_config
 from .mediaprofile import normalize_profile
+from .metatube_features import DEFAULT_FEATURES
 
 DEFAULT_CONFIG = {
     "enabled": False,
@@ -25,6 +26,7 @@ DEFAULT_CONFIG = {
     "media_profile": "feiniu",
     "scan_interval": 5,
     "run_limit": 5,
+    **DEFAULT_FEATURES,
 }
 
 
@@ -32,7 +34,7 @@ class RaccoonAdult(_PluginBase):
     plugin_name = "浣熊成人刮削"
     plugin_desc = "仅用 MetaTube 聚合源刮削，多下载/媒体库目录绑定，硬链接入库"
     plugin_icon = "raccoonadult.png"
-    plugin_version = "0.2.27"
+    plugin_version = "0.2.28"
     plugin_author = "feng & Muse"
     author_url = "https://github.com/amufeng/MoviePilot-Plugins"
     plugin_config_prefix = "raccoonadult_"
@@ -101,6 +103,8 @@ class RaccoonAdult(_PluginBase):
             "media_profile": normalized.get("media_profile", "feiniu"),
             "scan_interval": normalized.get("scan_interval", 5),
             "run_limit": normalized.get("run_limit", 5),
+            **{key: normalized.get(key, default)
+               for key, default in DEFAULT_FEATURES.items()},
         }
         try:
             self._engine = ScrapeEngine(raw, directories, self._data_file(),

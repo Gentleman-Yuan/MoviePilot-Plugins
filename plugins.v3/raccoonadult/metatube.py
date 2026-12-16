@@ -20,6 +20,7 @@ import time
 from typing import Any, Callable, Dict, List, Mapping, Optional
 from urllib.parse import quote, urlsplit, urlunsplit
 
+from .metatube_features import TRANSLATION_API_NAMES
 from .metadata import COVER_DOMAINS
 
 
@@ -76,6 +77,7 @@ class MetatubeOutcome:
 
 
 MAX_JSON_BYTES = 4 * 1024 * 1024
+MAX_IMAGE_BYTES = 12 * 1024 * 1024
 
 
 def normalize_base_url(value: Any) -> str:
@@ -263,6 +265,15 @@ def _normalize_movie(item: Any, fallback_provider: str = "",
         cover = cover_url(item.get(field))
         if cover:
             break
+    raw_score = item.get("score")
+    score = 0.0
+    if not isinstance(raw_score, bool) and raw_score not in (None, ""):
+        try:
+            value = float(raw_score)
+        except (TypeError, ValueError):
+            value = 0.0
+        if math.isfinite(value) and 0 < value <= 5:
+            score = value
     return {
         "title": title,
         "original_title": "",
@@ -279,8 +290,11 @@ def _normalize_movie(item: Any, fallback_provider: str = "",
         "duration": duration,
         # Provider scores are not all on the plugin's 0-5 scale.
         "score": "",
+        "metatube_score": score,
         "source": "metatube",
         "metatube_provider": provider,
+        "metatube_movie_id": movie_id,
+        "metatube_number": _text(item.get("number"))[:200],
         "metatube_id": provider + ":" + movie_id,
     }
 
@@ -329,6 +343,11 @@ def _merge_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     merged["metatube_providers"] = [
         record["metatube_id"] for record in records
         if record.get("metatube_id")]
+    if not merged.get("metatube_score"):
+        for record in records:
+            if record.get("metatube_score"):
+                merged["metatube_score"] = record["metatube_score"]
+                break
     return merged
 
 
@@ -454,6 +473,131 @@ class MetatubeClient:
             if delay:
                 self.sleeper(delay)
         raise MetatubeNetworkError()
+
+    def _binary_once(self, path: str, params: Mapping[str, Any]) -> bytes:
+        headers = {
+            "Accept": "image/*",
+            "User-Agent": "MoviePilot-RaccoonAdult",
+        }
+        if self.token:
+            headers["Authorization"] = "Bearer " + self.token
+        try:
+            response = self.requester(
+                "GET", self.base_url + path, params=dict(params),
+                headers=headers, timeout=self.timeout,
+                allow_redirects=False)
+        except Exception:
+            raise MetatubeNetworkError() from None
+        try:
+            status = int(response.status_code)
+        except (AttributeError, TypeError, ValueError):
+            raise MetatubeProtocolError() from None
+        if status in (401, 403):
+            raise MetatubeAuthError()
+        if status == 404:
+            raise _MetatubeNotFoundError()
+        if status == 429:
+            raise MetatubeRateLimitError(self._retry_after_seconds(response))
+        if status == 408 or status >= 500:
+            raise MetatubeNetworkError()
+        if not 200 <= status < 300:
+            raise MetatubeProtocolError()
+        content_type = self._header(
+            getattr(response, "headers", None), "Content-Type") or ""
+        if not content_type.split(";", 1)[0].strip().lower().startswith("image/"):
+            raise MetatubeProtocolError()
+        content = getattr(response, "content", None)
+        if isinstance(content, bytearray):
+            content = bytes(content)
+        if not isinstance(content, bytes) or not content \
+                or len(content) > MAX_IMAGE_BYTES:
+            raise MetatubeProtocolError()
+        return content
+
+    def _get_binary(self, path: str, params: Mapping[str, Any]) -> bytes:
+        for attempt in range(self.max_retries + 1):
+            try:
+                return self._binary_once(path, params)
+            except MetatubeRateLimitError as exc:
+                if attempt >= self.max_retries or (
+                        exc.retry_after is not None
+                        and exc.retry_after > self.max_backoff):
+                    raise
+                delay = min(
+                    exc.retry_after if exc.retry_after is not None
+                    else self.base_backoff * (2 ** attempt),
+                    self.max_backoff)
+            except MetatubeNetworkError:
+                if attempt >= self.max_retries:
+                    raise
+                delay = min(self.base_backoff * (2 ** attempt),
+                            self.max_backoff)
+            if delay:
+                self.sleeper(delay)
+        raise MetatubeNetworkError()
+
+    def translate(self, text: str, *, engine: str = "googlefree",
+                  options: Optional[Mapping[str, Any]] = None,
+                  source: str = "auto", target: str = "zh-CN") -> str:
+        """Translate text through the configured MetaTube translator.
+
+        ``options`` carries the engine-specific SDK query aliases (API key,
+        optional base URL, OpenAI model). Empty values are allowed and the
+        server decides whether the selected engine has enough credentials.
+        """
+        if not isinstance(text, str) or not text.strip() or len(text) > 8000:
+            raise MetatubeProtocolError()
+        key = str(engine or "").strip().lower().replace("-", "").replace("_", "")
+        api_name = TRANSLATION_API_NAMES.get(key)
+        if not api_name:
+            raise MetatubeProtocolError()
+        for label in (source, target):
+            if not isinstance(label, str) or not label.strip() or len(label) > 32 \
+                    or any(ord(ch) < 32 for ch in label):
+                raise MetatubeProtocolError()
+        params: Dict[str, str] = {}
+        for option_key, option_value in dict(options or {}).items():
+            if not isinstance(option_key, str) or not option_key \
+                    or not isinstance(option_value, str) \
+                    or len(option_key) > 128 or len(option_value) > 4096:
+                raise MetatubeProtocolError()
+            params[option_key] = option_value
+        params.update({"q": text, "from": source.strip(),
+                       "to": target.strip(), "engine": api_name})
+        data = self._get("/v1/translate", params, dict)
+        translated = data.get("translated_text")
+        if not isinstance(translated, str) or not translated.strip():
+            raise MetatubeProtocolError()
+        return translated.strip()
+
+    def fetch_primary_image(self, provider: str, movie_id: str, *,
+                            badge: str = "", quality: int = 90) -> bytes:
+        """Fetch MetaTube's processed primary image, optionally with a badge."""
+        provider_text = _identifier(provider)
+        id_text = _identifier(movie_id)
+        if not provider_text or not id_text or len(provider_text) > 128 \
+                or len(id_text) > 255 or any(
+                    ord(ch) < 32 for ch in provider_text + id_text):
+            raise MetatubeProtocolError()
+        if not isinstance(badge, str):
+            raise MetatubeProtocolError()
+        badge_text = badge.strip()
+        if len(badge_text) > 1024 or any(
+                ord(ch) < 32 for ch in badge_text):
+            raise MetatubeProtocolError()
+        try:
+            quality_value = max(1, min(int(quality), 100))
+        except (TypeError, ValueError):
+            raise MetatubeProtocolError() from None
+        params: Dict[str, str] = {
+            "ratio": "-1", "pos": "-1", "auto": "false",
+            "quality": str(quality_value),
+        }
+        if badge_text:
+            params["badge"] = badge_text
+        path = "/v1/images/primary/" + quote(provider_text, safe="") + "/" \
+            + quote(id_text, safe="")
+        return self._get_binary(path, params)
 
     def lookup(self, code: str) -> MetatubeOutcome:
         """Search all configured providers, verify the code, then fetch details.

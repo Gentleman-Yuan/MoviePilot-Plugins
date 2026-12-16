@@ -918,6 +918,9 @@ def _serialize_nfo_doc(meta, code, actor_thumbs, root, episode=None):
         original = str(meta["title"]).strip()
     if original:
         parts.append(f"<originaltitle>{_xml_safe(original)}</originaltitle>")
+    tagline = str(meta.get("tagline") or "").strip()
+    if tagline:
+        parts.append(f"<tagline>{_xml_safe(tagline)}</tagline>")
     if episode is not None:
         parts.append(f"<season>{int(episode[0])}</season>")
         parts.append(f"<episode>{int(episode[1])}</episode>")
@@ -945,31 +948,52 @@ def _serialize_nfo_doc(meta, code, actor_thumbs, root, episode=None):
     for key, tag in (("maker", "studio"), ("series", "set")):
         if meta.get(key):
             parts.append(f"<{tag}>{_xml_safe(meta[key])}</{tag}>")
-    try:
-        score = float(meta.get("score") or 0)
-    except (TypeError, ValueError):
-        score = 0.0
-    # Review S-7: reject non-finite and out-of-scale values instead of
-    # writing them verbatim (float("inf") used to pass the > 0 check;
-    # a stale 10-scale value would silently mix scales in one library).
-    if not math.isfinite(score) or score > 5:
-        score = 0.0
-    if score > 0:
+    rating_value = None
+    rating_source = ""
+    raw_metatube_rating = meta.get("metatube_rating")
+    if raw_metatube_rating not in (None, "") and not isinstance(
+            raw_metatube_rating, bool):
+        try:
+            metatube_rating = float(raw_metatube_rating)
+        except (TypeError, ValueError):
+            metatube_rating = 0.0
+        if math.isfinite(metatube_rating) and 0 < metatube_rating <= 10:
+            rating_value = metatube_rating
+            rating_source = "metatube"
+    if rating_value is None:
+        try:
+            score = float(meta.get("score") or 0)
+        except (TypeError, ValueError):
+            score = 0.0
+        # Review S-7: reject non-finite and out-of-scale values instead of
+        # writing them verbatim (float("inf") used to pass the > 0 check;
+        # a stale 10-scale value would silently mix scales in one library).
+        if not math.isfinite(score) or score > 5:
+            score = 0.0
+        if score > 0:
+            rating_value = score
+            rating_source = "javdb"
+    if rating_value is not None:
         # Write the raw JavDB score (0-5) verbatim — feng's choice
         # 2026-11-28: no rescaling to 飞牛's 0-10 convention, the number
         # in the library must be the number JavDB shows. 飞牛's NFO
         # parser copies the value into vote_average as-is (verified
         # 2026-11-28).
-        rating = f"{score:.2f}".rstrip("0").rstrip(".")
+        rating = f"{rating_value:.2f}".rstrip("0").rstrip(".")
         parts.append(f"<rating>{rating}</rating>")
         # Review S-6: the nested block must declare the same scale as
         # the value it carries — it still said max="10" from the
         # retired rescaling era while the value has been the raw
         # 5-point score since 2026-11-28, so any Kodi-style reader of
         # the nested block halved every score.
-        parts.append(
-            f'<ratings><rating name="javdb" max="5" default="true">'
-            f"{rating}</rating></ratings>")
+        if rating_source == "metatube":
+            parts.append(
+                f'<ratings><rating name="metatube" max="10" default="true">'
+                f"{rating}</rating></ratings>")
+        else:
+            parts.append(
+                f'<ratings><rating name="javdb" max="5" default="true">'
+                f"{rating}</rating></ratings>")
     if episode is None:
         # The uniqueid names the source that concluded this record:
         # a ThePornDB-concluded entry must not claim the javdb

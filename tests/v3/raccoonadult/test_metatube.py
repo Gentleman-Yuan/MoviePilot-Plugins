@@ -824,5 +824,109 @@ class MetaTubeOnlyCoverAndFormTest(unittest.TestCase):
         self.assertIs(defaults["adult_metatube_only"], False)
 
 
+
+class MetaTubeEnhancementClientTest(unittest.TestCase):
+    def test_translate_queries_meta_route_and_unwraps_data(self):
+        req = QueueRequester(FakeResponse(payload={
+            "data": {"from": "auto", "to": "zh-CN", "translated_text": " 你好世界 "}}))
+        client = make_client(req)
+        result = client.translate("Hello", engine="google", source="auto",
+                                  target="zh-CN", options={"google-api-key": "key-1"})
+        self.assertEqual(result, "你好世界")
+        method, url, kwargs = req.calls[0]
+        self.assertEqual((method, url), ("GET", "http://metatube.local:8080/v1/translate"))
+        self.assertEqual(kwargs["params"], {
+            "google-api-key": "key-1", "q": "Hello", "from": "auto",
+            "to": "zh-CN", "engine": "Google"})
+        self.assertEqual(kwargs["headers"]["Authorization"], "Bearer top-secret-token")
+        self.assertEqual(kwargs["headers"]["Accept"], "application/json")
+        self.assertFalse(kwargs["allow_redirects"])
+
+    def test_translate_accepts_each_engine_alias_and_rejects_bad_input(self):
+        for engine, api_name in (("googlefree", "GoogleFree"), ("google", "Google"),
+                                 ("baidu", "Baidu"), ("deepl", "DeepL"),
+                                 ("openai", "OpenAI")):
+            with self.subTest(engine=engine):
+                req = QueueRequester(FakeResponse(payload={"data": {"translated_text": "译文"}}))
+                self.assertEqual(make_client(req).translate("Hello", engine=engine), "译文")
+                self.assertEqual(req.calls[0][2]["params"]["engine"], api_name)
+        for text, engine in (("", "googlefree"), ("x", "unknown"), ("x" * 8001, "googlefree")):
+            with self.subTest(text_len=len(text), engine=engine):
+                req = QueueRequester()
+                with self.assertRaises(mt.MetatubeProtocolError):
+                    make_client(req).translate(text, engine=engine)
+                self.assertEqual(req.calls, [])
+
+    def test_translate_rejects_non_string_result(self):
+        req = QueueRequester(FakeResponse(payload={"data": {"translated_text": 123}}))
+        with self.assertRaises(mt.MetatubeProtocolError):
+            make_client(req).translate("Hello")
+
+    def test_primary_image_builds_badge_request_and_returns_bytes(self):
+        raw = b"\xff\xd8\xff\xe0fake-jpeg"
+        req = QueueRequester(FakeResponse(raw=raw, headers={"Content-Type": "image/jpeg"}))
+        client = make_client(req)
+        result = client.fetch_primary_image("FC2 DB", "123 45", badge="zimu.png", quality=101)
+        self.assertEqual(result, raw)
+        method, url, kwargs = req.calls[0]
+        self.assertEqual(method, "GET")
+        self.assertEqual(url, "http://metatube.local:8080/v1/images/primary/FC2%20DB/123%2045")
+        self.assertEqual(kwargs["params"], {
+            "ratio": "-1", "pos": "-1", "auto": "false", "quality": "100", "badge": "zimu.png"})
+        self.assertEqual(kwargs["headers"]["Accept"], "image/*")
+        self.assertEqual(kwargs["headers"]["Authorization"], "Bearer top-secret-token")
+
+    def test_primary_image_without_badge_and_rejects_bad_response(self):
+        raw = b"\x89PNG\r\n\x1a\nfake"
+        req = QueueRequester(FakeResponse(raw=raw, headers={"Content-Type": "image/png"}))
+        result = make_client(req).fetch_primary_image("JavBus", "abc")
+        self.assertEqual(result, raw)
+        self.assertNotIn("badge", req.calls[0][2]["params"])
+
+        for responder in (
+            FakeResponse(raw=raw, headers={"Content-Type": "text/html"}),
+            FakeResponse(raw=b"", headers={"Content-Type": "image/jpeg"}),
+            FakeResponse(status=500, raw=b"", headers={"Content-Type": "image/jpeg"}),
+        ):
+            with self.subTest(status=responder.status_code, ctype=responder.headers["Content-Type"]):
+                req = QueueRequester(responder)
+                with self.assertRaises((mt.MetatubeProtocolError, mt.MetatubeNetworkError)):
+                    make_client(req, max_retries=0).fetch_primary_image("JavBus", "abc")
+
+    def test_primary_image_rejects_bad_identity_and_badge(self):
+        for provider, movie_id, badge in (("", "1", ""), ("prov", "", ""), ("prov", "1", 123)):
+            with self.subTest(provider=provider, movie_id=movie_id, badge=badge):
+                req = QueueRequester()
+                with self.assertRaises(mt.MetatubeProtocolError):
+                    make_client(req).fetch_primary_image(provider, movie_id, badge=badge)
+                self.assertEqual(req.calls, [])
+
+
+class NfoFeatureOutputTest(unittest.TestCase):
+    def test_metatube_rating_and_tagline_are_written(self):
+        meta = {"title": "T", "source": "metatube", "metatube_rating": 8.4,
+                "tagline": "配信開始日 2026-05-21"}
+        text = adult.serialize_nfo(meta, "DASS-968")
+        self.assertIn("<tagline>配信開始日 2026-05-21</tagline>", text)
+        self.assertIn("<rating>8.4</rating>", text)
+        self.assertIn('<ratings><rating name="metatube" max="10" default="true">8.4</rating></ratings>', text)
+        self.assertNotIn('name="javdb"', text)
+
+    def test_invalid_metatube_rating_falls_back_to_old_score(self):
+        for bad in (11, -1, float("nan"), float("inf"), "bad", True):
+            with self.subTest(bad=bad):
+                text = adult.serialize_nfo(
+                    {"title": "T", "score": 4.2, "metatube_rating": bad}, "DASS-968")
+                self.assertIn("<rating>4.2</rating>", text)
+                self.assertIn('name="javdb" max="5"', text)
+                self.assertNotIn('name="metatube"', text)
+
+    def test_without_enable_ratings_old_nfo_is_unchanged(self):
+        text = adult.serialize_nfo({"title": "T", "score": 4.2}, "DASS-968")
+        self.assertIn("<rating>4.2</rating>", text)
+        self.assertIn('name="javdb" max="5"', text)
+        self.assertNotIn("<tagline>", text)
+
+
 if __name__ == "__main__":
     unittest.main()

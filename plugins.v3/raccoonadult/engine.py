@@ -23,6 +23,10 @@ from .mediaprofile import normalize_profile
 from .metatube import (MetatubeAuthError, MetatubeClient, MetatubeNetworkError,
                        MetatubeOutcomeKind, MetatubeProtocolError,
                        MetatubeRateLimitError, normalize_base_url)
+from .metatube_features import (has_chinese_subtitles, normalize_features,
+                                render_template, score_to_rating,
+                                template_values, translation_engine_options,
+                                translation_setup_problem)
 from .naming import (IGNORED_EXTS, SUBTITLE_EXTS, VIDEO_EXTS, adult_code_conflict,
                      adult_code_of, episode_assignments, episode_stem_name,
                      entry_code)
@@ -81,6 +85,21 @@ def _provider_list(meta: Dict[str, Any]) -> List[str]:
     return result
 
 
+def _metatube_image_identity(meta: Dict[str, Any]) -> Tuple[str, str]:
+    """Return (provider, movie id) for MetaTube's primary-image endpoint."""
+    provider = str(meta.get("metatube_provider") or "").strip()
+    movie_id = str(meta.get("metatube_movie_id") or "").strip()
+    identity = str(meta.get("metatube_id") or "").strip()
+    if not movie_id and identity:
+        if ":" in identity:
+            left, right = identity.split(":", 1)
+            provider = provider or left.strip()
+            movie_id = right.strip()
+        else:
+            movie_id = identity
+    return provider, movie_id
+
+
 def normalize_config(config: Any, directories: Iterable[Dict[str, Any]] = ()) -> Dict[str, Any]:
     cfg = config if isinstance(config, dict) else {}
     dirs = []
@@ -112,7 +131,7 @@ def normalize_config(config: Any, directories: Iterable[Dict[str, Any]] = ()) ->
         batch = int(5 if raw_batch in (None, "") else raw_batch)
     except (TypeError, ValueError):
         batch = 5
-    return {
+    result = {
         "enabled": bool(cfg.get("enabled")),
         "metatube_url": url,
         "metatube_token": str(cfg.get("metatube_token") or "").strip(),
@@ -123,6 +142,8 @@ def normalize_config(config: Any, directories: Iterable[Dict[str, Any]] = ()) ->
         "scan_interval": max(3, min(interval, 3600)),
         "run_limit": max(1, min(batch, 50)),
     }
+    result.update(normalize_features(cfg))
+    return result
 
 
 def _is_ignored(name: str) -> bool:
@@ -336,7 +357,7 @@ class ScrapeEngine:
                  sleeper: Callable[[float], None] = time.sleep,
                  tool_runner: Optional[Callable[..., Any]] = None,
                  client_factory: Optional[Callable[..., Any]] = None,
-                 version: str = "0.2.27") -> None:
+                 version: str = "0.2.28") -> None:
         self.config = normalize_config(config, directories)
         self.version = version
         self.store = StateStore(state_path)
@@ -551,6 +572,7 @@ class ScrapeEngine:
                        code=code, manifest=manifest)
             return
         try:
+            meta = self._prepare_meta(meta, entry, code)
             plan = plan_destination(binding, entry, code)
             if manifest_of(entry) != manifest:
                 raise EngineError("匹配期间下载内容发生变化，已放弃本次整理")
@@ -571,6 +593,103 @@ class ScrapeEngine:
                   f"{_one_line(meta.get('title'), 80)}》"
                   + (f"，海报 {poster}" if poster else ""))
 
+    def _translate_text(self, text: str) -> str:
+        features = normalize_features(self.config)
+        try:
+            return self._client_for_config().translate(
+                text, engine=features["translation_engine"],
+                options=translation_engine_options(self.config),
+                source="auto", target="zh-CN")
+        except MetatubeAuthError as exc:
+            raise EngineError("MetaTube 翻译认证失败，请检查翻译引擎凭据") from exc
+        except MetatubeRateLimitError as exc:
+            raise EngineError("MetaTube 翻译被限流，请稍后重试") from exc
+        except MetatubeNetworkError as exc:
+            raise EngineError("MetaTube 翻译网络或服务异常") from exc
+        except MetatubeProtocolError as exc:
+            raise EngineError("MetaTube 翻译返回了无法识别的数据") from exc
+        except Exception as exc:
+            raise EngineError(f"MetaTube 翻译失败（{type(exc).__name__}）") from exc
+
+    def _prepare_meta(self, meta: Dict[str, Any], entry: DownloadEntry,
+                      code: str) -> Dict[str, Any]:
+        """Apply optional MetaTube capabilities before NFO/artwork delivery."""
+        out = copy.deepcopy(dict(meta or {}))
+        features = normalize_features(self.config)
+        original_title = str(out.get("original_title") or "").strip()
+
+        mode = features["translation_mode"]
+        if mode in ("title", "both"):
+            current = str(out.get("title") or "").strip()
+            if current:
+                try:
+                    translated = self._translate_text(current).strip()
+                except EngineError as exc:
+                    # Translation is optional enrichment.  Match MetaTube's
+                    # official provider: keep the original text and continue
+                    # the scrape when a translation engine is unavailable.
+                    self._log(f"{code}：标题翻译失败，保留原文（{exc}）", "warning")
+                    translated = ""
+                if translated and translated != current:
+                    if not original_title:
+                        original_title = current
+                    out["title"] = translated
+                    # A retired bilingual field must not shadow the new title.
+                    out.pop("title_zh", None)
+
+        if mode in ("summary", "both"):
+            plot = str(out.get("plot") or "").strip()
+            if plot:
+                try:
+                    translated = self._translate_text(plot).strip()
+                except EngineError as exc:
+                    self._log(f"{code}：简介翻译失败，保留原文（{exc}）", "warning")
+                    translated = ""
+                if translated:
+                    out["plot"] = translated
+
+        if features["enable_template"]:
+            values = template_values(out, code)
+            rendered_name = render_template(features["name_template"], values)
+            current = str(out.get("title") or "").strip()
+            if rendered_name and rendered_name != current:
+                if not original_title and current:
+                    original_title = current
+                out["title"] = rendered_name
+                out.pop("title_zh", None)
+            rendered_tagline = render_template(features["tagline_template"], values)
+            if rendered_tagline:
+                out["tagline"] = rendered_tagline
+            else:
+                out.pop("tagline", None)
+        else:
+            out.pop("tagline", None)
+
+        if original_title:
+            out["original_title"] = original_title
+
+        if features["enable_ratings"]:
+            rating = score_to_rating(out)
+            if rating is not None:
+                out["metatube_rating"] = rating
+            else:
+                out.pop("metatube_rating", None)
+        else:
+            out.pop("metatube_rating", None)
+
+        if features["enable_badges"] and has_chinese_subtitles(entry.files):
+            raw_tags = out.get("tags")
+            if isinstance(raw_tags, str):
+                tags = [raw_tags] if raw_tags.strip() else []
+            elif isinstance(raw_tags, (list, tuple)):
+                tags = [str(tag) for tag in raw_tags if str(tag).strip()]
+            else:
+                tags = []
+            if "中文字幕" not in tags:
+                tags.append("中文字幕")
+            out["tags"] = tags
+        return out
+
     def _config_problems(self) -> List[str]:
         problems: List[str] = []
         if self.config.get("url_error"):
@@ -580,6 +699,9 @@ class ScrapeEngine:
         bindings = compile_bindings(self.config.get("bindings") or [])
         if not bindings.bindings:
             problems.append("尚未配置有效的下载目录与媒体库绑定")
+        translation_problem = translation_setup_problem(self.config)
+        if translation_problem:
+            problems.append(translation_problem)
         return problems
 
     def _config_problem(self) -> str:
@@ -632,7 +754,8 @@ class ScrapeEngine:
             "version": self.version, "enabled": bool(self.config.get("enabled")),
             "running": self.running, "stop_requested": self._stop.is_set(),
             "configured": bool(self.config.get("metatube_url")) and bool(compiled.bindings)
-            and not self.config.get("url_error"),
+            and not self.config.get("url_error")
+            and not translation_setup_problem(self.config),
             "metatube_url": self.config.get("metatube_url", ""),
             "token_configured": bool(self.config.get("metatube_token")),
             "scan_interval": self.config.get("scan_interval", 5),
@@ -941,6 +1064,7 @@ class ScrapeEngine:
                 continue
             # Validate batch ordering and target before writing anything.
             try:
+                meta = self._prepare_meta(meta, entry, code)
                 plan = plan_destination(entry.binding, entry, code)
                 if manifest_of(entry) != manifest:
                     raise EngineError("刮削期间下载内容发生变化，已放弃本次整理")
@@ -1033,11 +1157,27 @@ class ScrapeEngine:
         profile = binding.media_profile
         poster: Optional[str] = None
         cover = meta.get("cover")
+        features = normalize_features(self.config)
+        cover_override = None
+        if features["enable_badges"] and has_chinese_subtitles(entry.files):
+            provider, movie_id = _metatube_image_identity(meta)
+            if provider and movie_id:
+                try:
+                    cover_override = self._client_for_config().fetch_primary_image(
+                        provider, movie_id, badge=features["badge_url"], quality=90)
+                except Exception as exc:
+                    self._log(
+                        f"{code}：中文字幕徽章主图获取失败，回退普通封面"
+                        f"（{type(exc).__name__}）", "warning")
+            else:
+                self._log(f"{code}：缺少 MetaTube 来源标识，跳过中文字幕徽章",
+                          "warning")
         poster = artwork.place_metatube_cover(
             self.requester, plan.lib_dir, stems, root, profile,
             cover_url=cover if isinstance(cover, str) and cover else None,
             previews=meta.get("previews") or [], code=code, name=meta.get("title"),
-            source_video=plan.first_source, tool_runner=self.tool_runner)
+            source_video=plan.first_source, tool_runner=self.tool_runner,
+            cover_override=cover_override)
         if poster is None:
             extracted = artwork.extract_frame_poster(
                 plan.first_source, plan.lib_dir, stems, root, profile, tool_runner=self.tool_runner)
