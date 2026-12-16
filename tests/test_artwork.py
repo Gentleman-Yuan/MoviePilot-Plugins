@@ -40,7 +40,16 @@ class TempDirCase(unittest.TestCase):
 class ImportTest(unittest.TestCase):
     def test_module_imports_with_stdlib_logging_only(self):
         self.assertEqual(artwork.logger.name, "artwork")
-        self.assertNotIn("app.sdk.logging", sys.modules)
+        # Other test modules stub app.sdk.logging into this process, so check the
+        # import in a clean interpreter instead of depending on test order.
+        code = (
+            "import sys; sys.path.insert(0, %r); import artwork; "
+            "assert 'app.sdk.logging' not in sys.modules, 'artwork pulled host logging'"
+        ) % str(PLUGIN_DIR)
+        proc = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 class FetchCoverTest(unittest.TestCase):
