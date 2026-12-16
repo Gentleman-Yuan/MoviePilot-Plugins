@@ -258,3 +258,113 @@ def cleanup_empty_dirs(file_path, allowed_roots):
         removed += 1
         current = os.path.dirname(current)
     return removed
+
+
+def remove_path(path, root):
+    """Unlink one regular file or remove a directory tree strictly inside root.
+
+    Deletion intentionally unlinks recorded downloads even when they share an
+    inode with the library, so it cannot use :func:`safe_remove_file` (which
+    requires ``st_nlink == 1``).  A regular file is removed directly.  A
+    directory is fully preflighted before any child is touched: every directory,
+    regular file and path component must be a real path inside ``root``.  Any
+    symlink, device, FIFO, socket or other special entry aborts without deleting
+    the directory.  Returns ``False`` when the target is already absent.
+    """
+    target = validate_path(path, root, include_root=False)
+    try:
+        first = os.lstat(target)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise SafetyError("无法读取待删除路径") from exc
+    if stat.S_ISLNK(first.st_mode):
+        raise SafetyError("待删除路径是符号链接，拒绝删除")
+    if stat.S_ISREG(first.st_mode):
+        try:
+            os.unlink(target)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise SafetyError("无法删除文件") from exc
+        return True
+    if not stat.S_ISDIR(first.st_mode):
+        raise SafetyError("只允许删除普通文件或目录")
+
+    # Preflight the complete tree before deleting the first child.  os.walk
+    # does not follow directory symlinks by itself; checking every entry also
+    # rejects symlinks and special files that would otherwise be unlinked as
+    # if they were ordinary content.
+    def walk_error(exc):
+        raise SafetyError("无法完整读取待删除目录，拒绝删除") from exc
+
+    for current, dirnames, filenames in os.walk(
+            target, topdown=True, onerror=walk_error, followlinks=False):
+        validate_path(current, root, include_root=False)
+        for name in dirnames:
+            child = os.path.join(current, name)
+            try:
+                child_mode = os.lstat(child).st_mode
+            except OSError as exc:
+                raise SafetyError("无法读取待删除目录") from exc
+            if stat.S_ISLNK(child_mode) or not stat.S_ISDIR(child_mode):
+                raise SafetyError("目录内包含符号链接或特殊文件，拒绝删除")
+        for name in filenames:
+            child = os.path.join(current, name)
+            try:
+                child_mode = os.lstat(child).st_mode
+            except OSError as exc:
+                raise SafetyError("无法读取待删除文件") from exc
+            if stat.S_ISLNK(child_mode) or not stat.S_ISREG(child_mode):
+                raise SafetyError("目录内包含符号链接或特殊文件，拒绝删除")
+
+    removed_file = False
+    for current, dirnames, filenames in os.walk(
+            target, topdown=False, onerror=walk_error, followlinks=False):
+        for name in filenames:
+            child = validate_path(os.path.join(current, name), root, include_root=False)
+            try:
+                mode = os.lstat(child).st_mode
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise SafetyError("无法复核待删除文件") from exc
+            if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+                suffix = "，目录仅部分删除" if removed_file else ""
+                raise SafetyError("待删除文件在操作期间发生变化" + suffix)
+            try:
+                os.unlink(child)
+                removed_file = True
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                suffix = "，目录仅部分删除" if removed_file else ""
+                raise SafetyError("无法删除目录内文件" + suffix) from exc
+        for name in dirnames:
+            child = validate_path(os.path.join(current, name), root, include_root=False)
+            try:
+                mode = os.lstat(child).st_mode
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise SafetyError("无法复核待删除目录") from exc
+            if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
+                suffix = "，目录仅部分删除" if removed_file else ""
+                raise SafetyError("待删除目录在操作期间发生变化" + suffix)
+            try:
+                os.rmdir(child)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                suffix = "，目录仅部分删除" if removed_file else ""
+                raise SafetyError("无法删除子目录" + suffix) from exc
+
+    target = validate_path(target, root, include_root=False)
+    try:
+        os.rmdir(target)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        suffix = "，目录仅部分删除" if removed_file else ""
+        raise SafetyError("目录在删除期间发生变化，未能完全删除" + suffix) from exc
+    return True

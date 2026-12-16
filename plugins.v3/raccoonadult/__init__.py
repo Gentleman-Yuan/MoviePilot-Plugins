@@ -32,7 +32,7 @@ class RaccoonAdult(_PluginBase):
     plugin_name = "浣熊成人刮削"
     plugin_desc = "仅用 MetaTube 聚合源刮削，多下载/媒体库目录绑定，硬链接入库"
     plugin_icon = "raccoonadult.png"
-    plugin_version = "0.2.26"
+    plugin_version = "0.2.27"
     plugin_author = "feng & Muse"
     author_url = "https://github.com/amufeng/MoviePilot-Plugins"
     plugin_config_prefix = "raccoonadult_"
@@ -175,6 +175,8 @@ class RaccoonAdult(_PluginBase):
              "auth": "bear", "summary": "停止当前整理"},
             {"path": "/retry", "endpoint": self.api_retry, "methods": ["POST"],
              "auth": "bear", "summary": "重试失败条目"},
+            {"path": "/items", "endpoint": self.api_delete, "methods": ["DELETE"],
+             "auth": "bear", "summary": "删除刮削记录及可选的源文件或媒体库文件"},
             {"path": "/search", "endpoint": self.api_search, "methods": ["POST"],
              "auth": "bear", "summary": "搜索 MetaTube 候选影片"},
             {"path": "/manual_match", "endpoint": self.api_manual_match, "methods": ["POST"],
@@ -228,6 +230,28 @@ class RaccoonAdult(_PluginBase):
         started = self._engine.start_run()
         result.update({"started": bool(started.get("started")), "message": started.get("message", "")})
         return result
+
+    def api_delete(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        def fail(message: str) -> Dict[str, Any]:
+            return {"success": False, "message": message,
+                    "data": {"success": False, "message": message,
+                             "history": "retained", "source": "not_requested",
+                             "destination": "not_requested"}}
+
+        if self._engine is None:
+            return fail("引擎尚未初始化")
+        if payload is not None and not isinstance(payload, dict):
+            return fail("删除参数格式无效")
+        body = payload or {}
+        delete_source = body.get("delete_source", False)
+        delete_destination = body.get("delete_destination", False)
+        if not isinstance(delete_source, bool) or not isinstance(delete_destination, bool):
+            return fail("是否删除文件的参数必须是布尔值")
+        result = self._engine.delete(
+            body.get("key") if isinstance(body.get("key"), str) else "",
+            delete_source=delete_source, delete_destination=delete_destination)
+        return {"success": bool(result.get("success")),
+                "message": str(result.get("message") or ""), "data": result}
 
     def api_search(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if self._engine is None:

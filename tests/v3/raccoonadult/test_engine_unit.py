@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import types
@@ -96,6 +97,19 @@ class EngineCase(unittest.TestCase):
             (folder / item).write_bytes(b"video-" + item.encode())
         return folder
 
+    def complete(self, name="SSIS-001"):
+        folder = self.download(name)
+        engine = self.engine(FakeClient([FOUND]))
+        with patch.object(artwork, "place_metatube_cover", return_value=None), \
+             patch.object(artwork, "extract_frame_poster", return_value=None), \
+             patch.object(artwork, "actor_thumbs", return_value={}), \
+             patch.object(artwork, "write_metadata_files"):
+            run = engine.run_once()
+        self.assertEqual(run["done"], 1)
+        row = next(r for r in engine.status()["items"] if r["name"] == name)
+        self.assertEqual(row["status"], "done")
+        return engine, folder, row["key"], self.root / "library" / name
+
     def test_normalize_config_clamps_and_rejects_bad_url(self):
         cfg = normalize_config({"enabled": 1, "metatube_url": "ftp://x",
                                 "scan_interval": 0, "run_limit": 1000}, [])
@@ -120,7 +134,7 @@ class EngineCase(unittest.TestCase):
     def test_status_explains_disabled_binding_and_missing_url(self):
         self.config["bindings"][0]["enabled"] = False
         status = self.engine(FakeClient([FOUND])).status()
-        self.assertEqual(status["version"], "0.2.26")
+        self.assertEqual(status["version"], "0.2.27")
         self.assertFalse(status["configured"])
         self.assertEqual(status["bindings"], [])
         self.assertIn("尚未配置有效的下载目录与媒体库绑定", status["problems"])
@@ -499,6 +513,132 @@ class EngineCase(unittest.TestCase):
         self.assertFalse(engine._worker.is_alive())
         self.assertFalse(engine.running)
         self.assertTrue(engine.status()["last_run"]["finished_at"])
+
+    def test_delete_record_only_keeps_source_and_library(self):
+        engine, folder, key, lib = self.complete()
+        result = engine.delete(key)
+        self.assertTrue(result["success"])
+        self.assertEqual(result["history"], "deleted")
+        self.assertEqual(result["source"], "not_requested")
+        self.assertEqual(result["destination"], "not_requested")
+        self.assertIn("未删除文件", result["message"])
+        self.assertTrue((folder / "movie.mp4").is_file())
+        self.assertTrue((lib / "SSIS-001.mp4").is_file())
+        self.assertEqual(engine.status()["items"], [])
+
+    def test_delete_source_and_library_tree_together(self):
+        engine, folder, key, lib = self.complete()
+        source_inode = os.stat(folder / "movie.mp4").st_ino
+        library_link = lib / "SSIS-001.mp4"
+        # Extra files in the work directory must go with it.
+        (lib / "fanart.jpg").write_bytes(b"art")
+        self.assertEqual(os.stat(library_link).st_ino, source_inode)
+        result = engine.delete(key, delete_source=True, delete_destination=True)
+        self.assertTrue(result["success"])
+        self.assertEqual(result["history"], "deleted")
+        self.assertEqual(result["source"], "deleted")
+        self.assertEqual(result["destination"], "deleted")
+        self.assertFalse(folder.exists())
+        self.assertFalse(lib.exists())
+        self.assertEqual(engine.status()["items"], [])
+
+    def test_delete_missing_files_still_clears_the_record(self):
+        engine, folder, key, lib = self.complete()
+        shutil.rmtree(folder)
+        shutil.rmtree(lib)
+        result = engine.delete(key, delete_source=True, delete_destination=True)
+        self.assertTrue(result["success"])
+        self.assertEqual(result["source"], "already_missing")
+        self.assertEqual(result["destination"], "already_missing")
+        self.assertIn("源文件已不存在", result["message"])
+        self.assertIn("媒体库目录已不存在", result["message"])
+        self.assertEqual(engine.status()["items"], [])
+
+    def test_delete_refuses_shared_or_out_of_binding_library_directory(self):
+        engine, folder, key, lib = self.complete()
+        marker = lib / "SSIS-001.mp4"
+        self.assertTrue(marker.is_file())
+        state = engine.store.snapshot()
+        row = state["items"][key]
+        outside = self.root / "outside-work"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("keep")
+        row["lib_dir"] = str(outside)
+        engine.store.mutate(lambda state: state["items"].__setitem__(key, row))
+        result = engine.delete(key, delete_source=True, delete_destination=True)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["history"], "retained")
+        self.assertEqual(result["source"], "deleted")
+        self.assertEqual(result["destination"], "failed")
+        self.assertIn("不是该绑定下的作品目录", result["message"])
+        self.assertFalse(folder.exists())
+        self.assertTrue((outside / "keep.txt").is_file())
+        self.assertIn(key, engine.store.snapshot()["items"])
+
+        # A second row still pointing at the same work directory blocks it.
+        shared = self.root / "library" / "shared-work"
+        shared.mkdir()
+        (shared / "keep.mp4").write_bytes(b"keep")
+        folder2 = self.download("ABP-123")
+        with patch.object(artwork, "place_metatube_cover", return_value=None), \
+             patch.object(artwork, "extract_frame_poster", return_value=None), \
+             patch.object(artwork, "actor_thumbs", return_value={}), \
+             patch.object(artwork, "write_metadata_files"):
+            self.assertEqual(engine.run_once()["done"], 1)
+        row2 = next(r for r in engine.status()["items"] if r["name"] == "ABP-123")
+        key2 = row2["key"]
+        lib2 = self.root / "library" / "ABP-123"
+        row["lib_dir"] = str(shared)
+        stored2 = engine.store.snapshot()["items"][key2]
+        stored2["lib_dir"] = str(shared)
+
+        def point_shared(state):
+            state["items"][key] = row
+            state["items"][key2] = stored2
+
+        engine.store.mutate(point_shared)
+        result = engine.delete(key2, delete_destination=True)
+        self.assertFalse(result["success"])
+        self.assertIn("仍被其他刮削记录引用", result["message"])
+        self.assertTrue((shared / "keep.mp4").is_file())
+        self.assertIn(key2, engine.store.snapshot()["items"])
+        self.assertTrue(folder2.exists())
+        self.assertTrue(lib2.exists())
+
+    def test_delete_symlink_inside_library_aborts_without_removing_files(self):
+        engine, folder, key, lib = self.complete()
+        outside = self.root / "outside.txt"
+        outside.write_bytes(b"outside")
+        escape = lib / "escape"
+        escape.symlink_to(outside)
+        result = engine.delete(key, delete_destination=True)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["source"], "not_requested")
+        self.assertEqual(result["destination"], "failed")
+        self.assertIn("符号链接", result["message"])
+        self.assertTrue(outside.is_file())
+        self.assertTrue(escape.is_symlink())
+        self.assertTrue((lib / "SSIS-001.mp4").is_file())
+        self.assertTrue((folder / "movie.mp4").is_file())
+        self.assertIn(key, engine.store.snapshot()["items"])
+
+    def test_delete_reports_busy_and_missing_without_touching_files(self):
+        engine, folder, key, lib = self.complete()
+        self.assertTrue(engine._active.acquire(blocking=False))
+        try:
+            busy = engine.delete(key, delete_source=True, delete_destination=True)
+        finally:
+            engine._active.release()
+        self.assertFalse(busy["success"])
+        self.assertIn("稍后再删除", busy["message"])
+        self.assertTrue((folder / "movie.mp4").is_file())
+        missing = engine.delete("no-such-key")
+        self.assertFalse(missing["success"])
+        self.assertIn("不存在", missing["message"])
+        empty = engine.delete("")
+        self.assertFalse(empty["success"])
+        self.assertIn("缺少", empty["message"])
+        self.assertIn(key, engine.store.snapshot()["items"])
 
 
 if __name__ == "__main__":

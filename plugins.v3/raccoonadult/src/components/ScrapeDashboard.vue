@@ -21,6 +21,18 @@ const pageSize = ref(20)
 const pageSizes = [20, 50, 100, 150, 200]
 const toast = reactive({ show: false, text: '', color: 'success' })
 
+const deleteOpen = ref(false)
+const deleteTarget = ref(null)
+const deleteSource = ref(false)
+const deleteDestination = ref(false)
+const deleteSubmitting = ref(false)
+const deleteSubmitLabel = computed(() => {
+  if (deleteSource.value && deleteDestination.value) return '删除记录和文件'
+  if (deleteSource.value) return '删除记录和源文件'
+  if (deleteDestination.value) return '删除记录和媒体库文件'
+  return '仅删除记录'
+})
+
 const matchOpen = ref(false)
 const matchTarget = ref(null)
 const matchTab = ref('code')
@@ -231,6 +243,41 @@ async function retryRow(item) {
     notify('重试失败：' + errorText(e), 'error')
   } finally {
     action.value = ''
+  }
+}
+
+function askDelete(item) {
+  if (!item || action.value || deleteSubmitting.value) return
+  deleteTarget.value = item
+  deleteSource.value = false
+  deleteDestination.value = false
+  deleteOpen.value = true
+}
+async function confirmDelete() {
+  if (!deleteTarget.value || deleteSubmitting.value) return
+  deleteSubmitting.value = true
+  try {
+    const result = unwrap(await props.api.delete(`${base.value}/items`, {
+      data: {
+        key: deleteTarget.value.key,
+        delete_source: deleteSource.value,
+        delete_destination: deleteDestination.value,
+      },
+      feedback: 'silent',
+    }))
+    if (!result?.success) {
+      notify(result?.message || '删除失败', 'error')
+      await load(true)
+      return
+    }
+    deleteOpen.value = false
+    deleteTarget.value = null
+    notify(result.message || '已删除刮削记录')
+    await load(true)
+  } catch (e) {
+    notify('删除失败：' + errorText(e), 'error')
+  } finally {
+    deleteSubmitting.value = false
   }
 }
 
@@ -479,45 +526,49 @@ onBeforeUnmount(() => {
                 </div>
               </div>
               <div class="transfer-history-desktop-record__facts">
-                <div class="transfer-history-desktop-record__status">
+                <div class="transfer-history-desktop-record__status ra-record-statusline">
                   <v-chip :color="statusInfo(item).color" size="small" variant="tonal">{{ statusInfo(item).label }}</v-chip>
-                  <v-menu location="bottom end">
-                    <template #activator="{ props: menuProps }">
-                      <v-btn
-                        v-bind="menuProps"
-                        size="small"
-                        variant="tonal"
-                        color="primary"
-                        prepend-icon="mdi-auto-fix"
-                        :disabled="Boolean(action)"
-                        :aria-label="`${displayTitle(item)} 的匹配操作`"
-                      >重新匹配</v-btn>
-                    </template>
-                    <v-list density="compact" class="ra-action-menu">
-                      <v-list-item
-                        prepend-icon="mdi-barcode-scan"
-                        title="按番号重新匹配"
-                        subtitle="输入或修改标准番号，重新获取元数据与封面"
-                        @click="openMatch(item, 'code')"
-                      />
-                      <v-list-item
-                        prepend-icon="mdi-movie-search-outline"
-                        title="搜索后手动匹配"
-                        subtitle="搜索 MetaTube，从候选中选择正确影片"
-                        @click="openMatch(item, 'search')"
-                      />
-                      <template v-if="isRetryable(item)">
-                        <v-divider />
-                        <v-list-item
-                          prepend-icon="mdi-refresh"
-                          base-color="warning"
-                          title="重置失败状态并重试"
-                          subtitle="清除失败标记，让自动巡检重新处理"
-                          @click="retryRow(item)"
-                        />
-                      </template>
-                    </v-list>
-                  </v-menu>
+                  <v-btn
+                    v-if="isRetryable(item)"
+                    icon="mdi-refresh"
+                    size="x-small"
+                    variant="text"
+                    color="warning"
+                    :disabled="Boolean(action) || deleteSubmitting"
+                    :aria-label="`${displayTitle(item)} 重置失败状态并重试`"
+                    title="重置失败状态并重试"
+                    @click="retryRow(item)"
+                  />
+                </div>
+                <div class="ra-record-actions">
+                  <v-btn
+                    size="small"
+                    variant="tonal"
+                    color="primary"
+                    prepend-icon="mdi-barcode-scan"
+                    :disabled="Boolean(action) || deleteSubmitting"
+                    :title="`${displayTitle(item)} 按番号重新匹配`"
+                    @click="openMatch(item, 'code')"
+                  >按番号重新匹配</v-btn>
+                  <v-btn
+                    size="small"
+                    variant="tonal"
+                    color="primary"
+                    prepend-icon="mdi-movie-search-outline"
+                    :disabled="Boolean(action) || deleteSubmitting"
+                    :title="`${displayTitle(item)} 搜索后手动匹配`"
+                    @click="openMatch(item, 'search')"
+                  >搜索后手动匹配</v-btn>
+                  <v-btn
+                    icon="mdi-delete-outline"
+                    size="small"
+                    variant="text"
+                    color="error"
+                    :disabled="Boolean(action) || deleteSubmitting || running"
+                    :title="running ? '正在巡检，完成后再删除' : '删除刮削记录'"
+                    :aria-label="`删除 ${displayTitle(item)} 的刮削记录`"
+                    @click="askDelete(item)"
+                  />
                 </div>
                 <div class="transfer-history-desktop-record__metadata num">
                   <v-chip v-if="item.stage" size="x-small" variant="tonal">{{ item.stage }}</v-chip>
@@ -641,6 +692,73 @@ onBeforeUnmount(() => {
       </v-card>
     </v-dialog>
 
+    <v-dialog v-model="deleteOpen" max-width="620" :persistent="deleteSubmitting" scrollable>
+      <v-card v-if="deleteTarget" rounded="lg">
+        <v-card-item>
+          <template #prepend>
+            <v-avatar color="error" variant="tonal" rounded="lg" size="44">
+              <v-icon icon="mdi-delete-alert-outline" size="26" />
+            </v-avatar>
+          </template>
+          <v-card-title class="text-subtitle-1 font-weight-bold">删除刮削记录</v-card-title>
+          <v-card-subtitle class="text-truncate">{{ displayTitle(deleteTarget) }} · {{ deleteTarget.code || '待识别' }}</v-card-subtitle>
+        </v-card-item>
+        <v-divider />
+        <v-card-text>
+          <v-alert type="warning" variant="tonal" density="compact" class="mb-4">
+            删除后无法恢复。请选择是否同时删除下载源和媒体库文件；未勾选的文件会保留。
+          </v-alert>
+          <div class="ra-delete-option">
+            <v-checkbox
+              v-model="deleteSource"
+              density="compact"
+              hide-details
+              :disabled="deleteSubmitting"
+              color="error"
+            >
+              <template #label>
+                <span class="font-weight-medium">同时删除源文件</span>
+                <span class="text-caption text-medium-emphasis ms-1">（下载目录中的该条目）</span>
+              </template>
+            </v-checkbox>
+            <div class="ra-delete-path" :title="sourcePath(deleteTarget)">{{ sourcePath(deleteTarget) }}</div>
+          </div>
+          <div class="ra-delete-option">
+            <v-checkbox
+              v-model="deleteDestination"
+              density="compact"
+              hide-details
+              :disabled="deleteSubmitting || !deleteTarget.lib_dir"
+              color="error"
+            >
+              <template #label>
+                <span class="font-weight-medium">同时删除媒体库文件</span>
+                <span class="text-caption text-medium-emphasis ms-1">
+                  {{ deleteTarget.lib_dir ? '（整个作品目录，含视频、NFO、海报）' : '（该记录暂无媒体库目录）' }}
+                </span>
+              </template>
+            </v-checkbox>
+            <div v-if="deleteTarget.lib_dir" class="ra-delete-path" :title="deleteTarget.lib_dir">{{ deleteTarget.lib_dir }}</div>
+          </div>
+          <div class="text-caption text-medium-emphasis mt-3">
+            不勾选任何文件时只删除这条记录，下载文件与媒体库文件都会保留。
+          </div>
+        </v-card-text>
+        <v-card-actions class="pa-4 pt-0">
+          <span class="text-caption text-medium-emphasis">源文件与媒体库是硬链接，删除一侧不会影响另一侧。</span>
+          <v-spacer />
+          <v-btn variant="text" :disabled="deleteSubmitting" @click="deleteOpen = false">取消</v-btn>
+          <v-btn
+            color="error"
+            variant="flat"
+            prepend-icon="mdi-delete-outline"
+            :loading="deleteSubmitting"
+            @click="confirmDelete"
+          >{{ deleteSubmitLabel }}</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+
     <v-snackbar v-model="toast.show" :color="toast.color" :timeout="3200" location="bottom">
       {{ toast.text }}
     </v-snackbar>
@@ -658,7 +776,9 @@ onBeforeUnmount(() => {
 .ra-search{inline-size:clamp(13rem,26vw,22rem);flex:0 1 auto;margin-inline-end:6px}
 .ra-filter-row{flex:0 0 auto;display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding-inline:4px;min-block-size:30px}
 .ra-filter-hint{flex:1 1 14rem;min-inline-size:0;overflow:hidden;margin-inline-start:auto;font-size:.78rem;line-height:1.5;color:rgba(var(--v-theme-on-surface),.78);text-align:end;text-overflow:ellipsis;white-space:nowrap}
-.ra-page .ra-record{grid-template-columns:36px minmax(9.5rem,12.5rem) minmax(0,1fr) minmax(16rem,17rem)}
+.ra-page .ra-record{grid-template-columns:36px minmax(9.5rem,12.5rem) minmax(0,1fr) minmax(19rem,23rem)}
+.ra-record-statusline{display:flex;align-items:center;justify-content:flex-end;gap:4px}
+.ra-record-actions{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px}
 .ra-page .transfer-history-desktop-record__metadata{gap:6px}
 .ra-page .ra-history-table{flex:1 1 auto;min-block-size:140px;overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain;border:1px solid var(--ra-panel-line);border-radius:var(--app-surface-radius,14px);background:linear-gradient(var(--ra-panel-fill),var(--ra-panel-fill)),var(--glass-v3-card-background,rgba(var(--v-theme-surface),.36));box-shadow:var(--ra-panel-shadow);backdrop-filter:blur(18px) saturate(1.12);-webkit-backdrop-filter:blur(18px) saturate(1.12);color:rgba(var(--v-theme-on-surface),.92)}
 [data-theme="glass"] .ra-page .ra-history-table.v-table{border-color:var(--ra-panel-line)!important;background:linear-gradient(var(--ra-panel-fill),var(--ra-panel-fill)),var(--glass-v3-card-background,rgba(var(--v-theme-surface),.36))!important;box-shadow:var(--ra-panel-shadow)!important;backdrop-filter:blur(18px) saturate(1.12)!important;-webkit-backdrop-filter:blur(18px) saturate(1.12)!important}
@@ -673,8 +793,8 @@ onBeforeUnmount(() => {
 .ra-path-error .transfer-history-path-storage{color:rgb(var(--v-theme-error))}
 .ra-path-error .ra-path-text{color:rgba(var(--v-theme-error),.9)}
 .ra-record--pending .transfer-history-desktop-record__identity strong{font-weight:600}
-.ra-action-menu{min-inline-size:280px;max-inline-size:360px}
-.ra-action-menu .v-list-item__subtitle{white-space:normal;line-height:1.35;opacity:.78}
+.ra-delete-option{margin-bottom:14px}
+.ra-delete-path{margin:4px 0 0 32px;padding:8px 10px;border-radius:8px;background:rgba(var(--v-theme-on-surface),.05);font-size:.78rem;line-height:1.5;overflow-wrap:anywhere;color:rgba(var(--v-theme-on-surface),.78)}
 .ra-pagination{flex:0 0 auto;display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:6px 10px;border:1px solid var(--ra-panel-line);border-radius:var(--app-surface-radius,14px);background:linear-gradient(var(--ra-panel-fill),var(--ra-panel-fill)),var(--glass-v3-card-background,rgba(var(--v-theme-surface),.36));box-shadow:0 6px 20px rgba(0,0,0,.16),inset 0 1px 0 rgba(255,255,255,.08);backdrop-filter:blur(18px) saturate(1.12);-webkit-backdrop-filter:blur(18px) saturate(1.12)}
 .ra-page-size{flex:0 0 112px;inline-size:112px}
 .ra-pagination-summary{font-size:.82rem;color:rgba(var(--v-theme-on-surface),.82)}

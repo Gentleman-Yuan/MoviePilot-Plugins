@@ -26,8 +26,9 @@ from .metatube import (MetatubeAuthError, MetatubeClient, MetatubeNetworkError,
 from .naming import (IGNORED_EXTS, SUBTITLE_EXTS, VIDEO_EXTS, adult_code_conflict,
                      adult_code_of, episode_assignments, episode_stem_name,
                      entry_code)
-from .safety import (SafetyError, is_within, validate_directory_pair,
-                     validate_path, verify_written_file)
+from .safety import (SafetyError, is_within, remove_path,
+                     validate_directory_pair, validate_path,
+                     verify_written_file)
 from .store import StateStore
 
 
@@ -335,7 +336,7 @@ class ScrapeEngine:
                  sleeper: Callable[[float], None] = time.sleep,
                  tool_runner: Optional[Callable[..., Any]] = None,
                  client_factory: Optional[Callable[..., Any]] = None,
-                 version: str = "0.2.26") -> None:
+                 version: str = "0.2.27") -> None:
         self.config = normalize_config(config, directories)
         self.version = version
         self.store = StateStore(state_path)
@@ -666,6 +667,120 @@ class ScrapeEngine:
 
         self.store.mutate(mutate)
         return {"success": True, "changed": changed}
+
+    def delete(self, key: str, *, delete_source: bool = False,
+               delete_destination: bool = False) -> Dict[str, Any]:
+        """Delete one history row and optionally its source/library files.
+
+        Only one path is ever deleted per side: the recorded download entry
+        (``download_root/name``) and the recorded work directory
+        (``lib_dir``).  Both are revalidated against their configured roots.
+        A failed file deletion keeps the history row so no orphan is left
+        untracked; a missing path counts as already deleted.  The engine lock
+        is held for the whole operation, so scans/matches cannot race it.
+        """
+        result = {
+            "success": False, "message": "", "history": "retained",
+            "source": "not_requested", "destination": "not_requested",
+        }
+        if not isinstance(key, str) or not key:
+            result["message"] = "缺少要删除的刮削记录"
+            return result
+        if not self._active.acquire(blocking=False):
+            result["message"] = "正在整理或匹配，请稍后再删除"
+            return result
+        try:
+            snapshot = self.store.snapshot()
+            items = snapshot.get("items") or {}
+            row = items.get(key)
+            if not isinstance(row, dict):
+                result["message"] = "刮削记录不存在，可能已被删除"
+                return result
+            compiled, _errors = self._binding_view()
+            binding = next((item for item in compiled.bindings
+                            if item.id == row.get("binding_id")), None)
+            problems = []
+            if delete_source:
+                result["source"], problem = self._delete_source(row, binding)
+                if problem:
+                    problems.append(f"源文件：{problem}")
+            if delete_destination:
+                result["destination"], problem = self._delete_destination(
+                    snapshot, key, row, binding)
+                if problem:
+                    problems.append(f"媒体库：{problem}")
+            if problems:
+                result["message"] = "；".join(problems) + "。刮削记录已保留"
+                self._log(f"删除未完成（已保留记录）：{result['message']}", "warning")
+                return result
+
+            def mutate(state):
+                (state.get("items") or {}).pop(key, None)
+                return True
+
+            self.store.mutate(mutate)
+            parts = []
+            if delete_source:
+                parts.append("源文件已删除" if result["source"] == "deleted"
+                             else "源文件已不存在")
+            if delete_destination:
+                parts.append("媒体库目录已删除" if result["destination"] == "deleted"
+                             else "媒体库目录已不存在")
+            result["success"] = True
+            result["history"] = "deleted"
+            result["message"] = ("；".join(parts) + "，已删除刮削记录"
+                                 if parts else "已删除刮削记录（未删除文件）")
+            self._log(f"{result['message']}：{_one_line(row.get('name'), 120)}")
+            return result
+        finally:
+            self._active.release()
+
+    def _delete_source(self, row: Dict[str, Any],
+                       binding: Optional[Binding]) -> Tuple[str, str]:
+        if binding is None:
+            return "failed", "所属目录绑定已移除或停用，无法定位下载源"
+        name = row.get("name")
+        if (not isinstance(name, str) or not name or name in (".", "..")
+                or name != os.path.basename(name) or "\x00" in name):
+            return "failed", "下载源名称无效，拒绝删除"
+        try:
+            existed = remove_path(os.path.join(binding.download_root, name),
+                                  binding.download_root)
+        except SafetyError as exc:
+            return "failed", str(exc)
+        except OSError as exc:
+            return "failed", f"无法删除源文件（{type(exc).__name__}）"
+        return ("deleted" if existed else "already_missing"), ""
+
+    def _delete_destination(self, snapshot: Dict[str, Any], key: str,
+                            row: Dict[str, Any],
+                            binding: Optional[Binding]) -> Tuple[str, str]:
+        lib_dir = row.get("lib_dir")
+        if not isinstance(lib_dir, str) or not lib_dir.strip():
+            return "already_missing", ""
+        if binding is None:
+            return "failed", "所属目录绑定已移除或停用，无法验证媒体库目录"
+        # Never let a corrupt/old row nominate an arbitrary subdirectory of
+        # the library (or a different binding's work directory).
+        root = binding.library_root
+        target = os.path.normcase(os.path.abspath(lib_dir))
+        base = os.path.normcase(os.path.abspath(root))
+        if os.path.dirname(target) != base:
+            return "failed", "登记的媒体库目录不是该绑定下的作品目录，拒绝删除"
+        for other_key, other in (snapshot.get("items") or {}).items():
+            if other_key == key or not isinstance(other, dict):
+                continue
+            other_dir = other.get("lib_dir")
+            if (isinstance(other_dir, str) and other_dir
+                    and os.path.normcase(os.path.abspath(other_dir)) == target):
+                return "failed", "媒体库目录仍被其他刮削记录引用，未删除"
+        try:
+            existed = remove_path(lib_dir, root)
+        except SafetyError as exc:
+            return "failed", str(exc)
+        except OSError as exc:
+            return "failed", f"无法删除媒体库目录（{type(exc).__name__}）"
+        return ("deleted" if existed else "already_missing"), ""
 
     def _record(self, entry: DownloadEntry, *, status: str, stage: str = "",
                 reason: str = "", code: str = "", meta: Optional[Dict[str, Any]] = None,
