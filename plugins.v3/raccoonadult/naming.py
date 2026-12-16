@@ -83,6 +83,12 @@ def _code_match(value):
     match = re.search(r"FC2[- ]?(?:PPV[- ]?)?(\d{5,7})(?!\d)(?![A-Z])", value)
     if match:
         return "FC2-PPV-" + match.group(1), match.start(), match.end(), "fc2"
+    # 1Pondo/Caribbeancom-style numeric ids (e.g. 022418_650 or
+    # 092415_159, also when prefixed as "1Pondo-022418_650-HD").
+    match = re.search(r"(?<![A-Z0-9])(\d{6})_(\d{2,3})(?![A-Z0-9])", value)
+    if match:
+        return (f"{match.group(1)}_{match.group(2)}",
+                match.start(), match.end(), "numeric")
     match = re.search(r"(?<![A-Z0-9])([A-Z]{2,6})[-_](\d{2,5})(?![0-9])", value)
     if match and match.group(1) not in _STOP_CODES:
         return f"{match.group(1)}-{match.group(2)}", match.start(), match.end(), "standard"

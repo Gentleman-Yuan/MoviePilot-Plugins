@@ -141,7 +141,17 @@ class UrlAndNormalizationTest(unittest.TestCase):
             "https://www.mgstage.com/images/x.jpg"))
         self.assertTrue(mt.cover_url(
             "https://pics.dmm.co.jp:443/x.jpg"))
-        for bad in ("https://www.javbus.com/pics/cover/x.jpg", "",
+        # MetaTube providers serve their covers from provider-owned CDNs.
+        for good in ("https://www.javbus.com/pics/cover/x.jpg",
+                     "https://contents-thumbnail2.fc2.com/w276/x.png",
+                     "https://storage201000.contents.fc2.com/file/x.png",
+                     "https://img.fc2db.net/wp-content/uploads/x.webp",
+                     "https://pic.duga.jp/x.jpg",
+                     "https://www.jav321.com/x.jpg",
+                     "https://www.heyzo.com/x.jpg"):
+            with self.subTest(good=good):
+                self.assertTrue(mt.cover_url(good).startswith("https://"))
+        for bad in ("", "https://evil.example/x.jpg",
                     "javascript:alert(1)", "https://dmm.co.jp.evil/x.jpg",
                     "https://user:pw@pics.dmm.co.jp/x.jpg",
                     "https://pics.dmm.co.jp:8443/x.jpg",

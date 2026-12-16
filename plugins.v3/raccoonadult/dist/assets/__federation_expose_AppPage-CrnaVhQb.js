@@ -467,7 +467,7 @@ return (_ctx, _cache) => {
               _createTextVNode(" 共 " + _toDisplayString(items.value.length) + " 条记录", 1),
               (status.value)
                 ? (_openBlock$1(), _createElementBlock(_Fragment, { key: 0 }, [
-                    _createTextVNode(" · 成功 " + _toDisplayString(Number(counts.value.done || 0)) + " · 失败 " + _toDisplayString(Number(counts.value.failed || 0) + Number(counts.value.unsupported || 0)), 1)
+                    _createTextVNode(" · 成功 " + _toDisplayString(Number(counts.value.done || 0)) + " · 失败 " + _toDisplayString(Number(counts.value.failed || 0)) + " · 无法识别 " + _toDisplayString(Number(counts.value.unsupported || 0)), 1)
                   ], 64))
                 : _createCommentVNode("", true)
             ]),
@@ -1127,7 +1127,7 @@ return (_ctx, _cache) => {
 }
 
 };
-const ScrapeDashboard = /*#__PURE__*/_export_sfc(_sfc_main$1, [['__scopeId',"data-v-894bee5c"]]);
+const ScrapeDashboard = /*#__PURE__*/_export_sfc(_sfc_main$1, [['__scopeId',"data-v-3e87ba77"]]);
 
 const {openBlock:_openBlock,createBlock:_createBlock} = await importShared('vue');
 

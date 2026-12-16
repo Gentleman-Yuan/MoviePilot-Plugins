@@ -120,7 +120,7 @@ class EngineCase(unittest.TestCase):
     def test_status_explains_disabled_binding_and_missing_url(self):
         self.config["bindings"][0]["enabled"] = False
         status = self.engine(FakeClient([FOUND])).status()
-        self.assertEqual(status["version"], "0.2.22")
+        self.assertEqual(status["version"], "0.2.26")
         self.assertFalse(status["configured"])
         self.assertEqual(status["bindings"], [])
         self.assertIn("尚未配置有效的下载目录与媒体库绑定", status["problems"])
@@ -162,6 +162,14 @@ class EngineCase(unittest.TestCase):
         folder_with_code = self.download("SSIS-002", "part.mp4")
         (folder_with_code / "part.mp4").rename(folder_with_code / "另名.mp4")
         self.assertEqual(code_for_entry(discover_downloads(binding)[0][1]), "SSIS-002")
+
+    def test_1pondo_underscore_numeric_codes_are_recognized(self):
+        self.download("092415_159 无码 轻松三连发的顶级女优：白咲碧")
+        self.download("1Pondo-022418_650-HD")
+        binding = compile_bindings(self.config["bindings"]).bindings[0]
+        entries, _ = discover_downloads(binding)
+        codes = sorted(code_for_entry(entry) for entry in entries)
+        self.assertEqual(codes, ["022418_650", "092415_159"])
 
     def test_plan_multi_video_subtitles_and_sidecars(self):
         self.download("mix", "SSIS-001-CD1.mp4", "SSIS-001-CD2.mp4",

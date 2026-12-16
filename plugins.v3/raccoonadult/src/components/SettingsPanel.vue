@@ -14,7 +14,7 @@ const props = defineProps({
 const emit = defineEmits(['save', 'close', 'saved', 'open-dashboard', 'layout'])
 
 const base = computed(() => `plugin/${props.pluginId || 'RaccoonAdult'}`)
-const version = ref('0.2.22')
+const version = ref('0.2.26')
 const form = reactive({
   enabled: false,
   url: '',

@@ -38,7 +38,11 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 COVER_DOMAINS = ("javdb.com", "jdbstatic.com", "javdbstatic.com", "spfcas.com",
                  "mllsh.com", "dmm.co.jp", "aventertainments.com", "theporndb.net",
                  "avking.xyz", "phncdn.com", "flixcdn.com", "mfcdn.jp",
-                 "mgstage.com")
+                 "mgstage.com",
+                 # MetaTube providers: FC2/FC2Hub/FC2DB, JavBus, JAV321,
+                 # HEYZO and DUGA return cover images from their own CDNs.
+                 "fc2.com", "fc2db.net", "javbus.com", "jav321.com",
+                 "heyzo.com", "duga.jp")
 # The JavDB App image CDN's domains. JavDB rotated the CDN from
 # spfcas.com to mllsh.com on 2026-12-04 and every cover fetch
 # failed the COVER_DOMAINS allowlist for a day before the cause
@@ -244,7 +248,23 @@ def _open_tls_connection(address, host, connect_timeout, read_timeout):
     return connection
 
 
-def _pinned_get(url, host, addresses, timeout, max_bytes):
+def _cover_request_headers(host):
+    """Headers for an allowlisted cover origin (same on pinned/requester paths).
+
+    JavBus returns 403 to hotlink requests without a Referer; a site-root
+    Referer is accepted and does not change the DNS/TLS validation. Other
+    origins keep the minimal header set so their CDN behaviour is unchanged.
+    """
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Accept": "image/jpeg,image/png,image/gif,image/webp",
+    }
+    if host == "javbus.com" or (host or "").endswith(".javbus.com"):
+        headers["Referer"] = "https://www.javbus.com/"
+    return headers
+
+
+def _pinned_get(url, host, addresses, timeout, max_bytes, headers=None):
     """One HTTPS GET pinned to a pre-validated DNS answer.
 
     Closes the check/connect rebinding window on the direct path
@@ -263,11 +283,9 @@ def _pinned_get(url, host, addresses, timeout, max_bytes):
         try:
             connection = _open_tls_connection(
                 address, host, connect_timeout, read_timeout)
-            connection.request("GET", path, headers={
-                "User-Agent": "Mozilla/5.0",
-                "Accept": "image/jpeg,image/png,image/gif,image/webp",
-                "Host": host,
-            })
+            request_headers = dict(headers or _cover_request_headers(host))
+            request_headers["Host"] = host
+            connection.request("GET", path, headers=request_headers)
             response = connection.getresponse()
             body = response.read(max_bytes + 1)
             return _PinnedResponse(
@@ -382,13 +400,14 @@ def safe_fetch_cover(url, requester, proxies=None, resolver=socket.getaddrinfo,
         url, host, addresses = _validated_cover_url(
             url, resolver, allow_fake_ip=allow_fake_ip)
         try:
+            request_headers = _cover_request_headers(host)
             if transport == "pinned":
-                response = _pinned_get(url, host, addresses, (5, 20), max_bytes)
+                response = _pinned_get(url, host, addresses, (5, 20), max_bytes,
+                                       headers=request_headers)
             else:
                 response = requester(
                     "GET", url, proxies=proxies, timeout=(5, 20), stream=True,
-                    allow_redirects=False,
-                    headers={"User-Agent": "Mozilla/5.0", "Accept": "image/jpeg,image/png,image/gif,image/webp"},
+                    allow_redirects=False, headers=request_headers,
                 )
         except CoverFetchError:
             raise

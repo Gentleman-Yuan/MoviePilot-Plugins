@@ -270,6 +270,40 @@ class PlaceMetatubeCoverTest(TempDirCase):
             with open(stem + suffix, "rb") as fh:
                 self.assertEqual(fh.read(), frame)
 
+    def test_faceless_usable_cover_is_not_replaced_by_frame(self):
+        """Square/portrait or jacket-cropped covers are already posters."""
+        for kind, size in (("asis", (800, 800)), ("panel", (300, 430))):
+            with self.subTest(kind=kind):
+                lib_dir = self.make_lib("ABC-123-" + kind)
+                stem = os.path.join(lib_dir, "FC2-PPV-123")
+                cover = jpeg_bytes(size, (40, 60, 80))
+                frame = jpeg_bytes((1280, 720), (210, 170, 150))
+                with mock.patch.object(artwork, "fetch_cover",
+                                       return_value=cover), \
+                        mock.patch.object(artwork, "detect_faces",
+                                          return_value=[]), \
+                        mock.patch.object(artwork, "proportion_poster",
+                                          return_value=(None, {"reason": "ratio_reject"})), \
+                        mock.patch.object(
+                            artwork, "build_poster_detail",
+                            return_value=(cover, kind,
+                                          {"source_size": list(size)})), \
+                        mock.patch.object(artwork, "_preview_poster") as preview_mock, \
+                        mock.patch.object(artwork, "_frame_poster_bytes",
+                                          return_value=frame) as frame_mock:
+                    source = artwork.place_metatube_cover(
+                        None, lib_dir, [stem], self.root, "feiniu",
+                        cover_url="https://pics.dmm.co.jp/cover.jpg",
+                        previews=["https://pics.dmm.co.jp/preview.jpg"],
+                        code="FC2-PPV-123",
+                        source_video="/downloads/source.mp4")
+                self.assertEqual(source, kind)
+                preview_mock.assert_not_called()
+                frame_mock.assert_not_called()
+                for suffix in ("-poster.jpg", ".jpg"):
+                    with open(stem + suffix, "rb") as fh:
+                        self.assertEqual(fh.read(), cover)
+
     def test_landscape_still_is_reused_whole(self):
         lib_dir = self.make_lib()
         stem = os.path.join(lib_dir, "ABC-123")

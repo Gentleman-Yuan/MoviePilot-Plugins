@@ -150,6 +150,19 @@ class CoverFakeIPTest(unittest.TestCase):
         )])
         self.assertTrue(connection.closed)
 
+    def test_javbus_cover_sends_site_referer_on_pinned_path(self):
+        connection = FakeTLSConnection(JPEG)
+        with mock.patch.object(metadata, "_open_tls_connection", return_value=connection):
+            body = metadata.safe_fetch_cover(
+                "https://www.javbus.com/pics/cover/cct4_b.jpg",
+                mock.Mock(side_effect=AssertionError("pinned path must not use requester")),
+                resolver=resolver_for("198.18.48.143"), transport="pinned",
+                allow_fake_ip=True)
+        self.assertEqual(body, JPEG)
+        headers = connection.calls[0][2]
+        self.assertEqual(headers["Host"], "www.javbus.com")
+        self.assertEqual(headers["Referer"], "https://www.javbus.com/")
+
     def test_opt_in_accepts_only_rfc2544_ipv4_answers(self):
         for address in ("198.18.0.1", "198.19.255.255"):
             with self.subTest(address=address):

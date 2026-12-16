@@ -355,7 +355,7 @@ onBeforeUnmount(() => {
         </h2>
         <div class="ra-count-line">
           <v-chip size="small" variant="tonal" class="ra-count-chip" :title="lastRunText">
-            共 {{ items.length }} 条记录<template v-if="status"> · 成功 {{ Number(counts.done || 0) }} · 失败 {{ Number(counts.failed || 0) + Number(counts.unsupported || 0) }}</template>
+            共 {{ items.length }} 条记录<template v-if="status"> · 成功 {{ Number(counts.done || 0) }} · 失败 {{ Number(counts.failed || 0) }} · 无法识别 {{ Number(counts.unsupported || 0) }}</template>
           </v-chip>
           <span v-if="status" class="ra-run-note">MetaTube 自动巡检 · 每 {{ intervalText }}一次 · 每轮最多 {{ status.run_limit || 5 }} 条</span>
         </div>

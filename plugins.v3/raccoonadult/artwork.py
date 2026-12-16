@@ -440,7 +440,13 @@ def place_metatube_cover(requester, lib_dir, stems, root, profile="feiniu",
                     if frame is not None:
                         poster_bytes = backdrop_bytes = frame
                         source = "frame"
-        if cover_bytes is not None and faces is not None and not faces:
+        # Only an un-cropped horizontal cover (the "original" fallback) needs a
+        # face-bearing preview or a video frame when no face is detected.  An
+        # already usable poster -- square/portrait "asis", a jacket "panel",
+        # a centered "center"/"wrap" crop or a "prop" -- must stay as it is;
+        # replacing it with a random 16:9 frame is what made FC2 posters ugly.
+        if (cover_bytes is not None and faces is not None and not faces
+                and source == "original"):
             preview = (_preview_poster(previews, code, requester)
                        if previews else None)
             if preview is not None:
