@@ -328,7 +328,7 @@ class ScrapeEngine:
                  sleeper: Callable[[float], None] = time.sleep,
                  tool_runner: Optional[Callable[..., Any]] = None,
                  client_factory: Optional[Callable[..., Any]] = None,
-                 version: str = "0.2.17") -> None:
+                 version: str = "0.2.19") -> None:
         self.config = normalize_config(config, directories)
         self.version = version
         self.store = StateStore(state_path)
