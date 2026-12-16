@@ -248,14 +248,16 @@ class AdultMixin:
         None) on a definite miss, ("deferred", reason) when the
         lookup could not run or errored — unresolved is never a
         miss, and the caller leaves the entry un-landed."""
-        if time.time() < float(
+        javdb_mode = self._adult_scrape_configured()
+        if javdb_mode and time.time() < float(
                 self._state.get("adult_scrape_global_retry_at", 0) or 0):
             return "deferred", "JavDB 限流冷却中，暂不入库"
-        served_by = self._adult_peek_user()
-        if served_by is None:
+        served_by = self._adult_peek_user() if javdb_mode else None
+        if javdb_mode and served_by is None:
             return "deferred", "JavDB 账号都在冷却中，暂不入库"
-        self._adult_current_user = served_by
-        self._adult_wait_title_slot(served_by)
+        if served_by is not None:
+            self._adult_current_user = served_by
+            self._adult_wait_title_slot(served_by)
         try:
             found = lookup()
         except JavDBRateLimitError as exc:
@@ -266,17 +268,21 @@ class AdultMixin:
             self._notify(
                 "浣熊 · JavDB 限流",
                 f"JavDB 请求受限，将在约 {int(retry_after)} 秒后重试。")
-            self._adult_rotate_account()
+            if served_by is not None:
+                self._adult_rotate_account()
             return "deferred", "JavDB 限流，暂不入库"
         except Exception as exc:
-            self._adult_note_scrape_failure(served_by)
-            self._adult_rotate_account()
+            if served_by is not None:
+                self._adult_note_scrape_failure(served_by)
+                self._adult_rotate_account()
             return ("deferred",
                     f"刮削暂不可用（{type(exc).__name__}），暂不入库")
-        self._adult_note_scrape_success(served_by)
+        if served_by is not None:
+            self._adult_note_scrape_success(served_by)
         # 本条的搜索已用完当前账号：轮巡到下一个账号，下一条
         # 入库从新账号开始（v0.9.86 多账号轮巡）。
-        self._adult_rotate_account()
+        if served_by is not None:
+            self._adult_rotate_account()
         return ("meta", found) if found else ("miss", None)
 
     def _adult_process_entry(self, name, prefetched=None):
@@ -357,13 +363,17 @@ class AdultMixin:
             # 一致。Javrate 不可用（curl_cffi 依赖缺失）时不设
             # 闸，与刮削未配置时同理。
             try:
-                jr_meta = self._adult_javrate(code)
+                # 与扫描 pass 共用同一路由：Javrate 命中优先；
+                # Javrate 明确未收录或故障时可问 MetaTube；两者
+                # 都未命中才算文件名兜底，未决错误由闸门拦下。
+                jr_meta = self._adult_scrape_routed(name, code)
             except Exception as exc:
                 return ("deferred",
-                        f"Javrate 暂不可用（{type(exc).__name__}），暂不入库",
+                        f"刮削源暂不可用（{type(exc).__name__}），暂不入库",
                         code, 0, None, [])
             resolved = ("meta", jr_meta) if jr_meta else ("miss", None)
-        elif code and self._adult_scrape_configured():
+        elif code and (self._adult_scrape_configured()
+                       or self._adult_metatube_enabled()):
             # 入库闸门与刮削扫描同一套标题级纪律（审查 P1-1）：
             # 全局限流冷却、该账号 5 秒标题槽、连续失败熔断此前
             # 只活在刮削 pass 里，整理路径（尤其手动「立即整理

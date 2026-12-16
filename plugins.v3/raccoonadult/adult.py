@@ -991,6 +991,11 @@ def _serialize_nfo_doc(meta, code, actor_thumbs, root, episode=None):
             parts.append(
                 f'<uniqueid type="javrate">'
                 f'{_xml_safe(javrate_id or code)}</uniqueid>')
+        elif source == "metatube":
+            metatube_id = str(meta.get("metatube_id") or "").strip()
+            parts.append(
+                f'<uniqueid type="metatube">'
+                f'{_xml_safe(metatube_id or code)}</uniqueid>')
         elif source in ("pornhub", "faphouse"):
             # A source-site completion (the western fallback tier
             # that reads the title's own video page on the site the

@@ -1,0 +1,595 @@
+# -*- coding: utf-8 -*-
+"""Offline tests for the optional MetaTube aggregation source."""
+import importlib
+import logging
+import math
+import sys
+import time
+import types
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PLUGIN_DIR = ROOT / "plugins.v3" / "raccoonadult"
+
+
+def _install_logger_stub():
+    try:
+        importlib.import_module("app.sdk.logging")
+    except ModuleNotFoundError:
+        app = types.ModuleType("app")
+        app.__path__ = []
+        sdk = types.ModuleType("app.sdk")
+        sdk.__path__ = []
+        logmod = types.ModuleType("app.sdk.logging")
+        log = logging.getLogger("raccoonadult_metatube_test")
+        log.handlers = [logging.NullHandler()]
+        log.propagate = False
+        log.disabled = True
+        logmod.logger = log
+        sys.modules["app"] = app
+        sys.modules["app.sdk"] = sdk
+        sys.modules["app.sdk.logging"] = logmod
+
+
+def _load_modules():
+    _install_logger_stub()
+    pkg = types.ModuleType("raccoonadult_metatube_under_test")
+    pkg.__path__ = [str(PLUGIN_DIR)]
+    sys.modules[pkg.__name__] = pkg
+    mt = importlib.import_module(pkg.__name__ + ".metatube")
+    scrape = importlib.import_module(pkg.__name__ + ".adult_scrape_mixin")
+    organize = importlib.import_module(pkg.__name__ + ".adult_mixin")
+    adult = importlib.import_module(pkg.__name__ + ".adult")
+    return mt, scrape, organize, adult
+
+
+mt, scrape, organize, adult = _load_modules()
+
+
+class FakeResponse:
+    def __init__(self, status=200, payload=None, headers=None, raw=None):
+        self.status_code = status
+        self._payload = payload
+        self.headers = headers if headers is not None else {
+            "Content-Type": "application/json; charset=utf-8"}
+        if raw is not None:
+            self.content = raw
+        elif isinstance(payload, Exception):
+            self.content = b"not-json"
+        else:
+            import json
+            self.content = json.dumps(payload or {}).encode("utf-8")
+
+    def json(self):
+        if isinstance(self._payload, Exception):
+            raise self._payload
+        return self._payload
+
+
+class QueueRequester:
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.calls = []
+
+    def __call__(self, method, url, **kwargs):
+        self.calls.append((method, url, kwargs))
+        if not self.answers:
+            raise AssertionError("unexpected HTTP request")
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def search_item(provider="JavBus", movie_id="DASS-968", number="DASS-968"):
+    return {"provider": provider, "id": movie_id, "number": number}
+
+
+def detail_item(provider="JavBus", movie_id="DASS-968", **extra):
+    item = {
+        "title": "MetaTube 测试标题",
+        "provider": provider,
+        "id": movie_id,
+        "number": "DASS-968",
+        "release_date": "2026-05-21T00:00:00Z",
+        "runtime": 119,
+        "summary": "测试简介",
+        "maker": "Maker",
+        "series": "Series",
+        "director": "Director",
+        "label": "Label",
+        "actors": ["演员甲", "演员乙"],
+        "genres": ["剧情"],
+        "big_cover_url": "https://pics.dmm.co.jp/digital/video/x/xpl.jpg",
+        "preview_images": [
+            "https://awsimgsrc.dmm.co.jp/pics_dig/x/x-1.jpg"],
+        "score": 4.2,
+    }
+    item.update(extra)
+    return item
+
+
+def make_client(requester, **kwargs):
+    return mt.MetatubeClient("http://metatube.local:8080/v1/", requester,
+                             token="top-secret-token", **kwargs)
+
+
+class UrlAndNormalizationTest(unittest.TestCase):
+    def test_normalize_base_url_accepts_root_v1_and_ip_literals(self):
+        self.assertEqual(mt.normalize_base_url("http://172.17.0.5:8080/v1/"),
+                         "http://172.17.0.5:8080")
+        self.assertEqual(mt.normalize_base_url("HTTPS://Meta.Tube.Example/"),
+                         "https://meta.tube.example")
+        self.assertEqual(mt.normalize_base_url("http://[::1]:8080/v1"),
+                         "http://[::1]:8080")
+        for bad in ("", "ftp://host", "http://user:pw@host", "http://host/a",
+                    "http://host/v1/extra", "http://host/?token=x",
+                    "http://host/#frag", "http://host\\evil", "http://host:99999",
+                    "http://bad_host:8080", None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    mt.normalize_base_url(bad)
+
+    def test_cover_url_only_returns_allowlisted_https_images(self):
+        dmm = "http://awsimgsrc.dmm.co.jp//pics_dig/x/xpl.jpg"
+        self.assertEqual(mt.cover_url(dmm),
+                         "https://awsimgsrc.dmm.co.jp//pics_dig/x/xpl.jpg")
+        self.assertTrue(mt.cover_url(
+            "https://www.mgstage.com/images/x.jpg"))
+        self.assertTrue(mt.cover_url(
+            "https://pics.dmm.co.jp:443/x.jpg"))
+        for bad in ("https://www.javbus.com/pics/cover/x.jpg", "",
+                    "javascript:alert(1)", "https://dmm.co.jp.evil/x.jpg",
+                    "https://user:pw@pics.dmm.co.jp/x.jpg",
+                    "https://pics.dmm.co.jp:8443/x.jpg",
+                    "https://pics.dmm.co.jp/", "ftp://pics.dmm.co.jp/x.jpg",
+                    "https://pics.dmm.co.jp/x.jpg\\evil", 123, None):
+            with self.subTest(bad=bad):
+                self.assertEqual(mt.cover_url(bad), "")
+
+    def test_code_key_and_exact_match(self):
+        self.assertEqual(mt.code_key("dass-968"), "DASS-968")
+        self.assertEqual(mt.code_key("FC2-PPV-0012345"), "FC2-12345")
+        self.assertEqual(mt.code_key("fc2_ppv_3456789"), "FC2-3456789")
+        self.assertEqual(mt.code_key("000123"), "123")
+        self.assertTrue(mt._code_matches(
+            {"id": "dass00968", "number": "DASS-968"}, "dass-968"))
+        self.assertTrue(mt._code_matches({"id": "3456789"}, "FC2-PPV-3456789"))
+        self.assertFalse(mt._code_matches(
+            {"id": "DASS-9681", "number": "DASS-969"}, "DASS-968"))
+
+    def test_normalize_movie_fields_and_bad_runtime_values(self):
+        meta = mt._normalize_movie(detail_item(runtime=math.inf,
+                                               actors=["A", {"name": "A"},
+                                                       {"name": "B"}, ""],
+                                               release_date="2026-02-30T00:00:00Z"))
+        self.assertEqual(meta["source"], "metatube")
+        self.assertEqual(meta["metatube_provider"], "JavBus")
+        self.assertEqual(meta["metatube_id"], "JavBus:DASS-968")
+        self.assertEqual(meta["title"], "MetaTube 测试标题")
+        self.assertEqual(meta["date"], "")
+        self.assertEqual(meta["duration"], 0)
+        self.assertEqual(meta["score"], "")
+        self.assertEqual(meta["actors"], ["A", "B"])
+        self.assertEqual(meta["tags"], ["剧情"])
+        self.assertTrue(meta["cover"].startswith("https://pics.dmm.co.jp/"))
+        self.assertEqual(len(meta["previews"]), 1)
+
+    def test_normalize_requires_title_provider_and_id(self):
+        for bad in ({}, {"title": "x", "provider": "JavBus"},
+                    {"title": "", "provider": "JavBus", "id": "1"},
+                    {"title": "x", "provider": "JavBus", "id": True}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(mt.MetatubeProtocolError):
+                    mt._normalize_movie(bad)
+
+
+class ClientLookupTest(unittest.TestCase):
+    def test_search_only_auth_and_request_shape(self):
+        req = QueueRequester(FakeResponse(payload={"data": []}))
+        client = make_client(req)
+        result = client.lookup("DASS-968")
+        self.assertIs(result.kind, mt.MetatubeOutcomeKind.NOT_FOUND)
+        self.assertEqual(len(req.calls), 1)
+        method, url, kwargs = req.calls[0]
+        self.assertEqual((method, url), ("GET", "http://metatube.local:8080/v1/movies/search"))
+        self.assertEqual(kwargs["params"], {"q": "DASS-968"})
+        self.assertEqual(kwargs["headers"]["Authorization"], "Bearer top-secret-token")
+        self.assertIn("application/json", kwargs["headers"]["Accept"])
+        self.assertFalse(kwargs["allow_redirects"])
+        self.assertEqual(kwargs["timeout"], 30.0)
+
+    def test_fuzzy_search_results_do_not_cause_detail_requests(self):
+        fuzzy = [{"provider": "JavBus", "id": "DASS-9689", "number": "DASS-969"},
+                 {"provider": "JAV321", "id": "dass00969", "number": "DASS-969"}]
+        req = QueueRequester(FakeResponse(payload={"data": fuzzy}))
+        result = make_client(req).lookup("DASS-968")
+        self.assertFalse(result.found)
+        self.assertEqual(len(req.calls), 1)
+
+    def test_lazy_false_details_merge_into_most_complete_candidate(self):
+        first = detail_item(summary="", big_cover_url="https://www.javbus.com/x.jpg")
+        second = detail_item(provider="JAV321", movie_id="dass00968",
+                             title="另一标题", actors=["不同演员"],
+                             summary="来自 JAV321 的简介",
+                             maker="", big_cover_url="https://pics.dmm.co.jp/good.jpg",
+                             preview_images=["https://awsimgsrc.dmm.co.jp/a.jpg",
+                                             "https://awsimgsrc.dmm.co.jp/b.jpg"])
+        req = QueueRequester(
+            FakeResponse(payload={"data": [search_item(), search_item("JAV321", "dass00968")]}),
+            FakeResponse(payload={"data": first}),
+            FakeResponse(payload={"data": second}),
+        )
+        result = make_client(req).lookup("dass-968")
+        self.assertTrue(result.found)
+        meta = result.metadata
+        # JAV321 的记录更完整（封面+简介），所以它是主记录；冲突的
+        # 标题和演员不会被拼接，只从其他候选补齐空字段和预览图。
+        self.assertEqual(meta["title"], "另一标题")
+        self.assertEqual(meta["actors"], ["不同演员"])
+        self.assertEqual(meta["plot"], "来自 JAV321 的简介")
+        self.assertEqual(meta["cover"], "https://pics.dmm.co.jp/good.jpg")
+        self.assertEqual(meta["maker"], "Maker")
+        self.assertEqual(meta["metatube_provider"], "JAV321")
+        self.assertEqual(meta["metatube_id"], "JAV321:dass00968")
+        self.assertEqual(meta["metatube_providers"],
+                         ["JavBus:DASS-968", "JAV321:dass00968"])
+        self.assertEqual(len(meta["previews"]), 3)
+        self.assertEqual(req.calls[1][1], "http://metatube.local:8080/v1/movies/JavBus/DASS-968")
+        self.assertEqual(req.calls[2][1], "http://metatube.local:8080/v1/movies/JAV321/dass00968")
+        self.assertEqual(req.calls[1][2]["params"], {"lazy": "false"})
+
+    def test_missing_detail_can_fall_back_to_another_candidate(self):
+        req = QueueRequester(
+            FakeResponse(payload={"data": [
+                search_item(), search_item("JAV321", "dass00968")]}),
+            FakeResponse(status=404, payload={"error": "not found"}),
+            FakeResponse(payload={"data": detail_item("JAV321", "dass00968")}),
+        )
+        result = make_client(req).lookup("DASS-968")
+        self.assertTrue(result.found)
+        self.assertEqual(result.metadata["metatube_provider"], "JAV321")
+
+    def test_detail_404_only_is_definite_miss_but_network_error_is_unresolved(self):
+        for answer, expected in (
+                (FakeResponse(status=404, payload={}), mt.MetatubeOutcomeKind.NOT_FOUND),
+                (FakeResponse(status=502, payload={}), mt.MetatubeNetworkError),
+                (FakeResponse(payload={"data": {"oops": True}}), mt.MetatubeProtocolError)):
+            with self.subTest(expected=expected):
+                req = QueueRequester(
+                    FakeResponse(payload={"data": [search_item()]}),
+                    answer, answer, answer)
+                client = make_client(req, max_retries=0)
+                if isinstance(expected, type):
+                    with self.assertRaises(expected):
+                        client.lookup("DASS-968")
+                else:
+                    self.assertIs(client.lookup("DASS-968").kind, expected)
+
+    def test_provider_and_id_are_quoted_in_detail_url(self):
+        req = QueueRequester(
+            FakeResponse(payload={"data": [{"provider": "A/B", "id": "x y", "number": "AB-1"}]}),
+            FakeResponse(payload={"data": detail_item("A/B", "x y", number="AB-1")}),
+        )
+        self.assertTrue(make_client(req).lookup("AB-1").found)
+        self.assertEqual(req.calls[1][1],
+                         "http://metatube.local:8080/v1/movies/A%2FB/x%20y")
+
+
+class ClientFailureAndRetryTest(unittest.TestCase):
+    def test_auth_and_redirect_and_bad_json_are_not_retried(self):
+        cases = (
+            (FakeResponse(status=401, payload={}), mt.MetatubeAuthError),
+            (FakeResponse(status=403, payload={}), mt.MetatubeAuthError),
+            (FakeResponse(status=302, payload={}), mt.MetatubeProtocolError),
+            (FakeResponse(status=200, payload={}, headers={"Content-Type": "text/html"}), mt.MetatubeProtocolError),
+            (FakeResponse(status=200, payload=ValueError("bad json")), mt.MetatubeProtocolError),
+            (FakeResponse(status=200, payload={"data": {}}), mt.MetatubeProtocolError),
+            (FakeResponse(status=400, payload={}), mt.MetatubeProtocolError),
+        )
+        for response, error in cases:
+            with self.subTest(error=error, status=response.status_code):
+                req = QueueRequester(response)
+                sleeps = []
+                client = make_client(req, max_retries=2, sleeper=sleeps.append)
+                with self.assertRaises(error):
+                    client.lookup("DASS-968")
+                self.assertEqual(len(req.calls), 1)
+                self.assertEqual(sleeps, [])
+
+    def test_transport_exception_is_sanitized(self):
+        req = QueueRequester(RuntimeError("leaked http://host?token=top-secret-token"))
+        client = make_client(req, max_retries=0)
+        with self.assertRaises(mt.MetatubeNetworkError) as caught:
+            client.lookup("DASS-968")
+        self.assertNotIn("top-secret-token", str(caught.exception))
+
+    def test_rate_limit_honors_retry_after_then_succeeds(self):
+        req = QueueRequester(
+            FakeResponse(status=429, payload={}, headers={"Retry-After": "1"}),
+            FakeResponse(payload={"data": []}))
+        sleeps = []
+        result = make_client(req, sleeper=sleeps.append).lookup("DASS-968")
+        self.assertFalse(result.found)
+        self.assertEqual(sleeps, [1.0])
+        self.assertEqual(len(req.calls), 2)
+
+    def test_excessive_retry_after_is_not_slept(self):
+        req = QueueRequester(FakeResponse(status=429, payload={}, headers={"Retry-After": "120"}))
+        sleeps = []
+        with self.assertRaises(mt.MetatubeRateLimitError) as caught:
+            make_client(req, sleeper=sleeps.append).lookup("DASS-968")
+        self.assertEqual(caught.exception.retry_after, 120.0)
+        self.assertEqual(sleeps, [])
+        self.assertEqual(len(req.calls), 1)
+
+    def test_server_error_retries_are_bounded_and_back_off(self):
+        req = QueueRequester(FakeResponse(status=503, payload={}),
+                             FakeResponse(status=503, payload={}),
+                             FakeResponse(status=503, payload={}))
+        sleeps = []
+        client = make_client(req, max_retries=2, base_backoff=1, max_backoff=8,
+                             sleeper=sleeps.append)
+        with self.assertRaises(mt.MetatubeNetworkError):
+            client.lookup("DASS-968")
+        self.assertEqual(sleeps, [1.0, 2.0])
+        self.assertEqual(len(req.calls), 3)
+
+    def test_hard_retry_cap_and_normalised_constructor(self):
+        req = QueueRequester()
+        client = mt.MetatubeClient("http://host:8080/v1", req, max_retries=99,
+                                   base_backoff=100, max_backoff=100)
+        self.assertEqual(client.base_url, "http://host:8080")
+        self.assertEqual(client.max_retries, 3)
+        self.assertEqual(client.max_backoff, 30.0)
+        self.assertEqual(len(client.token), 0)
+
+
+class RoutingAndGateTest(unittest.TestCase):
+    def test_metatube_enabled_requires_valid_nonempty_url(self):
+        obj = scrape.AdultScrapeMixin()
+        obj._adult_metatube_url = ""
+        self.assertFalse(obj._adult_metatube_enabled())
+        obj._adult_metatube_url = "http://host:8080/v1"
+        self.assertTrue(obj._adult_metatube_enabled())
+        obj._adult_metatube_url = "http://host/not-root"
+        self.assertFalse(obj._adult_metatube_enabled())
+
+    def _route_obj(self, configured=True, category="jav"):
+        obj = scrape.AdultScrapeMixin()
+        obj.calls = []
+        obj._adult_scrape_configured = lambda: configured
+        obj._adult_category = lambda name, code: category
+        obj._jdb_meta = None
+        obj._jr_meta = None
+        obj._tpdb_meta = None
+        obj._mt_meta = None
+        obj._mt_error = None
+        obj._adult_scrape = lambda code: (obj.calls.append("javdb"), obj._jdb_meta)[1]
+        obj._adult_javrate = lambda code: (obj.calls.append("javrate"), obj._jr_meta)[1]
+        obj._adult_tpdb_jav = lambda code: (obj.calls.append("tpdb"), obj._tpdb_meta)[1]
+        obj._audit = lambda *a: None
+        obj._adult_metatube_url = "http://host:8080"
+        obj._adult_metatube_token = ""
+        obj._metatube_client = None
+        obj._metatube_client_key = None
+
+        def fake_lookup(code):
+            obj.calls.append("metatube")
+            if obj._mt_error is not None:
+                raise obj._mt_error
+            return obj._mt_meta
+        obj._adult_metatube_lookup = fake_lookup
+        return obj
+
+    def test_primary_javdb_hit_never_queries_backups(self):
+        obj = self._route_obj()
+        obj._jdb_meta = {"title": "JavDB"}
+        self.assertEqual(obj._adult_scrape_routed("n", "DASS-968"), {"title": "JavDB"})
+        self.assertEqual(obj.calls, ["javdb"])
+
+    def test_javdb_miss_then_metatube_hit_then_tpdb(self):
+        obj = self._route_obj()
+        obj._mt_meta = {"title": "MT", "source": "metatube"}
+        result = obj._adult_scrape_routed("n", "DASS-968")
+        self.assertEqual(result["_source"], "metatube")
+        self.assertEqual(obj.calls, ["javdb", "metatube"])
+        obj = self._route_obj()
+        obj._tpdb_meta = {"title": "TPDB"}
+        result = obj._adult_scrape_routed("n", "DASS-968")
+        self.assertEqual(result, {"title": "TPDB", "_source": "theporndb"})
+        self.assertEqual(obj.calls, ["javdb", "metatube", "tpdb"])
+
+    def test_metatube_outage_is_skipped_when_primary_is_configured(self):
+        obj = self._route_obj()
+        obj._mt_error = mt.MetatubeNetworkError()
+        obj._tpdb_meta = {"title": "TPDB"}
+        result = obj._adult_scrape_routed("n", "DASS-968")
+        self.assertEqual(result["title"], "TPDB")
+        self.assertEqual(obj.calls, ["javdb", "metatube", "tpdb"])
+
+    def test_javdb_error_falls_back_to_metatube(self):
+        obj = self._route_obj()
+        failed = []
+        obj._adult_current_user = "tester"
+        obj._adult_note_scrape_failure = lambda user: failed.append(user)
+
+        def javdb_down(code):
+            obj.calls.append("javdb")
+            raise scrape.JavDBError("UpgradeRequired")
+
+        obj._adult_scrape = javdb_down
+        obj._mt_meta = {"title": "MetaTube rescue", "source": "metatube"}
+        result = obj._adult_scrape_routed("n", "DASS-968")
+        self.assertEqual(result["title"], "MetaTube rescue")
+        self.assertEqual(result["_source"], "metatube")
+        self.assertEqual(obj.calls, ["javdb", "metatube"])
+        self.assertEqual(failed, ["tester"])
+
+    def test_javdb_error_without_metatube_rescue_stays_unresolved(self):
+        obj = self._route_obj()
+
+        def javdb_down(code):
+            obj.calls.append("javdb")
+            raise scrape.JavDBError("UpgradeRequired")
+
+        obj._adult_scrape = javdb_down
+        with self.assertRaises(scrape.JavDBError):
+            obj._adult_scrape_routed("n", "DASS-968")
+        self.assertEqual(obj.calls, ["javdb", "metatube", "tpdb"])
+
+    def test_global_cooldown_skips_javdb_but_uses_metatube(self):
+        obj = self._route_obj()
+        obj._state = {"adult_scrape_global_retry_at": time.time() + 600}
+        obj._mt_meta = {"title": "MetaTube during pause", "source": "metatube"}
+        result = obj._adult_scrape_routed("n", "DASS-968")
+        self.assertEqual(result["title"], "MetaTube during pause")
+        self.assertEqual(result["_source"], "metatube")
+        self.assertEqual(obj.calls, ["metatube"])
+
+    def test_global_cooldown_without_metatube_rescue_stays_rate_limited(self):
+        obj = self._route_obj()
+        obj._state = {"adult_scrape_global_retry_at": time.time() + 600}
+        with self.assertRaises(scrape.JavDBRateLimitError):
+            obj._adult_scrape_routed("n", "DASS-968")
+        self.assertEqual(obj.calls, ["metatube", "tpdb"])
+
+    def test_metatube_only_outage_is_unresolved(self):
+        obj = self._route_obj(configured=False)
+        obj._mt_error = mt.MetatubeNetworkError()
+        with self.assertRaises(mt.MetatubeNetworkError):
+            obj._adult_scrape_routed("n", "DASS-968")
+        self.assertEqual(obj.calls, ["metatube"])
+
+    def test_metatube_auth_rejection_is_treated_as_disabled(self):
+        obj = self._route_obj(configured=False)
+        obj._mt_error = mt.MetatubeAuthError()
+        obj._audit = lambda *a: None
+        obj._adult_metatube_lookup = lambda code: (_ for _ in ()).throw(mt.MetatubeAuthError())
+        # Exercise the real lookup wrapper's auth mapping via a fake client.
+        class AuthClient:
+            def lookup(self, code):
+                raise mt.MetatubeAuthError()
+        obj._adult_metatube_client = lambda: AuthClient()
+        obj._adult_metatube_lookup = scrape.AdultScrapeMixin._adult_metatube_lookup.__get__(obj)
+        self.assertIsNone(obj._adult_scrape_routed("n", "DASS-968"))
+
+    def test_domestic_javrate_then_metatube_only(self):
+        obj = self._route_obj(category="domestic")
+        obj._jr_meta = {"title": "国产原站"}
+        self.assertEqual(obj._adult_scrape_routed("n", "MD-1")["title"], "国产原站")
+        self.assertEqual(obj.calls, ["javrate"])
+        obj = self._route_obj(category="domestic")
+        obj._mt_meta = {"title": "MetaTube 国产", "source": "metatube"}
+        self.assertEqual(obj._adult_scrape_routed("n", "MD-1")["title"], "MetaTube 国产")
+        self.assertEqual(obj.calls, ["javrate", "metatube"])
+
+    def test_domestic_javrate_error_falls_back_to_metatube(self):
+        obj = self._route_obj(category="domestic")
+
+        def javrate_down(code):
+            obj.calls.append("javrate")
+            raise RuntimeError("javrate down")
+
+        obj._adult_javrate = javrate_down
+        obj._mt_meta = {"title": "MetaTube 国产", "source": "metatube"}
+        result = obj._adult_scrape_routed("n", "MD-1")
+        self.assertEqual(result["title"], "MetaTube 国产")
+        self.assertEqual(result["_source"], "metatube")
+        self.assertEqual(obj.calls, ["javrate", "metatube"])
+
+    def test_domestic_javrate_error_without_metatube_stays_unresolved(self):
+        obj = self._route_obj(category="domestic", configured=False)
+
+        def javrate_down(code):
+            obj.calls.append("javrate")
+            raise RuntimeError("javrate down")
+
+        obj._adult_javrate = javrate_down
+        obj._mt_error = mt.MetatubeNetworkError()
+        with self.assertRaises(mt.MetatubeNetworkError):
+            obj._adult_scrape_routed("n", "MD-1")
+        self.assertEqual(obj.calls, ["javrate", "metatube"])
+
+
+class GateTest(unittest.TestCase):
+    def _gate_obj(self, javdb=False, url="http://host:8080"):
+        obj = organize.AdultMixin()
+        obj._state = {}
+        obj._adult_metatube_url = url
+        obj._adult_scrape_configured = lambda: javdb
+        obj.events = []
+        obj._adult_peek_user = lambda: (obj.events.append("peek"), "primary")[1]
+        obj._adult_wait_title_slot = lambda user: obj.events.append(("wait", user))
+        obj._adult_note_scrape_success = lambda user: obj.events.append(("success", user))
+        obj._adult_note_scrape_failure = lambda user: obj.events.append(("failure", user))
+        obj._adult_rotate_account = lambda: obj.events.append("rotate")
+        obj._notify = lambda *a: obj.events.append("notify")
+        return obj
+
+    def test_metatube_only_gate_needs_no_javdb_account_and_ignores_javdb_cooldown(self):
+        obj = self._gate_obj(javdb=False)
+        obj._state["adult_scrape_global_retry_at"] = 10**18
+        outcome, payload = obj._adult_gate_lookup(lambda: {"title": "MT"})
+        self.assertEqual((outcome, payload), ("meta", {"title": "MT"}))
+        self.assertEqual(obj.events, [])
+
+    def test_metatube_only_gate_failure_is_deferred_without_account_accounting(self):
+        obj = self._gate_obj(javdb=False)
+
+        def fail():
+            raise mt.MetatubeNetworkError()
+        outcome, reason = obj._adult_gate_lookup(fail)
+        self.assertEqual(outcome, "deferred")
+        self.assertIn("MetatubeNetworkError", reason)
+        self.assertEqual(obj.events, [])
+
+    def test_javdb_gate_keeps_title_slot_and_account_accounting(self):
+        obj = self._gate_obj(javdb=True)
+        outcome, payload = obj._adult_gate_lookup(lambda: {"title": "J"})
+        self.assertEqual((outcome, payload), ("meta", {"title": "J"}))
+        self.assertEqual(obj.events,
+                         ["peek", ("wait", "primary"), ("success", "primary"), "rotate"])
+
+    def test_javdb_gate_failure_still_counts_against_the_account(self):
+        obj = self._gate_obj(javdb=True)
+
+        def fail():
+            raise RuntimeError("x")
+        outcome, _ = obj._adult_gate_lookup(fail)
+        self.assertEqual(outcome, "deferred")
+        self.assertEqual(obj.events,
+                         ["peek", ("wait", "primary"), ("failure", "primary"), "rotate"])
+
+    def test_javdb_pool_cooling_still_defers_even_with_metatube_enabled(self):
+        obj = self._gate_obj(javdb=True)
+        obj._adult_peek_user = lambda: None
+        outcome, reason = obj._adult_gate_lookup(lambda: {"title": "MT"})
+        self.assertEqual(outcome, "deferred")
+        self.assertIn("冷却", reason)
+
+    def test_javdb_global_rate_limit_still_defers_with_metatube_enabled(self):
+        obj = self._gate_obj(javdb=True)
+        obj._state["adult_scrape_global_retry_at"] = 10**18
+        outcome, reason = obj._adult_gate_lookup(lambda: {"title": "MT"})
+        self.assertEqual(outcome, "deferred")
+        self.assertIn("限流", reason)
+
+
+class NfoTest(unittest.TestCase):
+    def test_metatube_source_declares_its_own_uniqueid(self):
+        meta = {"title": "Test", "date": "2026-05-21", "source": "metatube",
+                "metatube_id": "JavBus:DASS-968", "metatube_provider": "JavBus",
+                "actors": [], "tags": []}
+        text = adult.serialize_nfo(meta, "DASS-968")
+        self.assertIn('<uniqueid type="metatube">JavBus:DASS-968</uniqueid>', text)
+        self.assertNotIn('<uniqueid type="javdb">', text)
+
+    def test_javdb_nfo_remains_javdb(self):
+        text = adult.serialize_nfo({"title": "T", "source": "javdb"}, "DASS-968")
+        self.assertIn('<uniqueid type="javdb">DASS-968</uniqueid>', text)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -48,6 +48,7 @@ from .adult_cover_mixin import AdultCoverMixin
 from .adult_mixin import AdultMixin
 from .adult_scrape_mixin import AdultScrapeMixin
 from .linkage_mixin import LinkageMixin
+from .metatube import normalize_base_url
 from .mediaprofile import normalize_profile
 from .transfer_mixin import TransferMixin
 from .ui_mixin import UIMixin
@@ -61,7 +62,7 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     plugin_name = "浣熊成人刮削"
     plugin_desc = "成人内容自动刮削入库，支持飞牛、Emby"
     plugin_icon = "raccoonadult.png"
-    plugin_version = "0.1.4.2"
+    plugin_version = "0.1.4.3"
     plugin_author = "feng & Muse"
     author_url = ""
     plugin_config_prefix = "raccoonadult_"
@@ -82,10 +83,14 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     _adult_javdb_accounts = []
     _adult_javdb_token = ""
     _adult_tpdb_token = ""
+    _adult_metatube_url = ""
+    _adult_metatube_token = ""
     _adult_extra_domestic_prefixes = frozenset()
     _adult_extra_amateur_prefixes = frozenset()
     _adult_clients = None
     _tpdb_client = None
+    _metatube_client = None
+    _metatube_client_key = None
     _adult_current_user = None
     _adult_rr_cursor = 0
     _adult_api_last_by = None
@@ -371,6 +376,20 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             # JavDB 主线不受任何影响。
             self._adult_tpdb_token = str(
                 config.get("adult_tpdb_token") or "").strip()
+            # 可选 MetaTube 聚合源：只保存规范化后的服务器根地址，
+            # 不自动探测内网、不尝试默认端口；地址留空即关闭。
+            _raw_mt_url = str(
+                config.get("adult_metatube_url") or "").strip()
+            self._adult_metatube_url = ""
+            if _raw_mt_url:
+                try:
+                    self._adult_metatube_url = normalize_base_url(
+                        _raw_mt_url)
+                except ValueError:
+                    logger.warning(
+                        "浣熊 MetaTube 服务器地址格式无效，聚合源已关闭")
+            self._adult_metatube_token = str(
+                config.get("adult_metatube_token") or "").strip()
             # JavDB token（2026-12-12 起，JavDB 登录改验证码后
             # 自动登录曾断，2026-12-13 起恢复走验证码服务自动
             # 登录）。这栏放的是当前在用的 token：人贴进去的
@@ -410,6 +429,8 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             self._adult_clients = {}
             self._tpdb_client = None
             self._tpdb_client_token = None
+            self._metatube_client = None
+            self._metatube_client_key = None
             self._adult_current_user = None
             self._adult_rr_cursor = 0
             self._adult_api_last_by = {}
@@ -715,7 +736,11 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             "state_conflict": bool(getattr(self, "_state_conflict", False)),
             "state_version": state.get("state_version", 0),
             "adult_ready": bool(getattr(self, "_adult_ready", False)),
-            "scrape_configured": bool(self._adult_scrape_configured()),
+            "scrape_configured": bool(
+                self._adult_scrape_configured()
+                or self._adult_metatube_enabled()),
+            "javdb_configured": bool(self._adult_scrape_configured()),
+            "metatube_configured": bool(self._adult_metatube_enabled()),
             "counts": {
                 "adult_links": len(state.get("adult_links", {})),
                 "adult_done": len(state.get("adult_done", {})),

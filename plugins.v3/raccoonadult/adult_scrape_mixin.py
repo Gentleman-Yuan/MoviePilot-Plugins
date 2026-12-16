@@ -30,6 +30,8 @@ from .javdb import (JavDBClient, JavDBError, JavDBOutcomeKind,
                     pick_actor_avatar, pick_actor_id)
 from .javtxt import javtxt_lookup
 from .theporndb import TpdbAuthError, TpdbClient, TpdbOutcomeKind
+from .metatube import (MetatubeAuthError, MetatubeClient, MetatubeError,
+                       MetatubeOutcomeKind, normalize_base_url)
 from .javrate import (JavrateClient, JavrateOutcomeKind,
                       JavrateUnavailableError)
 from .western_sites import (SITE_CLIENTS, SiteOutcomeKind,
@@ -468,6 +470,85 @@ class AdultScrapeMixin:
             return outcome.metadata
         return None
 
+    # --- Optional MetaTube aggregation source ---
+    # MetaTube is a separate REST service. JavDB (or Javrate, for a
+    # domestic code) remains first; MetaTube is consulted after a
+    # definite primary miss OR a primary error, before ThePornDB. The
+    # injected requester is the plugin's existing requests wrapper;
+    # requests go straight to the configured MetaTube origin, never
+    # through the JavDB proxy.
+
+    def _adult_metatube_enabled(self):
+        """Whether a syntactically valid MetaTube server URL is set."""
+        raw = str(getattr(self, "_adult_metatube_url", "") or "").strip()
+        if not raw:
+            return False
+        try:
+            normalize_base_url(raw)
+        except ValueError:
+            return False
+        return True
+
+    def _adult_metatube_client(self):
+        """Cached client keyed by the normalised URL and token."""
+        raw = str(getattr(self, "_adult_metatube_url", "") or "").strip()
+        if not raw:
+            return None
+        try:
+            url = normalize_base_url(raw)
+        except ValueError:
+            logger.warning("浣熊 MetaTube 地址格式无效，聚合源按未启用处理")
+            return None
+        token = str(
+            getattr(self, "_adult_metatube_token", "") or "").strip()
+        cache_key = (url, token)
+        client = getattr(self, "_metatube_client", None)
+        if client is None \
+                or getattr(self, "_metatube_client_key", None) != cache_key:
+            client = MetatubeClient(url, self._jdb_request, token=token)
+            self._metatube_client = client
+            self._metatube_client_key = cache_key
+        return client
+
+    def _adult_metatube_lookup(self, code):
+        """One aggregated lookup: metadata on a hit, None on a definite
+        miss / auth rejection / disabled source; other failures raise."""
+        client = self._adult_metatube_client()
+        if client is None:
+            return None
+        try:
+            outcome = client.lookup(code)
+        except MetatubeAuthError:
+            logger.warning(
+                "浣熊 MetaTube 令牌被拒绝，聚合源按未启用处理"
+                "（请检查设置页的 MetaTube 令牌）")
+            return None
+        if outcome.kind is MetatubeOutcomeKind.FOUND:
+            return outcome.metadata
+        return None
+
+    def _adult_metatube_step(self, name, code):
+        """Consult MetaTube as a backup; when JavDB is configured, a
+        MetaTube outage is logged and skipped so it can never block the
+        primary source. MetaTube-only mode propagates the error."""
+        if not self._adult_metatube_enabled():
+            return None
+        try:
+            meta = self._adult_metatube_lookup(code)
+        except MetatubeError as exc:
+            if not self._adult_scrape_configured():
+                raise
+            logger.warning(
+                f"浣熊 MetaTube 暂不可用，已跳过该备用源 {code}: "
+                f"{type(exc).__name__}")
+            self._audit(
+                "adult_metatube_degraded", name,
+                f"MetaTube 暂不可用（{type(exc).__name__}），继续备用链")
+            return None
+        if meta is not None:
+            meta["_source"] = "metatube"
+        return meta
+
     # --- Western source-site tier (2026-12-04, feng approved
     # after RT10 proved the route by hand) ---
     # Western routing is three definite tiers: TPDB -> the
@@ -685,24 +766,86 @@ class AdultScrapeMixin:
           (near-zero domestic coverage on both, and a pointless
           JavDB query spends rotation-account budget);
         - the JAV family (jav / amateur / fc2) asks JavDB
-          first, and a definite JavDB miss earns one TPDB /jav
-          lookup.
+          first; a JavDB miss OR error (and a global/account
+          cooldown) gives MetaTube (when set) a chance before
+          ThePornDB; if MetaTube does not resolve it, the original
+          JavDB error is preserved as unresolved;
+        - domestic titles consult MetaTube after a definite
+          Javrate miss, before the local fallback.
         A non-JavDB hit is a formal scrape result and is marked
         ``_source`` so the apply step can say so in its audit
         line; the mark is popped before anything is stored."""
         if self._adult_category(name, code) == "domestic":
-            jr_meta = self._adult_javrate(code)
+            try:
+                jr_meta = self._adult_javrate(code)
+            except Exception:
+                # Javrate 故障时仍给 MetaTube 一次机会；没有可用的
+                # 聚合源就原样抛出，由闸门按未决处理。
+                if not self._adult_metatube_enabled():
+                    raise
+                mt_meta = self._adult_metatube_step(name, code)
+                if mt_meta is None:
+                    raise
+                return mt_meta
             if jr_meta is not None:
                 jr_meta["_source"] = "javrate"
                 return jr_meta
+            mt_meta = self._adult_metatube_step(name, code)
+            if mt_meta is not None:
+                return mt_meta
             return None
-        meta = self._adult_scrape(code)
+        # JavDB may be deliberately left unconfigured (MetaTube-only).
+        # Do not even enter its client path in that case: it is not a
+        # miss, it is a source we were never asked to query. While
+        # JavDB is configured, a protocol/auth/network error or the
+        # JavDB cooldown must not close the MetaTube backup route:
+        # remember the original failure and re-raise it only when
+        # MetaTube (and TPDB) could not resolve the title either.
+        primary_error = None
+        meta = None
+        if self._adult_scrape_configured():
+            state = getattr(self, "_state", None) or {}
+            retry_at = float(
+                state.get("adult_scrape_global_retry_at", 0) or 0)
+            if time.time() < retry_at:
+                primary_error = JavDBRateLimitError(
+                    retry_after=max(retry_at - time.time(), 0.001))
+            else:
+                try:
+                    meta = self._adult_scrape(code)
+                except Exception as exc:
+                    primary_error = exc
         if meta is not None:
             return meta
+        mt_meta = self._adult_metatube_step(name, code)
+        if mt_meta is not None:
+            if primary_error is not None:
+                # JavDB itself failed even though MetaTube filled in.
+                # Keep JavDB's own breaker honest: a protocol/auth
+                # error counts against that account; a global rate
+                # limit keeps its pause stamp. MetaTube remains usable
+                # during the pause, and the pass will not count this
+                # MetaTube-sourced result as a JavDB success.
+                if isinstance(primary_error, JavDBRateLimitError):
+                    retry_after = max(
+                        float(primary_error.retry_after or 300), 60)
+                    with _state_guard(self):
+                        self._state["adult_scrape_global_retry_at"] = \
+                            time.time() + retry_after
+                else:
+                    failed_user = getattr(
+                        self, "_adult_current_user", None)
+                    note_failure = getattr(
+                        self, "_adult_note_scrape_failure", None)
+                    if failed_user and callable(note_failure):
+                        note_failure(failed_user)
+            return mt_meta
         tpdb_meta = self._adult_tpdb_jav(code)
         if tpdb_meta is not None:
             tpdb_meta["_source"] = "theporndb"
             return tpdb_meta
+        if primary_error is not None:
+            raise primary_error
         return None
 
     def _adult_borrowed_scrape(self, code):
@@ -1404,16 +1547,18 @@ class AdultScrapeMixin:
             or meta.get("source") == "theporndb"
         javrate_sourced = popped_source == "javrate" \
             or meta.get("source") == "javrate"
+        metatube_sourced = popped_source == "metatube" \
+            or meta.get("source") == "metatube"
         if not meta.get("title") and not meta.get("actors") and not meta.get("date"):
             logger.warning(
                 f"浣熊 刮削结论为空诊断 {code}: "
                 f"source={meta.get('_source') or meta.get('source')} "
                 f"keys={sorted(meta)}")
             raise JavDBProtocolError()
-        if javrate_sourced:
-            # Javrate 的记录本身就是中文全字段；javtxt 是日系片
-            # 的中文补齐源，对国产既无收录也无必要：不查，也
-            # 不排 plot_retry（与欧美 TPDB 命中的处理一致）。
+        if javrate_sourced or (metatube_sourced and self._adult_category(
+                name, code) == "domestic"):
+            # Javrate 的记录本身就是中文全字段；MetaTube 命中的
+            # 国产条目、以及 javtxt 对国产的零覆盖，都不必白查。
             jt_status, jt_payload = "skip", None
         else:
             jt_status, jt_payload = self._adult_javtxt(code)
@@ -1430,7 +1575,7 @@ class AdultScrapeMixin:
         # 遍、海报管线跑第二遍；标记缺席（预置失败或非整理路径）
         # 时照常走完整管线。poster_source 已由预置时写入 meta。
         cover_done = bool(meta.pop("_cover_done", False))
-        javrate_poster_done = False
+        poster_done = cover_done
         if javrate_sourced and stems and meta.get("cover") \
                 and not cover_done:
             # 国产 Javrate 命中：官方封面优先（feng 2026-12-03
@@ -1439,9 +1584,9 @@ class AdultScrapeMixin:
             # JAV 封面管线——官方封面最大 700×394、本就不过
             # 1200px 门槛，查证见 hidden/domestic-cover-hunt.md；
             # 封面缺失、下载失败或校验不过才回落抽帧。
-            javrate_poster_done = self._adult_place_javrate_cover(
+            poster_done = self._adult_place_javrate_cover(
                 self._adult_cover_stems(lib_dir, stems), meta["cover"])
-            if javrate_poster_done:
+            if poster_done:
                 meta["poster_source"] = "javrate"
         if meta.get("cover") and not cover_done and stems \
                 and not javrate_sourced:
@@ -1449,24 +1594,37 @@ class AdultScrapeMixin:
             # 管线内惰性下载，DMM pl / AVE 命中时根本不下载；真
             # 需要时下载失败照旧抛错中止本次落盘，与原先在管线
             # 外预下载失败的语义一致。
-            meta["poster_source"] = self._adult_place_cover_images(
-                self._adult_cover_stems(lib_dir, stems), meta["cover"],
-                code=code, previews=meta.get("previews"), name=name)
-            if getattr(self, "_last_cover_detail", None):
-                meta["poster_detail"] = self._last_cover_detail
-            # 飞牛配置下清掉旧存档封面 folder.jpg；emby 配置
-            # 下 folder.jpg 是 Emby 的文件夹级封面（硬链接），保留。
-            if getattr(self, "_media_profile", "feiniu") == "feiniu":
-                legacy = os.path.join(lib_dir, "folder.jpg")
-                if os.path.lexists(legacy):
-                    try:
-                        os.unlink(legacy)
-                    except OSError:
-                        logger.warning(f"浣熊 成人旧存档封面清理失败 {name}: folder.jpg")
-        if javrate_sourced and stems and not javrate_poster_done \
-                and not cover_done:
-            # 抽帧兜底：Javrate 封面没到位（页面无封面、下载失
-            # 败或字节校验不过）时才走——与文件名兜底同一套
+            # MetaTube 是聚合备用源：其封面下载或校验失败只让
+            # 这张海报缺席，不能推翻已经到手的整条刮削结论；后面
+            # 仍可走抽帧兜底。JavDB 主线保持原来的严格语义。
+            try:
+                meta["poster_source"] = self._adult_place_cover_images(
+                    self._adult_cover_stems(lib_dir, stems), meta["cover"],
+                    code=code, previews=meta.get("previews"), name=name)
+                poster_done = True
+            except Exception as exc:
+                if not metatube_sourced:
+                    raise
+                logger.warning(
+                    f"浣熊 MetaTube 封面放置失败，尝试抽帧 {code}: "
+                    f"{type(exc).__name__}")
+            if poster_done:
+                if getattr(self, "_last_cover_detail", None):
+                    meta["poster_detail"] = self._last_cover_detail
+                # 飞牛配置下清掉旧存档封面 folder.jpg；emby 配置
+                # 下 folder.jpg 是 Emby 的文件夹级封面（硬链接），保留。
+                if getattr(self, "_media_profile", "feiniu") == "feiniu":
+                    legacy = os.path.join(lib_dir, "folder.jpg")
+                    if os.path.lexists(legacy):
+                        try:
+                            os.unlink(legacy)
+                        except OSError:
+                            logger.warning(f"浣熊 成人旧存档封面清理失败 {name}: folder.jpg")
+        if (javrate_sourced or metatube_sourced) and stems \
+                and not poster_done:
+            # 抽帧兜底：Javrate / MetaTube 汇聚的封面没到位（页面
+            # 无封面、不在允许图床清单，或下载/校验失败）时才走
+            # ——与文件名兜底同一套
             # （先验脸选帧、整帧不裁切）。抽帧是尽力项，失败
             # 照旧无海报，绝不推翻刮削结论。
             frame_result = self._adult_frame_poster(
@@ -1491,7 +1649,9 @@ class AdultScrapeMixin:
                            "maker", "series", "score", "cover",
                            "title_zh", "plot", "actor_avatars", "poster_source",
                            "poster_frame_face", "source", "tpdb_id",
-                           "javrate_id", "previews")}
+                           "javrate_id", "metatube_provider",
+                           "metatube_id", "metatube_providers",
+                           "previews")}
         entry["meta_written_at"] = time.time()
         if meta.get("plot") and meta.get("title_zh"):
             entry.pop("plot_retry", None)
@@ -1508,7 +1668,8 @@ class AdultScrapeMixin:
                     f"番号 {code}，标题 {str(meta.get('title', ''))[:60]}，"
                     f"演员 {'、'.join((meta.get('actors') or [])[:5])}"
                     + ("，ThePornDB 备用源" if tpdb_sourced else "")
-                    + ("，Javrate 国产源" if javrate_sourced else ""))
+                    + ("，Javrate 国产源" if javrate_sourced else "")
+                    + ("，MetaTube 聚合源" if metatube_sourced else ""))
         return "ok"
 
     def _adult_search_actors(self, actor):
@@ -2148,7 +2309,8 @@ class AdultScrapeMixin:
                                   ("title", "original_title", "date", "actors",
                                    "tags", "maker", "series", "score", "cover",
                                    "title_zh", "plot", "actor_avatars", "poster_source",
-                                   "source", "tpdb_id", "previews")}
+                                   "source", "tpdb_id", "metatube_provider",
+                                   "metatube_id", "metatube_providers", "previews")}
                 if merged.get("plot") and merged.get("title_zh"):
                     entry.pop("plot_retry", None)
                     self._audit("adult_plot_filled", name,
@@ -2279,14 +2441,17 @@ class AdultScrapeMixin:
         # itself).
         if not self._adult_scrape_configured() \
                 and not self._adult_tpdb_enabled() \
-                and not self._adult_javrate_available():
+                and not self._adult_javrate_available() \
+                and not self._adult_metatube_enabled():
             return
         self._adult_scrape_busy = True
         try:
             done = self._state.get("adult_done", {})
             failed = self._state.setdefault("adult_scrape_failed", {})
             now = time.time()
-            if now < float(self._state.get("adult_scrape_global_retry_at", 0) or 0):
+            if self._adult_scrape_configured() and now < float(
+                    self._state.get("adult_scrape_global_retry_at", 0) or 0) \
+                    and not self._adult_metatube_enabled():
                 return
             def _job_eligible(entry_name, entry):
                 # Code-bearing entries ride the JavDB route;
@@ -2350,7 +2515,14 @@ class AdultScrapeMixin:
                 # 标题槽、不记账号成败（feng 2026-12-03 品类
                 # 直查；形状与欧美 job 不占账号相同）。无番号
                 # 创作者 job 走镜像直查，同样不占账号。
-                user = None if (is_domestic or is_creator) \
+                # A JavDB global pause (or every account being in
+                # cooldown) only closes JavDB. When MetaTube is
+                # configured, its jobs keep running and skip JavDB
+                # until the pause expires.
+                javdb_mode = self._adult_scrape_configured() and \
+                    time.time() >= float(self._state.get(
+                        "adult_scrape_global_retry_at", 0) or 0)
+                user = None if (is_domestic or is_creator or not javdb_mode) \
                     else self._adult_peek_user()
                 if user is None and not is_domestic \
                         and not is_creator and not (
@@ -2358,7 +2530,9 @@ class AdultScrapeMixin:
                         and self._adult_category(
                             name, entry_code)
                         == "western"):
-                    if not self._adult_pool():
+                    if self._adult_metatube_enabled():
+                        pass  # MetaTube stays available while JavDB is unusable.
+                    elif not self._adult_pool():
                         # No JavDB route at all (TPDB-only setup):
                         # this job's route is off — skip it, other
                         # jobs may still have a live route.
@@ -2382,7 +2556,11 @@ class AdultScrapeMixin:
                     if result in ("ok", "fallback"):
                         failed.pop(name, None)
                         if served_by is not None:
-                            self._adult_note_scrape_success(served_by)
+                            saved_meta = (done.get(name) or {}).get("meta") or {}
+                            # A MetaTube result is not a JavDB success;
+                            # it may even have rescued a JavDB error.
+                            if saved_meta.get("source") != "metatube":
+                                self._adult_note_scrape_success(served_by)
                 except JavDBRateLimitError as exc:
                     retry_after = max(float(exc.retry_after or 300), 60)
                     retry_at = time.time() + retry_after
