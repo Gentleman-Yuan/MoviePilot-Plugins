@@ -14,7 +14,7 @@ const props = defineProps({
 const emit = defineEmits(['save', 'close', 'saved', 'open-dashboard'])
 
 const base = computed(() => `plugin/${props.pluginId || 'RaccoonAdult'}`)
-const version = ref('0.2.5')
+const version = ref('0.2.16')
 const form = reactive({
   enabled: false,
   url: '',
@@ -286,197 +286,164 @@ onMounted(load)
 
 <template>
   <div ref="panelEl" class="ra-settings">
-    <v-sheet color="transparent" class="pa-4 pa-sm-5">
-      <v-progress-linear v-if="loading" color="primary" indeterminate rounded class="mb-3" />
+    <v-sheet color="transparent" class="ra-sheet">
+      <v-progress-linear v-if="loading" color="primary" indeterminate rounded class="mb-2" />
 
-      <div class="d-flex align-center ga-2 mb-2">
-        <v-avatar color="primary" variant="tonal" rounded="lg" size="30">
-          <v-icon icon="mdi-movie-open-cog" size="19" />
+      <div class="ra-line ra-head mb-2">
+        <v-avatar color="primary" variant="tonal" rounded="lg" size="26">
+          <v-icon icon="mdi-movie-open-cog" size="17" />
         </v-avatar>
-        <span class="text-subtitle-1 font-weight-bold">浣熊成人刮削</span>
+        <span class="text-subtitle-2 font-weight-bold">浣熊成人刮削</span>
         <span class="text-caption text-medium-emphasis">MetaTube 配置 · v{{ version }}</span>
+        <v-spacer />
+        <v-switch
+          v-model="form.enabled"
+          color="primary"
+          inset
+          density="compact"
+          hide-details
+          label="启用"
+          class="ra-enable"
+          @update:model-value="onEdit"
+        />
       </div>
 
-      <v-alert v-if="notice" type="success" variant="tonal" density="compact" closable class="mb-3" @click:close="notice = ''">
+      <v-alert v-if="notice" type="success" variant="tonal" density="compact" closable class="mb-2" @click:close="notice = ''">
         {{ notice }}
       </v-alert>
-      <v-alert v-if="failures.length" type="error" variant="tonal" density="compact" class="mb-3">
+      <v-alert v-if="failures.length" type="error" variant="tonal" density="compact" class="mb-2">
         <div class="font-weight-medium">请先处理以下问题</div>
         <ul class="ps-5 mt-1">
           <li v-for="(item, i) in failures" :key="i">{{ item }}</li>
         </ul>
       </v-alert>
 
-      <v-switch
-        v-model="form.enabled"
-        color="primary"
-        inset
-        density="compact"
-        hide-details
-        label="启用浣熊成人刮削"
-        class="mb-2"
-        @update:model-value="onEdit"
-      />
-
-      <v-row dense>
-        <v-col cols="12" md="6">
-          <v-text-field
-            v-model="form.url"
-            label="MetaTube 服务地址"
-            variant="outlined"
-            density="comfortable"
-            color="primary"
-            prepend-inner-icon="mdi-server-network"
-            placeholder="http://192.168.5.120:18080，可带 /v1"
-            hide-details
-            spellcheck="false"
-            autocomplete="off"
-            @update:model-value="onEdit"
-          />
-        </v-col>
-        <v-col cols="12" md="6">
-          <v-text-field
-            v-model="form.token"
-            label="MetaTube 访问令牌"
-            variant="outlined"
-            density="comfortable"
-            color="primary"
-            prepend-inner-icon="mdi-key-outline"
-            :type="showToken ? 'text' : 'password'"
-            :append-inner-icon="showToken ? 'mdi-eye-off-outline' : 'mdi-eye-outline'"
-            placeholder="服务端无鉴权时可留空"
-            hide-details
-            autocomplete="new-password"
-            spellcheck="false"
-            @click:append-inner="showToken = !showToken"
-            @update:model-value="onEdit"
-          />
-        </v-col>
-      </v-row>
-
-      <div class="d-flex align-center flex-wrap ga-2 mt-2 mb-2">
-        <v-icon color="primary" size="small" icon="mdi-folder-link-outline" />
-        <span class="text-subtitle-2 font-weight-bold">目录绑定</span>
-        <span class="text-caption text-medium-emphasis">下载目录只读，成品通过硬链接进入媒体库，两目录不能相同或相互包含</span>
+      <div class="ra-line mb-2">
+        <v-text-field
+          v-model="form.url"
+          label="MetaTube 服务地址"
+          variant="outlined"
+          density="compact"
+          color="primary"
+          prepend-inner-icon="mdi-server-network"
+          placeholder="http://192.168.5.120:18080，可带 /v1"
+          hide-details
+          spellcheck="false"
+          autocomplete="off"
+          class="ra-grow"
+          @update:model-value="onEdit"
+        />
+        <v-text-field
+          v-model="form.token"
+          label="MetaTube 访问令牌"
+          variant="outlined"
+          density="compact"
+          color="primary"
+          prepend-inner-icon="mdi-key-outline"
+          :type="showToken ? 'text' : 'password'"
+          :append-inner-icon="showToken ? 'mdi-eye-off-outline' : 'mdi-eye-outline'"
+          placeholder="服务端无鉴权时可留空"
+          hide-details
+          autocomplete="new-password"
+          spellcheck="false"
+          class="ra-grow"
+          @click:append-inner="showToken = !showToken"
+          @update:model-value="onEdit"
+        />
       </div>
 
-      <v-row v-if="directories.length" dense align="center" class="mb-2">
-        <v-col cols="12" sm="8">
-          <v-select
-            v-model="pick"
-            :items="directoryItems"
-            item-title="title"
-            item-value="value"
-            label="从 MoviePilot 已配置目录选择"
-            variant="outlined"
-            density="comfortable"
-            color="primary"
-            prepend-inner-icon="mdi-folder-search-outline"
-            hide-details
-            @update:model-value="onEdit"
-          />
-        </v-col>
-        <v-col cols="12" sm="auto">
-          <v-btn color="primary" variant="tonal" height="48" prepend-icon="mdi-plus" :disabled="!pick" @click="addFromDirectory">添加此目录</v-btn>
-        </v-col>
-      </v-row>
+      <div class="ra-line mb-1">
+        <v-icon color="primary" size="small" icon="mdi-folder-link-outline" />
+        <span class="text-subtitle-2 font-weight-bold text-no-wrap">目录绑定</span>
+        <v-select
+          v-if="directories.length"
+          v-model="pick"
+          :items="directoryItems"
+          item-title="title"
+          item-value="value"
+          label="从 MoviePilot 已配置目录选择"
+          variant="outlined"
+          density="compact"
+          color="primary"
+          hide-details
+          class="ra-grow"
+          @update:model-value="onEdit"
+        />
+        <v-btn
+          v-if="directories.length"
+          color="primary"
+          variant="tonal"
+          size="small"
+          height="36"
+          prepend-icon="mdi-plus"
+          :disabled="!pick"
+          @click="addFromDirectory"
+        >添加此目录</v-btn>
+        <v-btn variant="outlined" size="small" height="36" prepend-icon="mdi-plus" @click="addBlank">手动添加</v-btn>
+      </div>
+      <div class="ra-hint text-caption text-medium-emphasis mb-2">下载目录只读，硬链接进入媒体库；两目录不能相同或相互包含。</div>
 
       <v-alert v-if="!form.bindings.length" type="info" variant="tonal" density="compact" class="mb-2">
-        还没有目录绑定。可以从 MoviePilot 已配置目录添加，或手动填写绝对路径。
+        还没有目录绑定，可从上方选择目录或手动添加。
       </v-alert>
 
       <v-card v-for="(row, index) in form.bindings" :key="row.id" variant="tonal" rounded="lg" class="ra-binding-row mb-2">
-        <v-card-text class="pa-3 pb-4">
-          <v-row dense align="center">
-            <v-col cols="12" md="4">
-              <v-text-field v-model="row.name" label="名称" variant="outlined" density="comfortable" color="primary" placeholder="例如：成人无码" hide-details @update:model-value="onEdit" />
-            </v-col>
-            <v-col cols="12" md="3">
-              <v-select v-model="row.media_profile" :items="profileItems" label="输出方案" variant="outlined" density="comfortable" color="primary" hide-details @update:model-value="onEdit" />
-            </v-col>
-            <v-col cols="12" md="5" class="d-flex align-center justify-end ga-1">
-              <v-switch
-                v-model="row.enabled"
-                color="primary"
-                label="启用"
-                density="compact"
-                inset
-                hide-details
-                @update:model-value="onEdit"
-              />
-              <v-btn variant="text" color="error" size="small" icon="mdi-delete-outline" title="移除绑定" aria-label="移除绑定" @click="removeBinding(index)" />
-            </v-col>
-            <v-col cols="12" md="6" class="pt-2">
-              <v-text-field v-model="row.download_root" label="下载目录（只读）" variant="outlined" density="comfortable" color="primary" prepend-inner-icon="mdi-download-outline" placeholder="下载目录绝对路径" spellcheck="false" hide-details @update:model-value="onEdit" />
-            </v-col>
-            <v-col cols="12" md="6" class="pt-2">
-              <v-text-field v-model="row.library_root" label="媒体库根目录" variant="outlined" density="comfortable" color="primary" prepend-inner-icon="mdi-library-outline" placeholder="媒体库根目录绝对路径" spellcheck="false" hide-details @update:model-value="onEdit" />
-            </v-col>
-          </v-row>
-        </v-card-text>
+        <div class="ra-bind-grid">
+          <v-text-field v-model="row.name" label="名称" variant="outlined" density="compact" color="primary" placeholder="例如：成人无码" hide-details @update:model-value="onEdit" />
+          <v-select v-model="row.media_profile" :items="profileItems" label="输出方案" variant="outlined" density="compact" color="primary" hide-details @update:model-value="onEdit" />
+          <v-text-field v-model="row.download_root" label="下载目录（只读）" variant="outlined" density="compact" color="primary" placeholder="下载目录绝对路径" spellcheck="false" hide-details @update:model-value="onEdit" />
+          <v-text-field v-model="row.library_root" label="媒体库根目录" variant="outlined" density="compact" color="primary" placeholder="媒体库根目录绝对路径" spellcheck="false" hide-details @update:model-value="onEdit" />
+          <div class="ra-bind-actions">
+            <v-switch v-model="row.enabled" color="primary" label="启用" density="compact" inset hide-details @update:model-value="onEdit" />
+            <v-btn variant="text" color="error" size="small" icon="mdi-delete-outline" title="移除绑定" aria-label="移除绑定" @click="removeBinding(index)" />
+          </div>
+        </div>
       </v-card>
-
-      <div class="d-flex align-center flex-wrap ga-2 mb-2">
-        <v-btn variant="tonal" color="primary" size="small" prepend-icon="mdi-plus" @click="addBlank">手动添加绑定</v-btn>
-      </div>
-
-      <div class="d-flex align-center flex-wrap ga-2 mt-1 mb-2">
-        <v-icon color="primary" size="small" icon="mdi-timer-cog-outline" />
-        <span class="text-subtitle-2 font-weight-bold">巡检与入库</span>
-        <span class="text-caption text-medium-emphasis">启用且配置完整后，后台定时任务按间隔自动巡检</span>
-      </div>
-      <v-row dense>
-        <v-col cols="12" sm="6">
-          <v-text-field
-            v-model.number="form.interval"
-            type="number"
-            min="3"
-            max="3600"
-            step="1"
-            label="自动巡检间隔（秒，3–3600）"
-            variant="outlined"
-            density="comfortable"
-            color="primary"
-            prepend-inner-icon="mdi-timer-outline"
-            hide-details
-            @update:model-value="onEdit"
-          />
-        </v-col>
-        <v-col cols="12" sm="6">
-          <v-text-field
-            v-model.number="form.limit"
-            type="number"
-            min="1"
-            max="50"
-            step="1"
-            label="每轮最多处理（条，1–50）"
-            variant="outlined"
-            density="comfortable"
-            color="primary"
-            prepend-inner-icon="mdi-format-list-numbered"
-            hide-details
-            @update:model-value="onEdit"
-          />
-        </v-col>
-      </v-row>
 
       <v-alert
         v-if="checkResult"
         :type="checkResult.state === 'ok' ? 'success' : checkResult.state === 'warn' ? 'warning' : 'error'"
         variant="tonal"
         density="compact"
-        class="mt-3"
+        class="mb-2"
         :title="checkResult.title"
       >
         <div v-for="(line, i) in checkResult.lines" :key="i" class="text-body-2">{{ line }}</div>
       </v-alert>
 
-      <div class="d-flex align-center flex-wrap ga-2 mt-4">
-        <v-icon size="small" color="medium-emphasis" icon="mdi-information-outline" />
-        <span class="text-caption text-medium-emphasis">{{ loading ? '正在读取配置…' : summary }}</span>
+      <div class="ra-line ra-foot">
+        <v-text-field
+          v-model.number="form.interval"
+          type="number"
+          min="3"
+          max="3600"
+          step="1"
+          label="巡检间隔（秒）"
+          variant="outlined"
+          density="compact"
+          color="primary"
+          hide-details
+          class="ra-num"
+          @update:model-value="onEdit"
+        />
+        <v-text-field
+          v-model.number="form.limit"
+          type="number"
+          min="1"
+          max="50"
+          step="1"
+          label="每轮最多（条）"
+          variant="outlined"
+          density="compact"
+          color="primary"
+          hide-details
+          class="ra-num"
+          @update:model-value="onEdit"
+        />
+        <span class="ra-summary text-caption text-medium-emphasis">{{ loading ? '正在读取配置…' : summary }}</span>
         <v-spacer />
-        <v-btn variant="tonal" prepend-icon="mdi-shield-check" :loading="checking" :disabled="checking || loading" @click="runCheck">检测配置</v-btn>
-        <v-btn color="primary" prepend-icon="mdi-content-save" :loading="saving" :disabled="saving || loading" @click="save">保存设置</v-btn>
+        <v-btn variant="tonal" size="small" height="36" prepend-icon="mdi-shield-check" :loading="checking" :disabled="checking || loading" @click="runCheck">检测配置</v-btn>
+        <v-btn color="primary" size="small" height="36" prepend-icon="mdi-content-save" :loading="saving" :disabled="saving || loading" @click="save">保存设置</v-btn>
       </div>
     </v-sheet>
   </div>
@@ -484,4 +451,23 @@ onMounted(load)
 
 <style scoped>
 .ra-settings { min-width: 0; }
+.ra-sheet { padding: 12px 14px; }
+.ra-line { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.ra-grow { flex: 1 1 280px; min-width: 0; }
+.ra-num { flex: 0 1 156px; width: 156px; min-width: 118px; }
+.ra-summary { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ra-enable { flex: 0 0 auto; }
+.ra-bind-grid {
+  display: grid;
+  grid-template-columns: minmax(112px, 1.2fr) minmax(112px, 1.2fr) minmax(150px, 2fr) minmax(150px, 2fr) auto;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 10px;
+}
+.ra-bind-actions { display: flex; align-items: center; justify-content: flex-end; gap: 2px; }
+@media (max-width: 959px) {
+  .ra-bind-grid { grid-template-columns: 1fr 1fr; }
+  .ra-bind-grid > :nth-child(3), .ra-bind-grid > :nth-child(4) { grid-column: 1 / -1; }
+  .ra-bind-actions { grid-column: 1 / -1; }
+}
 </style>
