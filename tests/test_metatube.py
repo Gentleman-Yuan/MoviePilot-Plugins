@@ -3,7 +3,9 @@
 import importlib
 import logging
 import math
+import os
 import sys
+import tempfile
 import time
 import types
 import unittest
@@ -589,6 +591,205 @@ class NfoTest(unittest.TestCase):
     def test_javdb_nfo_remains_javdb(self):
         text = adult.serialize_nfo({"title": "T", "source": "javdb"}, "DASS-968")
         self.assertIn('<uniqueid type="javdb">DASS-968</uniqueid>', text)
+
+
+class ExplicitMetaTubeOnlyModeTest(unittest.TestCase):
+    """New explicit switch: only MetaTube may be contacted."""
+
+    def test_only_mode_routes_every_category_straight_to_metatube(self):
+        for category in ("jav", "amateur", "domestic", "western"):
+            obj = RoutingAndGateTest._route_obj(
+                self, configured=True, category=category)
+            obj._adult_metatube_only_enabled = True
+            obj._mt_meta = {"title": "仅源命中", "source": "metatube"}
+            result = obj._adult_scrape_routed("n", "DASS-968")
+            self.assertEqual(result["_source"], "metatube")
+            self.assertEqual(obj.calls, ["metatube"], category)
+
+    def test_only_mode_propagates_outage_without_trying_other_sources(self):
+        obj = RoutingAndGateTest._route_obj(self, configured=True)
+        obj._adult_metatube_only_enabled = True
+        obj._mt_error = mt.MetatubeNetworkError()
+        with self.assertRaises(mt.MetatubeNetworkError):
+            obj._adult_scrape_routed("n", "DASS-968")
+        self.assertEqual(obj.calls, ["metatube"])
+
+    def test_only_mode_auth_rejection_stays_unresolved_even_with_javdb_set(self):
+        obj = RoutingAndGateTest._route_obj(self, configured=True)
+        obj._adult_metatube_only_enabled = True
+
+        class AuthClient:
+            def lookup(self, code):
+                obj.calls.append("metatube")
+                raise mt.MetatubeAuthError()
+
+        obj._adult_metatube_client = lambda: AuthClient()
+        obj._adult_metatube_lookup = scrape.AdultScrapeMixin._adult_metatube_lookup.__get__(obj)
+        with self.assertRaises(mt.MetatubeAuthError):
+            obj._adult_scrape_routed("n", "DASS-968")
+        self.assertEqual(obj.calls, ["metatube"])
+
+    def test_schedule_speeds_up_with_metatube_and_only_mode(self):
+        obj = scrape.AdultScrapeMixin()
+        obj._adult_metatube_url = ""
+        obj._adult_metatube_only_enabled = False
+        self.assertEqual(obj._adult_scrape_schedule(), (900.0, 3))
+        obj._adult_metatube_url = "http://host:8080"
+        self.assertEqual(obj._adult_scrape_schedule(), (120.0, 10))
+        obj._adult_metatube_only_enabled = True
+        self.assertEqual(obj._adult_scrape_schedule(), (60.0, 20))
+        obj._adult_metatube_url = ""
+        self.assertEqual(obj._adult_scrape_schedule(), (900.0, 3))
+
+    def test_gate_in_only_mode_ignores_javdb_pool_and_cooldown(self):
+        obj = GateTest()._gate_obj(javdb=True)
+        obj._adult_metatube_only_enabled = True
+        obj._adult_metatube_only_mode = lambda: True
+        obj._state["adult_scrape_global_retry_at"] = 10**18
+        obj._adult_peek_user = lambda: (obj.events.append("peek"), None)[1]
+        outcome, payload = obj._adult_gate_lookup(lambda: {"title": "MT"})
+        self.assertEqual((outcome, payload), ("meta", {"title": "MT"}))
+        self.assertEqual(obj.events, [])
+
+    def _only_scrape_obj(self):
+        obj = scrape.AdultScrapeMixin()
+        obj._adult_metatube_url = "http://host:8080"
+        obj._adult_metatube_only_enabled = True
+        obj._state = {"adult_done": {}}
+        obj._side_effects_allowed = lambda: True
+        obj._audit = lambda *a: None
+        obj._adult_category = lambda name, code: "jav"
+        return obj
+
+    def test_only_mode_skips_codeless_titles_before_any_route(self):
+        obj = self._only_scrape_obj()
+        obj._state["adult_done"]["FC2-PPV something"] = {"meta": {"title": "x"}}
+        self.assertEqual(obj._adult_apply_scrape("FC2-PPV something"), "skip")
+
+    def test_only_mode_definite_miss_uses_fallback_not_ave(self):
+        obj = self._only_scrape_obj()
+        obj._state["adult_done"]["ABC-123"] = {"code": "ABC-123"}
+        obj._adult_library_root = "/virtual/lib"
+        calls = []
+        obj._adult_current_lib_dir = lambda *a, **k: "/virtual/lib"
+        obj._adult_apply_ave = lambda *a, **k: calls.append("ave") or "fallback"
+        obj._adult_apply_fallback = lambda *a, **k: calls.append("fallback") or "fallback"
+        obj._adult_rename_to_identity = lambda *a, **k: "/virtual/lib"
+        obj._adult_reconcile_delivered = lambda *a, **k: calls.append("reconcile")
+        result = obj._adult_apply_scrape("ABC-123", prefetched=("miss", None))
+        self.assertEqual(result, "fallback")
+        self.assertEqual(calls, ["fallback", "reconcile"])
+
+    def test_only_mode_meta_skips_javtxt_and_forces_metatube_cover_pipeline(self):
+        obj = self._only_scrape_obj()
+        obj._state["adult_done"]["ABC-123"] = {"code": "ABC-123"}
+        calls = []
+        meta = {
+            "title": "MetaTube 标题", "actors": ["甲"], "source": "metatube",
+            "cover": "https://img.example/cover.jpg", "previews": [],
+            "metatube_provider": "JavBus", "metatube_id": "JavBus:ABC-123",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.realpath(tmp)
+            lib_dir = os.path.join(root, "ABC-123")
+            os.makedirs(lib_dir)
+            stem = os.path.join(lib_dir, "stem")
+            obj._adult_library_root = root
+            obj._adult_current_lib_dir = lambda *a, **k: lib_dir
+            obj._adult_effective_stems = lambda *a, **k: [stem]
+            obj._adult_javtxt = lambda code: self.fail("javtxt must not be queried")
+            obj._adult_cover_stems = lambda lib_dir, stems: stems
+
+            def place_cover(stems, cover_url, **kwargs):
+                calls.append(("cover", cover_url, kwargs))
+                return "original"
+
+            obj._adult_place_cover_images = place_cover
+            obj._adult_actor_thumbs = lambda m, d: calls.append(("thumbs",)) or {}
+            obj._adult_write_metadata = lambda *a, **k: calls.append(("write",))
+            obj._adult_rename_to_identity = lambda *a, **k: lib_dir
+            obj._adult_reconcile_delivered = lambda *a, **k: None
+            result = obj._adult_apply_scrape(
+                "ABC-123", prefetched=("meta", meta))
+        self.assertEqual(result, "ok")
+        self.assertEqual(calls[0][0], "cover")
+        self.assertEqual(calls[0][1], "https://img.example/cover.jpg")
+        self.assertTrue(calls[0][2]["metatube_only"])
+        self.assertEqual([c[0] for c in calls], ["cover", "thumbs", "write"])
+        entry = obj._state["adult_done"]["ABC-123"]
+        self.assertEqual(entry["meta"]["source"], "metatube")
+        self.assertNotIn("plot_retry", entry)
+
+    def test_only_mode_guards_actor_helpers_plot_retry_and_ave(self):
+        obj = self._only_scrape_obj()
+        obj._adult_direct_client = lambda: self.fail("direct JavDB client must not be used")
+        obj._adult_pool = lambda: self.fail("JavDB pool must not be used")
+        self.assertIsNone(obj._adult_search_actors("甲"))
+        self.assertEqual(obj._adult_actor_titles("甲"), [])
+        self.assertEqual(obj._adult_javtxt("ABC-123"), ("skip", None))
+        obj._state["adult_done"]["ABC-123"] = {
+            "code": "ABC-123", "meta": {"title": "T"},
+            "plot_retry": {"count": 0},
+        }
+        obj._adult_javtxt = lambda code: self.fail("plot retry must not query javtxt")
+        self.assertEqual(obj._adult_retry_plot("ABC-123"), "skip")
+        self.assertNotIn("plot_retry", obj._state["adult_done"]["ABC-123"])
+        obj._adult_ave_meta = lambda code: self.fail("AVEntertainments must not be queried")
+        self.assertIsNone(obj._adult_apply_ave("ABC-123"))
+
+
+class MetaTubeOnlyCoverAndFormTest(unittest.TestCase):
+    def test_only_cover_pipeline_skips_dmm_mgstage_and_ave(self):
+        cover_mod = importlib.import_module(
+            "raccoonadult_metatube_under_test.adult_cover_mixin")
+        obj = cover_mod.AdultCoverMixin()
+
+        def forbidden(*args, **kwargs):
+            raise AssertionError("other cover source must not be touched")
+
+        obj._adult_dmm_image = forbidden
+        obj._adult_mgs_image = forbidden
+        obj._adult_ave_jacket = forbidden
+        fetched = []
+
+        def fake_fetch(url):
+            fetched.append(url)
+            raise cover_mod.CoverFetchError("reached MetaTube cover URL")
+
+        obj._adult_fetch_cover = fake_fetch
+        with self.assertRaises(cover_mod.CoverFetchError):
+            obj._adult_place_cover_images(
+                ["/virtual/stem"], "https://img.example/cover.jpg",
+                code="ABC-123", previews=[], name="ABC-123",
+                metatube_only=True)
+        self.assertEqual(fetched, ["https://img.example/cover.jpg"])
+
+    def test_settings_form_puts_both_tokens_and_both_metatube_fields_in_rows(self):
+        ui_mod = importlib.import_module(
+            "raccoonadult_metatube_under_test.ui_mixin")
+        obj = ui_mod.UIMixin()
+        obj._directory_options = lambda: []
+        obj._adult_account_rows = lambda config: [("", "")]
+        obj.get_config = lambda: {}
+        forms, defaults = obj.get_form()
+        form = forms[0]
+        rows = []
+        for child in form["content"]:
+            if child.get("component") != "VRow":
+                continue
+            models = []
+            for col_def in child.get("content", []):
+                for control in col_def.get("content", []) or []:
+                    props = control.get("props") or {}
+                    if props.get("model"):
+                        models.append(props["model"])
+            rows.append(models)
+        token_row = next(r for r in rows if "adult_tpdb_token" in r)
+        self.assertIn("adult_javdb_token", token_row)
+        mt_row = next(r for r in rows if "adult_metatube_url" in r)
+        self.assertIn("adult_metatube_token", mt_row)
+        self.assertIn("adult_metatube_only", [m for r in rows for m in r])
+        self.assertIs(defaults["adult_metatube_only"], False)
 
 
 if __name__ == "__main__":

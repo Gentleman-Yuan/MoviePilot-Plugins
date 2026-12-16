@@ -614,7 +614,8 @@ class AdultCoverMixin:
         return None
 
     def _adult_place_cover_images(self, stems, cover_url, code=None,
-                                  previews=None, name=None):
+                                  previews=None, name=None,
+                                  metatube_only=False):
         """Place the two cover images for each video stem.
 
         <stem>-poster.jpg is the portrait poster Feiniu reads;
@@ -667,6 +668,11 @@ class AdultCoverMixin:
         them up front and throw them away. A lazy download failure
         raises exactly as the old up-front download did, before any
         file is written.
+
+        ``metatube_only=True``（仅 MetaTube 源模式）跳过 DMM、
+        MGStage、AVE 等其他站点的封面查询与拉取，只使用调用方
+        传入的 MetaTube 封面 URL（及 MetaTube 返回的 previews）
+        做本地裁切/兜底，不再暗访别的刮削源。
         """
         self._cover_chain = []
         self._last_cover_detail = None
@@ -675,7 +681,7 @@ class AdultCoverMixin:
         source = "crop"
         build_detail = None
         backdrop_bytes = None
-        if code:
+        if code and not metatube_only:
             try:
                 self._route_label = "dmm_ps"
                 poster_bytes = self._adult_dmm_image(code, "ps")
@@ -710,7 +716,7 @@ class AdultCoverMixin:
             # when every earlier branch has missed, and the winner
             # is the backdrop.
             def _candidates():
-                if code:
+                if code and not metatube_only:
                     try:
                         self._route_label = "dmm_pl"
                         hi = self._adult_dmm_image(code, "pl")
@@ -729,7 +735,10 @@ class AdultCoverMixin:
                         self._route_label = None
                     if ave is not None:
                         yield "ave", ave
-                yield "javdb_cover", self._adult_fetch_cover(cover_url)
+                if metatube_only:
+                    yield "metatube_cover", self._adult_fetch_cover(cover_url)
+                else:
+                    yield "javdb_cover", self._adult_fetch_cover(cover_url)
 
             winner = None
             for tag, crop_bytes in _candidates():
@@ -759,7 +768,7 @@ class AdultCoverMixin:
             tag, crop_bytes, poster_bytes, source, build_detail, \
                 faces = winner
             backdrop_bytes = crop_bytes
-            if tag == "javdb_cover":
+            if tag in ("javdb_cover", "metatube_cover"):
                 cover_bytes = crop_bytes
             if source == "nocrop":
                 # The last candidate abstained too: ship its
@@ -776,7 +785,7 @@ class AdultCoverMixin:
             # A jacket-ratio cover keeps the legacy panel crop and
             # the mosaic preview rescue untouched.
             reuse_horizontal = False
-            if tag == "javdb_cover" and source not in (
+            if tag in ("javdb_cover", "metatube_cover") and source not in (
                     "prop", "original", "asis") and build_detail:
                 size = build_detail.get("source_size") or [0, 0]
                 ratio = size[0] / size[1] if size[1] else 0

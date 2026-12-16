@@ -489,6 +489,30 @@ class AdultScrapeMixin:
             return False
         return True
 
+    def _adult_metatube_only_mode(self):
+        """仅用 MetaTube 源：显式开关 + 有效服务器地址。
+
+        返回 False 时维持原来的多源优先级；返回 True 时所有外部
+        刮削入口只允许访问 MetaTube（封面/头像只消费 MetaTube
+        返回的图片 URL 或本地缓存），不再碰其他站点。
+        """
+        return bool(getattr(self, "_adult_metatube_only_enabled", False)) \
+            and self._adult_metatube_enabled()
+
+    def _adult_scrape_schedule(self):
+        """Return (interval_seconds, batch_limit) for the scrape pass.
+
+        Plain JavDB / TPDB keeps the historical 15-minute, 3-title
+        cadence. Once MetaTube is configured the pass wakes sooner;
+        explicit MetaTube-only mode skips all primary-source pacing
+        and uses the pass's full 20-title batch on every 2-minute tick.
+        """
+        if self._adult_metatube_only_mode():
+            return 60.0, 20
+        if self._adult_metatube_enabled():
+            return 120.0, 10
+        return 900.0, 3
+
     def _adult_metatube_client(self):
         """Cached client keyed by the normalised URL and token."""
         raw = str(getattr(self, "_adult_metatube_url", "") or "").strip()
@@ -519,6 +543,8 @@ class AdultScrapeMixin:
         try:
             outcome = client.lookup(code)
         except MetatubeAuthError:
+            if self._adult_metatube_only_mode():
+                raise
             logger.warning(
                 "浣熊 MetaTube 令牌被拒绝，聚合源按未启用处理"
                 "（请检查设置页的 MetaTube 令牌）")
@@ -536,7 +562,8 @@ class AdultScrapeMixin:
         try:
             meta = self._adult_metatube_lookup(code)
         except MetatubeError as exc:
-            if not self._adult_scrape_configured():
+            if not self._adult_scrape_configured() \
+                    or self._adult_metatube_only_mode():
                 raise
             logger.warning(
                 f"浣熊 MetaTube 暂不可用，已跳过该备用源 {code}: "
@@ -772,9 +799,14 @@ class AdultScrapeMixin:
           JavDB error is preserved as unresolved;
         - domestic titles consult MetaTube after a definite
           Javrate miss, before the local fallback.
+        - with the explicit MetaTube-only switch on, every category
+          goes straight to MetaTube and the other sources are not
+          contacted at all; a MetaTube error propagates as unresolved.
         A non-JavDB hit is a formal scrape result and is marked
         ``_source`` so the apply step can say so in its audit
         line; the mark is popped before anything is stored."""
+        if self._adult_metatube_only_mode():
+            return self._adult_metatube_step(name, code)
         if self._adult_category(name, code) == "domestic":
             try:
                 jr_meta = self._adult_javrate(code)
@@ -944,6 +976,8 @@ class AdultScrapeMixin:
         raises: a javtxt failure must not sink an otherwise good
         JavDB scrape — the caller schedules a plot retry instead.
         """
+        if self._adult_metatube_only_mode():
+            return "skip", None
         if not self._adult_pool():
             return "unavailable", None
         self._adult_api_gate()
@@ -1435,6 +1469,7 @@ class AdultScrapeMixin:
             return "blocked"
         entry = self._state.get("adult_done", {}).get(name) or {}
         code = entry.get("code")
+        only_mt = self._adult_metatube_only_mode()
         # Screening summary (v2 rule #15, reduced form): ONE
         # audit line per apply — route, code, and the
         # extraction rule that produced the code — so a
@@ -1462,6 +1497,10 @@ class AdultScrapeMixin:
                 f"降为低置信不查库")
             return "skip"
         if not code:
+            if only_mt:
+                # 仅 MetaTube 按番号刮削：无番号的欧美/创作者/残差
+                # 路线属于其他源，直接跳过，不发起任何外部查询。
+                return "skip"
             # Western releases carry no catalogue code: their
             # scrape conclusion lives on the TPDB route instead
             # (JavDB coverage there is a definite zero).
@@ -1521,10 +1560,10 @@ class AdultScrapeMixin:
         if prefetched is _PREFETCH_UNSET:
             meta = self._adult_scrape_routed(name, code)
         elif prefetched[0] == "miss":
-            result = self._adult_apply_ave(
-                name, stems_override, current_dir) \
+            result = (None if only_mt else self._adult_apply_ave(
+                name, stems_override, current_dir)) \
                 or self._adult_apply_fallback(
-                    name, stems_override, current_dir)
+                name, stems_override, current_dir)
             if result:
                 landed_dir = self._adult_rename_to_identity(
                     name, code, current_dir)
@@ -1533,10 +1572,10 @@ class AdultScrapeMixin:
         else:
             meta = prefetched[1]
         if meta is None:
-            result = self._adult_apply_ave(
-                name, stems_override, current_dir) \
+            result = (None if only_mt else self._adult_apply_ave(
+                name, stems_override, current_dir)) \
                 or self._adult_apply_fallback(
-                    name, stems_override, current_dir)
+                name, stems_override, current_dir)
             if result:
                 landed_dir = self._adult_rename_to_identity(
                     name, code, current_dir)
@@ -1555,7 +1594,7 @@ class AdultScrapeMixin:
                 f"source={meta.get('_source') or meta.get('source')} "
                 f"keys={sorted(meta)}")
             raise JavDBProtocolError()
-        if javrate_sourced or (metatube_sourced and self._adult_category(
+        if only_mt or javrate_sourced or (metatube_sourced and self._adult_category(
                 name, code) == "domestic"):
             # Javrate 的记录本身就是中文全字段；MetaTube 命中的
             # 国产条目、以及 javtxt 对国产的零覆盖，都不必白查。
@@ -1600,7 +1639,8 @@ class AdultScrapeMixin:
             try:
                 meta["poster_source"] = self._adult_place_cover_images(
                     self._adult_cover_stems(lib_dir, stems), meta["cover"],
-                    code=code, previews=meta.get("previews"), name=name)
+                    code=code, previews=meta.get("previews"), name=name,
+                    metatube_only=only_mt)
                 poster_done = True
             except Exception as exc:
                 if not metatube_sourced:
@@ -1653,7 +1693,7 @@ class AdultScrapeMixin:
                            "metatube_id", "metatube_providers",
                            "previews")}
         entry["meta_written_at"] = time.time()
-        if meta.get("plot") and meta.get("title_zh"):
+        if only_mt or (meta.get("plot") and meta.get("title_zh")):
             entry.pop("plot_retry", None)
         elif jt_status in ("miss", "error", "ok"):
             # JavDB 元数据已落地、中文补齐未完整（简介或中文标题
@@ -1676,6 +1716,8 @@ class AdultScrapeMixin:
         """One JavDB actor search, result shared by both pickers
         （审计 发现2）. Returns the raw actors list, or None when
         the search could not run or failed."""
+        if self._adult_metatube_only_mode():
+            return None
         if not actor:
             return None
         client = self._adult_direct_client()
@@ -1706,6 +1748,8 @@ class AdultScrapeMixin:
         titles, hit-sorted, via the current rotation account's
         actor search + filmography. Any failure returns an
         empty list. actors 传入时复用已有搜索结果，不再重搜。"""
+        if self._adult_metatube_only_mode():
+            return []
         if not actor:
             return []
         client = self._adult_direct_client()
@@ -1747,6 +1791,8 @@ class AdultScrapeMixin:
         """
         if not self._side_effects_allowed():
             return "blocked"
+        if self._adult_metatube_only_mode():
+            return None
         entry = self._state.get("adult_done", {}).get(name) or {}
         code = entry.get("code")
         if not code:
@@ -1817,6 +1863,7 @@ class AdultScrapeMixin:
         """
         if not self._side_effects_allowed():
             return "blocked"
+        only_mt = self._adult_metatube_only_mode()
         entry = self._state.get("adult_done", {}).get(name) or {}
         code = entry.get("code")
         if not code:
@@ -1855,7 +1902,7 @@ class AdultScrapeMixin:
             pooled = self._adult_pool_avatar(actor) if actor else None
             url = None
             actors = None
-            if actor and not pooled:
+            if actor and not pooled and not only_mt:
                 # 一次演员搜索喂两个 picker（审计 发现2）：头像
                 # URL 与借封面的代表作列表此前各搜一遍，白白翻倍
                 # 消耗被限速/封停过的账号请求配额。搜索失败时
@@ -1865,7 +1912,7 @@ class AdultScrapeMixin:
                     url = self._adult_actor_avatar_url(actor, actors=actors)
             if url:
                 fb["actor_avatars"] = {actor: url}
-            if actor and self._adult_fallback_cover_poster(
+            if actor and not only_mt and self._adult_fallback_cover_poster(
                     actor, code, lib_dir,
                     self._adult_cover_stems(lib_dir, stems),
                     actors=actors):
@@ -2107,6 +2154,10 @@ class AdultScrapeMixin:
         """
         if not self._side_effects_allowed():
             return "blocked"
+        if self._adult_metatube_only_mode():
+            entry = self._state.get("adult_done", {}).get(name) or {}
+            entry.pop("plot_retry", None)
+            return "skip"
         entry = self._state.get("adult_done", {}).get(name) or {}
         plan_identity = None
         if prefetched is _PREFETCH_UNSET:
@@ -2284,6 +2335,10 @@ class AdultScrapeMixin:
         """
         if not self._side_effects_allowed():
             return "blocked"
+        if self._adult_metatube_only_mode():
+            entry = self._state.get("adult_done", {}).get(name) or {}
+            entry.pop("plot_retry", None)
+            return "skip"
         entry = self._state.get("adult_done", {}).get(name) or {}
         code = entry.get("code")
         stored = entry.get("meta")
@@ -2429,6 +2484,7 @@ class AdultScrapeMixin:
     def _adult_scrape_pass(self, limit=3):
         if self._adult_scrape_busy or not self._adult_ready or not self._side_effects_allowed():
             return
+        only_mt = self._adult_metatube_only_mode()
         # Gate on the same predicate the organize flow uses
         # (review 主-3): backfill — missing-meta rescans, fallback
         # rechecks and plot retries — lives in this pass. A
@@ -2451,7 +2507,7 @@ class AdultScrapeMixin:
             now = time.time()
             if self._adult_scrape_configured() and now < float(
                     self._state.get("adult_scrape_global_retry_at", 0) or 0) \
-                    and not self._adult_metatube_enabled():
+                    and not self._adult_metatube_enabled() and not only_mt:
                 return
             def _job_eligible(entry_name, entry):
                 # Code-bearing entries ride the JavDB route;
@@ -2461,6 +2517,9 @@ class AdultScrapeMixin:
                 # their signature shape alone; the residue —
                 # Japanese-leaning unknowns no route claims —
                 # rides JavDB when it is configured.
+                if only_mt:
+                    # 仅 MetaTube 按番号刮削；其他路线不进入任务表。
+                    return bool(entry.get("code"))
                 if entry.get("code"):
                     return True
                 if self._adult_tpdb_enabled() and \
@@ -2482,7 +2541,7 @@ class AdultScrapeMixin:
                      if _job_eligible(name, entry) and entry.get("meta_fallback")
                      and now >= float(entry.get("fallback_retry_at", 0) or 0)]
             jobs += [(name, True) for name, entry in done.items()
-                     if entry.get("code") and entry.get("meta")
+                     if not only_mt and entry.get("code") and entry.get("meta")
                      and (not (entry.get("meta") or {}).get("plot")
                           or not (entry.get("meta") or {}).get("title_zh"))
                      and entry.get("plot_retry")
@@ -2519,12 +2578,12 @@ class AdultScrapeMixin:
                 # cooldown) only closes JavDB. When MetaTube is
                 # configured, its jobs keep running and skip JavDB
                 # until the pause expires.
-                javdb_mode = self._adult_scrape_configured() and \
+                javdb_mode = not only_mt and self._adult_scrape_configured() and \
                     time.time() >= float(self._state.get(
                         "adult_scrape_global_retry_at", 0) or 0)
-                user = None if (is_domestic or is_creator or not javdb_mode) \
+                user = None if (only_mt or is_domestic or is_creator or not javdb_mode) \
                     else self._adult_peek_user()
-                if user is None and not is_domestic \
+                if not only_mt and user is None and not is_domestic \
                         and not is_creator and not (
                         self._adult_tpdb_enabled()
                         and self._adult_category(

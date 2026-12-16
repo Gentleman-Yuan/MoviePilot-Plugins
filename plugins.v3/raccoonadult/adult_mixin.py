@@ -248,7 +248,8 @@ class AdultMixin:
         None) on a definite miss, ("deferred", reason) when the
         lookup could not run or errored — unresolved is never a
         miss, and the caller leaves the entry un-landed."""
-        javdb_mode = self._adult_scrape_configured()
+        javdb_mode = self._adult_scrape_configured() \
+            and not getattr(self, "_adult_metatube_only_mode", lambda: False)()
         if javdb_mode and time.time() < float(
                 self._state.get("adult_scrape_global_retry_at", 0) or 0):
             return "deferred", "JavDB 限流冷却中，暂不入库"
@@ -293,6 +294,7 @@ class AdultMixin:
         本方法内不再走源目录；没给（独立调用）才自己扫一遍。"""
         if not self._side_effects_allowed():
             return "blocked", "安全状态下不执行整理", None, 0, None, []
+        only_mt = getattr(self, "_adult_metatube_only_mode", lambda: False)()
         dl_root = self._adult_download_root
         lib_root = self._adult_library_root
         if not self._validated_pair("成人", dl_root, lib_root):
@@ -353,7 +355,8 @@ class AdultMixin:
         # 刮削未配置（没填账号密码）时不设闸。
         resolved = None
         western_identity = None
-        if code and self._adult_category(name, code) == "domestic" \
+        if code and not only_mt \
+                and self._adult_category(name, code) == "domestic" \
                 and self._adult_javrate_available():
             # 国产直查 Javrate（feng 2026-12-03 品类直查口径）：
             # 不查 JavDB（对国产近乎零收录，还白耗轮巡账号的
@@ -399,7 +402,7 @@ class AdultMixin:
         # 步，落盘步按同一身份落盘（它内部重走原站层只是复核，
         # 结论标题若与计划身份不同，以计划身份落盘、待日后重
         # 刮再对齐，绝不让资源与视频分家）。
-        if not code and resolved is None \
+        if not code and not only_mt and resolved is None \
                 and self._adult_tpdb_enabled() \
                 and self._adult_category(name, None) == "western":
             try:
@@ -433,7 +436,7 @@ class AdultMixin:
                     return ("failed",
                             f"成人目标目录不安全：{exc}",
                             code, 0, None, [])
-        if not code and resolved is None \
+        if not code and not only_mt and resolved is None \
                 and self._adult_creator_for(name) is not None \
                 and self._adult_javrate_available():
             # 创作者路线闸门（RT16）：签名形条目此前没有闸门，
@@ -462,7 +465,7 @@ class AdultMixin:
                         code, 0, None, [])
             resolved = ("meta", payload)
         residue_stamp = None
-        if not code and resolved is None \
+        if not code and not only_mt and resolved is None \
                 and self._adult_scrape_configured() \
                 and self._adult_creator_for(name) is None:
             token = residue_search_token(name)
@@ -596,7 +599,8 @@ class AdultMixin:
                 # 败被吞掉的净效果一致：落盘步照常重试完整管线。
                 poster_source = self._adult_place_cover_images(
                     stems, resolved[1]["cover"], code=code,
-                    previews=resolved[1].get("previews"), name=name)
+                    previews=resolved[1].get("previews"), name=name,
+                    metatube_only=only_mt)
                 # 预置成功：给刮削结论打上封面已备标记，同一轮
                 # 的落盘步据此跳过第二次封面拉取与海报管线
                 # （审查 P1-1）；预置失败走不到这里，落盘步

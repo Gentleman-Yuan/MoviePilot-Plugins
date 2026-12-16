@@ -62,7 +62,7 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     plugin_name = "浣熊成人刮削"
     plugin_desc = "成人内容自动刮削入库，支持飞牛、Emby"
     plugin_icon = "raccoonadult.png"
-    plugin_version = "0.1.4.3"
+    plugin_version = "0.1.4.4"
     plugin_author = "feng & Muse"
     author_url = ""
     plugin_config_prefix = "raccoonadult_"
@@ -85,6 +85,7 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     _adult_tpdb_token = ""
     _adult_metatube_url = ""
     _adult_metatube_token = ""
+    _adult_metatube_only_enabled = False
     _adult_extra_domestic_prefixes = frozenset()
     _adult_extra_amateur_prefixes = frozenset()
     _adult_clients = None
@@ -390,6 +391,11 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
                         "浣熊 MetaTube 服务器地址格式无效，聚合源已关闭")
             self._adult_metatube_token = str(
                 config.get("adult_metatube_token") or "").strip()
+            # 仅用 MetaTube 源：显式开关，且必须有有效服务器地址。
+            # 开关只影响聚合源的启用状态在 _adult_metatube_only_mode
+            # 里统一判定；地址留空/无效时自动退回普通路由。
+            self._adult_metatube_only_enabled = bool(
+                config.get("adult_metatube_only", False))
             # JavDB token（2026-12-12 起，JavDB 登录改验证码后
             # 自动登录曾断，2026-12-13 起恢复走验证码服务自动
             # 登录）。这栏放的是当前在用的 token：人贴进去的
@@ -741,6 +747,9 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
                 or self._adult_metatube_enabled()),
             "javdb_configured": bool(self._adult_scrape_configured()),
             "metatube_configured": bool(self._adult_metatube_enabled()),
+            "metatube_only": bool(self._adult_metatube_only_mode()),
+            "scrape_interval": self._adult_scrape_schedule()[0],
+            "scrape_batch": self._adult_scrape_schedule()[1],
             "counts": {
                 "adult_links": len(state.get("adult_links", {})),
                 "adult_done": len(state.get("adult_done", {})),
@@ -848,8 +857,9 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
                 if _now - float(self._state.get("adult_last_detect", 0)) >= 900:
                     self._start_background(self._adult_detect)
                 self._adult_execute_pendings()
-                if _now - float(self._state.get("adult_last_scrape", 0)) >= 900:
-                    self._start_background(self._adult_scrape_pass)
+                _scrape_interval, _scrape_limit = self._adult_scrape_schedule()
+                if _now - float(self._state.get("adult_last_scrape", 0)) >= _scrape_interval:
+                    self._start_background(self._adult_scrape_pass, _scrape_limit)
         except Exception as e:
             logger.error(f"浣熊 巡检异常: {e}", exc_info=True)
         finally:

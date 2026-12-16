@@ -309,7 +309,8 @@ class UIMixin:
         _adult_cols = [
             col([sw("adult_enabled", "成人整理")], md=3),
             col([sw("adult_run_once", "立即整理一次")], md=3),
-            col([], md=6),
+            col([sw("adult_metatube_only",
+                    "仅用 MetaTube 刮削（不查其他源）")], md=6),
             col([tf("adult_javdb_user", "JavDB 账号")], md=6),
             col([tf("adult_javdb_password", "JavDB 密码",
                     type_="password")], md=6),
@@ -318,15 +319,15 @@ class UIMixin:
                     type_="password")], md=6),
             col([tf("adult_tpdb_token", "ThePornDB 令牌（备用源，可选）",
                     type_="text")], md=6),
+            col([tf("adult_javdb_token", "JavDB 令牌",
+                    type_="text",
+                    placeholder="当前在用的令牌：自己贴进去的会显示，插件用账号密码登录拿到的也会自动写进来；留空则用账号密码自动登录")], md=6),
             col([tf("adult_metatube_url",
                     "MetaTube 服务器地址（可选聚合源，留空关闭）",
                     placeholder="http://host:8080 或 http://host:8080/v1")], md=6),
             col([tf("adult_metatube_token",
                     "MetaTube 令牌（服务端设了 TOKEN 才填）",
                     type_="password")], md=6),
-            col([tf("adult_javdb_token", "JavDB 令牌",
-                    type_="text",
-                    placeholder="当前在用的令牌：自己贴进去的会显示，插件用账号密码登录拿到的也会自动写进来；留空则用账号密码自动登录")], md=6),
             col([tf("adult_domestic_prefixes", "国产前缀补充（逗号分隔，可选）",
                     placeholder="内置 MD、MDX、MDS、MK；新国产厂牌的前缀写这里")], md=6),
             col([tf("adult_amateur_prefixes", "素人前缀补充（逗号分隔，可选）",
@@ -386,6 +387,10 @@ class UIMixin:
                   "不要填 /v1/movies/search）；服务端设了 TOKEN 才需要填令牌。"
                   "地址留空即关闭。JavDB 明确没收录时，会再查 MetaTube 聚合的"
                   "多个源，最后才查 ThePornDB。\n"
+                  "勾选「仅用 MetaTube 刮削」后，只请求 MetaTube："
+                  "不查 JavDB、Javrate、ThePornDB、javtxt 或 DMM/AVE 等其他源；"
+                  "MetaTube 明确没收录时写本地兜底，出错则保留待重试。"
+                  "此模式需要填写有效的 MetaTube 地址，且会提高刮削轮询频率。\n"
                   "国产和素人的前缀补充只影响分类。"
                   "遇到新厂牌，把前缀填进对应一栏，多个用逗号分隔。"
                   "不用填正则。"),
@@ -401,6 +406,7 @@ class UIMixin:
             "adult_javdb_user": "", "adult_javdb_password": "",
             "adult_javdb_token": "",
             "adult_tpdb_token": "",
+            "adult_metatube_only": False,
             "adult_metatube_url": "", "adult_metatube_token": "",
             "adult_domestic_prefixes": "", "adult_amateur_prefixes": "",
         }
