@@ -108,12 +108,12 @@ class PlaceMetatubeCoverTest(TempDirCase):
         fetch.assert_called_once_with(
             "https://pics.dmm.co.jp/digital/video/abc.jpg", requester)
         # Both stems get poster + jacket; later stems are hard links.
-        # Under Emby the first stem's Feiniu-named jacket is renamed away
-        # below, so it is checked through the aliases instead.
+        # Under Emby every stem's Feiniu-named jacket is renamed to its
+        # same-name fanart alias, so it is checked through the aliases below.
         for stem in (stem1, stem2):
             with open(stem + "-poster.jpg", "rb") as fh:
                 self.assertEqual(fh.read(), poster)
-        with open(stem2 + ".jpg", "rb") as fh:
+        with open(stem2 + "-fanart.jpg", "rb") as fh:
             self.assertEqual(fh.read(), cover)
         self.assertEqual(os.stat(stem1 + "-poster.jpg").st_ino,
                          os.stat(stem2 + "-poster.jpg").st_ino)
@@ -129,7 +129,9 @@ class PlaceMetatubeCoverTest(TempDirCase):
             with open(path, "rb") as fh:
                 self.assertEqual(fh.read(), cover)
         self.assertFalse(os.path.lexists(stem1 + ".jpg"))
-        self.assertTrue(os.path.lexists(stem2 + ".jpg"))
+        self.assertFalse(os.path.lexists(stem2 + ".jpg"))
+        self.assertEqual(os.stat(stem2 + "-fanart.jpg").st_ino,
+                         os.stat(stem1 + "-fanart.jpg").st_ino)
 
     def test_feiniu_keeps_stem_names_and_cleans_legacy_folder_jpg(self):
         lib_dir = self.make_lib()

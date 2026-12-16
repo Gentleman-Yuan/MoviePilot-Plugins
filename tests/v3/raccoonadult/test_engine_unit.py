@@ -120,7 +120,7 @@ class EngineCase(unittest.TestCase):
     def test_status_explains_disabled_binding_and_missing_url(self):
         self.config["bindings"][0]["enabled"] = False
         status = self.engine(FakeClient([FOUND])).status()
-        self.assertEqual(status["version"], "0.2.21")
+        self.assertEqual(status["version"], "0.2.22")
         self.assertFalse(status["configured"])
         self.assertEqual(status["bindings"], [])
         self.assertIn("尚未配置有效的下载目录与媒体库绑定", status["problems"])
@@ -175,6 +175,26 @@ class EngineCase(unittest.TestCase):
         self.assertEqual(rels["SSIS-001-CD1.chs.srt"], "SSIS-001 S01E01.chs.srt")
         self.assertEqual(rels["SSIS-001-CD2.ass"], "SSIS-001 S01E02.ass")
         self.assertEqual(rels["notes.txt"], "notes.txt")
+        # NFO is generated in the library; an old download-side NFO must not
+        # be hard-linked into the destination.
+        self.assertNotIn("info.nfo", rels)
+
+    def test_stale_download_nfo_does_not_block_delivery(self):
+        folder = self.download("SSIS-001", "movie.mp4")
+        (folder / "SSIS-001.nfo").write_text("old download nfo", encoding="utf-8")
+        lib = self.root / "library" / "SSIS-001"
+        lib.mkdir(parents=True)
+        (lib / "SSIS-001.nfo").write_text("old library nfo", encoding="utf-8")
+        engine = self.engine(FakeClient([FOUND]))
+        with patch.object(artwork, "place_metatube_cover", return_value=None), \
+             patch.object(artwork, "extract_frame_poster", return_value=None), \
+             patch.object(artwork, "actor_thumbs", return_value={}):
+            run = engine.run_once()
+        self.assertEqual(run["done"], 1)
+        self.assertEqual(run["failed"], 0)
+        text = (lib / "SSIS-001.nfo").read_text(encoding="utf-8")
+        self.assertIn("示例作品", text)
+        self.assertNotIn("old library nfo", text)
 
     def test_end_to_end_hardlink_nfo_and_skip_done(self):
         folder = self.download("SSIS-001", "movie.mp4", "movie.chs.srt", "cover.jpg")

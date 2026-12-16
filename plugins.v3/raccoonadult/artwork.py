@@ -291,23 +291,34 @@ def _write_new_image(target, payload, root):
     return True
 
 
-def _alias_emby_images(lib_dir, stem, root, profile):
-    """Expose the first stem's artwork under Emby's names (hard links)."""
+def _alias_emby_images(lib_dir, stem, root, profile, *, folder_aliases=True):
+    """Expose one stem's artwork under Emby's names (hard links).
+
+    Emby matches a movie's backdrop to ``<stem>-fanart.jpg``.  Multi-video
+    works are separate Movie entries in an Emby movie library, so every stem
+    needs its own fanart alias, not only the first one.  Folder-level aliases
+    are created from the first stem only.
+    """
     if _profile(profile) != _EMBY:
         return
     stem_base = os.path.basename(str(stem).rstrip("/\\"))
     poster = os.path.join(lib_dir, stem_base + "-poster.jpg")
     jacket = os.path.join(lib_dir, stem_base + ".jpg")
     fanart = os.path.join(lib_dir, stem_base + "-fanart.jpg")
-    if os.path.lexists(poster):
+    folder_backdrop = os.path.join(lib_dir, "backdrop.jpg")
+    if folder_aliases and os.path.lexists(poster):
         for alias in ("poster.jpg", "folder.jpg"):
             _link_verified(poster, os.path.join(lib_dir, alias), root)
     if os.path.lexists(jacket):
-        _link_verified(jacket, os.path.join(lib_dir, "backdrop.jpg"), root)
         _link_verified(jacket, fanart, root)
+        if folder_aliases:
+            _link_verified(jacket, folder_backdrop, root)
         # Emby prefers Feiniu's same-name jacket in the Primary slot.
         _validate(jacket, root)
         os.unlink(jacket)
+    elif (folder_aliases and os.path.lexists(fanart)
+          and not os.path.lexists(folder_backdrop)):
+        _link_verified(fanart, folder_backdrop, root)
 
 
 def _cleanup_feiniu_folder(lib_dir, root, profile):
@@ -458,7 +469,9 @@ def place_metatube_cover(requester, lib_dir, stems, root, profile="feiniu",
             else:
                 _link_verified(first[suffix], target, root, replace=False)
 
-    _alias_emby_images(lib_dir, stems[0], root, profile)
+    for index, stem in enumerate(stems):
+        _alias_emby_images(lib_dir, stem, root, profile,
+                           folder_aliases=(index == 0))
     _cleanup_feiniu_folder(lib_dir, root, profile)
     return source
 
@@ -648,7 +661,9 @@ def extract_frame_poster(source_video, lib_dir, stems, root, profile="feiniu",
         for stem in stems:
             _write_new_image(stem + "-poster.jpg", poster, root)
             _write_new_image(stem + ".jpg", fanart, root)
-        _alias_emby_images(lib_dir, stems[0], root, profile)
+        for index, stem in enumerate(stems):
+            _alias_emby_images(lib_dir, stem, root, profile,
+                               folder_aliases=(index == 0))
         _cleanup_feiniu_folder(lib_dir, root, profile)
         return {"face": has_face}
     except Exception as exc:

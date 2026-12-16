@@ -289,6 +289,11 @@ def plan_destination(binding: Binding, entry: DownloadEntry, code: str) -> Desti
         rel = src_rel(source)
         folder = os.path.dirname(rel)
         ext = os.path.splitext(source)[1]
+        # NFO is plugin-managed metadata, never a source sidecar. Hard-linking
+        # an old download-side NFO would collide with an existing library NFO
+        # and abort delivery before artwork and the fresh NFO are written.
+        if ext.lower() == ".nfo":
+            continue
         if source in new_stems:
             new_name = new_stems[source] + ext
         else:
@@ -310,6 +315,8 @@ def plan_destination(binding: Binding, entry: DownloadEntry, code: str) -> Desti
 
     taken = set()
     for source in sorted(entry.files, key=lambda p: src_rel(p).replace(os.sep, "/")):
+        if source not in dest_rels:
+            continue
         candidate = dest_rels[source]
         if candidate in taken:
             candidate = src_rel(source)
@@ -328,7 +335,7 @@ class ScrapeEngine:
                  sleeper: Callable[[float], None] = time.sleep,
                  tool_runner: Optional[Callable[..., Any]] = None,
                  client_factory: Optional[Callable[..., Any]] = None,
-                 version: str = "0.2.21") -> None:
+                 version: str = "0.2.22") -> None:
         self.config = normalize_config(config, directories)
         self.version = version
         self.store = StateStore(state_path)
