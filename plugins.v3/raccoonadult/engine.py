@@ -406,7 +406,7 @@ class ScrapeEngine:
                  sleeper: Callable[[float], None] = time.sleep,
                  tool_runner: Optional[Callable[..., Any]] = None,
                  client_factory: Optional[Callable[..., Any]] = None,
-                 version: str = "0.3.0",
+                 version: str = "0.3.1",
                  javdb_factory: Optional[Callable[..., Any]] = None,
                  tpdb_factory: Optional[Callable[..., Any]] = None) -> None:
         self.config = normalize_config(config, directories)

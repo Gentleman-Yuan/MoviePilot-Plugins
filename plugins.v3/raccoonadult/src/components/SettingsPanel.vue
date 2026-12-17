@@ -85,6 +85,8 @@ const loading = ref(false)
 const saving = ref(false)
 const checking = ref(false)
 const metatubeDialog = ref(false)
+const javdbDialog = ref(false)
+const tpdbDialog = ref(false)
 const notice = ref('')
 const failures = ref([])
 const checkResult = ref(null)
@@ -217,6 +219,19 @@ const sourceLabels = computed(() => [
   form.metatube_enabled ? 'MetaTube' : '',
   form.tpdb_enabled ? 'ThePornDB' : '',
 ].filter(Boolean))
+const javdbCredentialCount = computed(() => [
+  form.javdb_username, form.javdb_password, form.javdb_token,
+].filter(value => String(value || '').trim()).length)
+const javdbSummary = computed(() => {
+  if (String(form.javdb_token || '').trim()) return '登录令牌已填写'
+  const hasUser = Boolean(String(form.javdb_username || '').trim())
+  const hasPassword = Boolean(String(form.javdb_password || '').trim())
+  if (hasUser && hasPassword) return '账号和密码已填写'
+  if (hasUser || hasPassword) return '账号或密码未填完整'
+  return '尚未填写登录凭据'
+})
+const tpdbSummary = computed(() => String(form.tpdb_token || '').trim()
+  ? '访问令牌已填写' : '尚未填写访问令牌')
 const summary = computed(() => {
   const sources = sourceLabels.value.length ? `刮削源 ${sourceLabels.value.join(' → ')}` : '未启用刮削源'
   return `${sources} · 已启用 ${enabledBindings.value}/${form.bindings.length} 条绑定 · 每 ${intervalText.value}巡检一次`
@@ -250,6 +265,12 @@ function onEdit() {
 }
 function openMetatubeConfig() {
   metatubeDialog.value = true
+}
+function openJavdbConfig() {
+  javdbDialog.value = true
+}
+function openTpdbConfig() {
+  tpdbDialog.value = true
 }
 function urlProblem(raw) {
   if (!raw) return '请填写 MetaTube 服务地址，例如 http://192.168.5.120:18080。'
@@ -592,73 +613,87 @@ onMounted(() => {
       <div class="ra-hint text-body-2 text-medium-emphasis">番号作品按 JavDB → MetaTube → ThePornDB 的顺序查找，未启用或未命中的源自动跳过；欧美无番号作品可由 ThePornDB 按文件名匹配。</div>
 
       <div class="ra-source-grid">
-        <v-card variant="outlined" rounded="lg" class="ra-source-card" :class="{ 'ra-source-on': form.javdb_enabled }">
-          <div class="ra-source-head">
-            <v-avatar color="primary" variant="tonal" rounded="lg" size="36">
-              <v-icon icon="mdi-database-search-outline" size="20" />
-            </v-avatar>
-            <div class="ra-source-heading">
-              <div class="ra-source-name">JavDB</div>
-              <div class="ra-source-sub">番号目录 · 评分与演员</div>
+        <div class="ra-source-column">
+          <v-card variant="outlined" rounded="lg" class="ra-source-card" :class="{ 'ra-source-on': form.javdb_enabled }">
+            <div class="ra-source-head">
+              <v-avatar color="primary" variant="tonal" rounded="lg" size="36">
+                <v-icon icon="mdi-database-search-outline" size="20" />
+              </v-avatar>
+              <div class="ra-source-heading">
+                <div class="ra-source-name">JavDB</div>
+                <div class="ra-source-sub">番号目录 · 评分与演员</div>
+              </div>
+              <v-spacer />
+              <v-switch
+                v-model="form.javdb_enabled"
+                color="primary"
+                inset
+                hide-details
+                label="启用"
+                class="ra-source-switch"
+                @update:model-value="onEdit"
+              />
             </div>
-            <v-spacer />
-            <v-switch
-              v-model="form.javdb_enabled"
-              color="primary"
-              inset
-              hide-details
-              label="启用"
-              class="ra-source-switch"
-              @update:model-value="onEdit"
-            />
-          </div>
-          <div v-if="form.javdb_enabled" class="ra-source-body">
-            <v-text-field
-              v-model="form.javdb_username"
-              label="账号（可选）"
-              variant="outlined"
-              color="primary"
-              prepend-inner-icon="mdi-account-outline"
-              autocomplete="off"
-              spellcheck="false"
-              hide-details
-              class="mb-3"
-              @update:model-value="onEdit"
-            />
-            <v-text-field
-              v-model="form.javdb_password"
-              label="密码（可选）"
-              variant="outlined"
-              color="primary"
-              prepend-inner-icon="mdi-lock-outline"
-              :type="reveal.javdb_password ? 'text' : 'password'"
-              :append-inner-icon="reveal.javdb_password ? 'mdi-eye-off-outline' : 'mdi-eye-outline'"
-              autocomplete="new-password"
-              spellcheck="false"
-              hide-details
-              class="mb-3"
-              @click:append-inner="reveal.javdb_password = !reveal.javdb_password"
-              @update:model-value="onEdit"
-            />
-            <v-text-field
-              v-model="form.javdb_token"
-              label="登录令牌（可选）"
-              variant="outlined"
-              color="primary"
-              prepend-inner-icon="mdi-key-outline"
-              :type="reveal.javdb_token ? 'text' : 'password'"
-              :append-inner-icon="reveal.javdb_token ? 'mdi-eye-off-outline' : 'mdi-eye-outline'"
-              autocomplete="new-password"
-              spellcheck="false"
-              hide-details
-              hint="令牌优先直接使用；未填写令牌时用账号密码登录。"
-              persistent-hint
-              @click:append-inner="reveal.javdb_token = !reveal.javdb_token"
-              @update:model-value="onEdit"
-            />
-          </div>
-          <div v-else class="ra-source-off">当前关闭，不参与番号查找。</div>
-        </v-card>
+            <div class="ra-source-body">
+              <div class="ra-source-url">
+                <v-icon size="16" icon="mdi-account-key-outline" />
+                <span>{{ javdbSummary }}</span>
+              </div>
+              <v-btn
+                color="primary"
+                variant="tonal"
+                prepend-icon="mdi-tune-variant"
+                block
+                class="mt-3"
+                @click="openJavdbConfig"
+              >
+                配置 JavDB
+                <v-chip v-if="javdbCredentialCount" size="x-small" class="ms-2" color="primary">{{ javdbCredentialCount }} 项</v-chip>
+              </v-btn>
+              <div class="ra-source-note text-caption text-medium-emphasis">账号、密码与登录令牌在弹窗中配置，不在主设置页平铺。</div>
+            </div>
+          </v-card>
+
+          <v-card variant="outlined" rounded="lg" class="ra-source-card" :class="{ 'ra-source-on': form.tpdb_enabled }">
+            <div class="ra-source-head">
+              <v-avatar color="primary" variant="tonal" rounded="lg" size="36">
+                <v-icon icon="mdi-filmstrip-box-multiple" size="20" />
+              </v-avatar>
+              <div class="ra-source-heading">
+                <div class="ra-source-name">ThePornDB</div>
+                <div class="ra-source-sub">外部资料库 · 欧美场景与 JAV 补充</div>
+              </div>
+              <v-spacer />
+              <v-switch
+                v-model="form.tpdb_enabled"
+                color="primary"
+                inset
+                hide-details
+                label="启用"
+                class="ra-source-switch"
+                @update:model-value="onEdit"
+              />
+            </div>
+            <div class="ra-source-body">
+              <div class="ra-source-url">
+                <v-icon size="16" icon="mdi-key-outline" />
+                <span>{{ tpdbSummary }}</span>
+              </div>
+              <v-btn
+                color="primary"
+                variant="tonal"
+                prepend-icon="mdi-tune-variant"
+                block
+                class="mt-3"
+                @click="openTpdbConfig"
+              >
+                配置 ThePornDB
+                <v-chip v-if="form.tpdb_token && String(form.tpdb_token).trim()" size="x-small" class="ms-2" color="primary">1 项</v-chip>
+              </v-btn>
+              <div class="ra-source-note text-caption text-medium-emphasis">访问令牌在弹窗中配置，不在主设置页平铺。</div>
+            </div>
+          </v-card>
+        </div>
 
         <v-card variant="outlined" rounded="lg" class="ra-source-card" :class="{ 'ra-source-on': form.metatube_enabled }">
           <div class="ra-source-head">
@@ -698,47 +733,6 @@ onMounted(() => {
             </v-btn>
             <div class="ra-source-note text-caption text-medium-emphasis">服务地址、评分、徽章、模板、翻译、提供方过滤与名称替换均在弹窗中配置。</div>
           </div>
-        </v-card>
-
-        <v-card variant="outlined" rounded="lg" class="ra-source-card ra-source-wide" :class="{ 'ra-source-on': form.tpdb_enabled }">
-          <div class="ra-source-head">
-            <v-avatar color="primary" variant="tonal" rounded="lg" size="36">
-              <v-icon icon="mdi-filmstrip-box-multiple" size="20" />
-            </v-avatar>
-            <div class="ra-source-heading">
-              <div class="ra-source-name">ThePornDB</div>
-              <div class="ra-source-sub">外部资料库 · 欧美场景与 JAV 补充</div>
-            </div>
-            <v-spacer />
-            <v-switch
-              v-model="form.tpdb_enabled"
-              color="primary"
-              inset
-              hide-details
-              label="启用"
-              class="ra-source-switch"
-              @update:model-value="onEdit"
-            />
-          </div>
-          <div v-if="form.tpdb_enabled" class="ra-source-body">
-            <v-text-field
-              v-model="form.tpdb_token"
-              label="ThePornDB 访问令牌"
-              variant="outlined"
-              color="primary"
-              prepend-inner-icon="mdi-key-outline"
-              :type="reveal.tpdb ? 'text' : 'password'"
-              :append-inner-icon="reveal.tpdb ? 'mdi-eye-off-outline' : 'mdi-eye-outline'"
-              autocomplete="new-password"
-              spellcheck="false"
-              hide-details
-              hint="用于番号补充查找，以及欧美无番号作品按文件名查找场景。"
-              persistent-hint
-              @click:append-inner="reveal.tpdb = !reveal.tpdb"
-              @update:model-value="onEdit"
-            />
-          </div>
-          <div v-else class="ra-source-off">当前关闭，不参与匹配与回退。</div>
         </v-card>
       </div>
 
@@ -1224,6 +1218,125 @@ onMounted(() => {
         </v-card-actions>
       </v-card>
     </v-dialog>
+
+    <v-dialog v-model="javdbDialog" max-width="720" scrollable>
+      <v-card rounded="xl" class="ra-modal-card">
+        <v-card-title class="ra-modal-head">
+          <v-avatar color="primary" variant="tonal" rounded="lg" size="40">
+            <v-icon icon="mdi-database-search-outline" size="22" />
+          </v-avatar>
+          <div class="ra-modal-heading">
+            <div class="ra-modal-title">JavDB 配置</div>
+            <div class="ra-modal-sub text-caption text-medium-emphasis">在弹窗内修改后点击“完成”，再保存设置页。登录令牌优先；没有令牌时使用账号和密码登录。</div>
+          </div>
+          <v-spacer />
+          <v-btn icon variant="text" aria-label="关闭 JavDB 配置" @click="javdbDialog = false">
+            <v-icon icon="mdi-close" />
+          </v-btn>
+        </v-card-title>
+        <v-divider />
+        <v-card-text class="ra-modal-body">
+          <div class="ra-dialog-section">
+            <div class="ra-dialog-title"><v-icon color="primary" size="20" icon="mdi-account-key-outline" /><span>登录凭据</span></div>
+            <v-alert v-if="!form.javdb_enabled" type="info" variant="tonal" density="compact" class="mb-4">JavDB 当前关闭。可以先填写凭据，回到设置页打开开关后再保存。</v-alert>
+            <div class="ra-stack-field ra-stack-field-tight">
+              <v-text-field
+                v-model="form.javdb_username"
+                label="账号（可选）"
+                variant="outlined"
+                color="primary"
+                prepend-inner-icon="mdi-account-outline"
+                autocomplete="off"
+                spellcheck="false"
+                hide-details
+                @update:model-value="onEdit"
+              />
+              <v-text-field
+                v-model="form.javdb_password"
+                label="密码（可选）"
+                variant="outlined"
+                color="primary"
+                prepend-inner-icon="mdi-lock-outline"
+                :type="reveal.javdb_password ? 'text' : 'password'"
+                :append-inner-icon="reveal.javdb_password ? 'mdi-eye-off-outline' : 'mdi-eye-outline'"
+                autocomplete="new-password"
+                spellcheck="false"
+                hide-details
+                @click:append-inner="reveal.javdb_password = !reveal.javdb_password"
+                @update:model-value="onEdit"
+              />
+              <v-text-field
+                v-model="form.javdb_token"
+                label="登录令牌（可选）"
+                variant="outlined"
+                color="primary"
+                prepend-inner-icon="mdi-key-outline"
+                :type="reveal.javdb_token ? 'text' : 'password'"
+                :append-inner-icon="reveal.javdb_token ? 'mdi-eye-off-outline' : 'mdi-eye-outline'"
+                autocomplete="new-password"
+                spellcheck="false"
+                hide-details
+                @click:append-inner="reveal.javdb_token = !reveal.javdb_token"
+                @update:model-value="onEdit"
+              />
+            </div>
+            <div class="ra-source-note text-caption text-medium-emphasis">填写登录令牌后优先直接使用；未填写令牌时使用账号和密码登录。</div>
+          </div>
+        </v-card-text>
+        <v-divider />
+        <v-card-actions class="ra-modal-actions">
+          <span class="text-caption text-medium-emphasis">修改后请点击“完成”，再点击设置页底部的“保存设置”。</span>
+          <v-spacer />
+          <v-btn color="primary" variant="tonal" prepend-icon="mdi-check" @click="javdbDialog = false">完成</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+
+    <v-dialog v-model="tpdbDialog" max-width="640" scrollable>
+      <v-card rounded="xl" class="ra-modal-card">
+        <v-card-title class="ra-modal-head">
+          <v-avatar color="primary" variant="tonal" rounded="lg" size="40">
+            <v-icon icon="mdi-filmstrip-box-multiple" size="22" />
+          </v-avatar>
+          <div class="ra-modal-heading">
+            <div class="ra-modal-title">ThePornDB 配置</div>
+            <div class="ra-modal-sub text-caption text-medium-emphasis">在弹窗内修改后点击“完成”，再保存设置页。</div>
+          </div>
+          <v-spacer />
+          <v-btn icon variant="text" aria-label="关闭 ThePornDB 配置" @click="tpdbDialog = false">
+            <v-icon icon="mdi-close" />
+          </v-btn>
+        </v-card-title>
+        <v-divider />
+        <v-card-text class="ra-modal-body">
+          <div class="ra-dialog-section">
+            <div class="ra-dialog-title"><v-icon color="primary" size="20" icon="mdi-key-outline" /><span>访问令牌</span></div>
+            <v-alert v-if="!form.tpdb_enabled" type="info" variant="tonal" density="compact" class="mb-4">ThePornDB 当前关闭。可以先填写令牌，回到设置页打开开关后再保存。</v-alert>
+            <v-text-field
+              v-model="form.tpdb_token"
+              label="ThePornDB 访问令牌"
+              variant="outlined"
+              color="primary"
+              prepend-inner-icon="mdi-key-outline"
+              :type="reveal.tpdb ? 'text' : 'password'"
+              :append-inner-icon="reveal.tpdb ? 'mdi-eye-off-outline' : 'mdi-eye-outline'"
+              autocomplete="new-password"
+              spellcheck="false"
+              hide-details
+              @click:append-inner="reveal.tpdb = !reveal.tpdb"
+              @update:model-value="onEdit"
+            />
+            <div class="ra-source-note text-caption text-medium-emphasis">用于番号补充查找，以及欧美无番号作品按文件名查找场景。</div>
+          </div>
+        </v-card-text>
+        <v-divider />
+        <v-card-actions class="ra-modal-actions">
+          <span class="text-caption text-medium-emphasis">修改后请点击“完成”，再点击设置页底部的“保存设置”。</span>
+          <v-spacer />
+          <v-btn color="primary" variant="tonal" prepend-icon="mdi-check" @click="tpdbDialog = false">完成</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
   </div>
 </template>
 
@@ -1238,6 +1351,7 @@ onMounted(() => {
 .ra-hint { line-height: 20px; margin-bottom: 14px; }
 .ra-hint-tight { margin-bottom: 0; }
 .ra-source-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-bottom: 24px; align-items: start; }
+.ra-source-column { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .ra-source-card { padding: 14px; border-color: rgba(128, 128, 128, .28); }
 .ra-source-on { border-color: rgba(25, 118, 210, .55); }
 .ra-source-wide { grid-column: 1 / -1; }
@@ -1262,6 +1376,7 @@ onMounted(() => {
 .ra-feature-desc { line-height: 18px; margin-top: 2px; }
 .ra-feature-row :deep(.v-switch) { flex: 0 0 auto; margin: 0; }
 .ra-stack-field { display: flex; flex-direction: column; gap: 16px; margin-bottom: 24px; }
+.ra-stack-field-tight { margin-bottom: 0; }
 .ra-field-row { margin: 12px 0 0; }
 .ra-binding-row { padding: 16px; }
 .ra-bind-title { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 500; margin-bottom: 12px; }

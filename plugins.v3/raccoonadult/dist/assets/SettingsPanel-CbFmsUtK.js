@@ -10,92 +10,86 @@ const _hoisted_3 = { class: "ra-subtitle text-caption text-medium-emphasis" };
 const _hoisted_4 = { class: "ps-5 mt-1" };
 const _hoisted_5 = { class: "ra-section-title" };
 const _hoisted_6 = { class: "ra-source-grid" };
-const _hoisted_7 = { class: "ra-source-head" };
-const _hoisted_8 = {
-  key: 0,
-  class: "ra-source-body"
-};
-const _hoisted_9 = {
-  key: 1,
-  class: "ra-source-off"
-};
-const _hoisted_10 = { class: "ra-source-head" };
-const _hoisted_11 = { class: "ra-source-body" };
-const _hoisted_12 = { class: "ra-source-url" };
-const _hoisted_13 = { class: "ra-source-head" };
-const _hoisted_14 = {
-  key: 0,
-  class: "ra-source-body"
-};
-const _hoisted_15 = {
-  key: 1,
-  class: "ra-source-off"
-};
-const _hoisted_16 = { class: "ra-section-title" };
-const _hoisted_17 = { class: "ra-actions-row" };
-const _hoisted_18 = { class: "ra-bind-title" };
-const _hoisted_19 = { class: "ra-bind-fields" };
-const _hoisted_20 = { class: "ra-bind-foot" };
-const _hoisted_21 = { class: "ra-two-col" };
-const _hoisted_22 = { class: "ra-foot" };
-const _hoisted_23 = { class: "ra-summary text-body-2 text-medium-emphasis" };
-const _hoisted_24 = { class: "ra-dialog-section" };
-const _hoisted_25 = { class: "ra-dialog-title" };
-const _hoisted_26 = { class: "ra-two-col" };
-const _hoisted_27 = { class: "ra-dialog-section" };
-const _hoisted_28 = { class: "ra-dialog-title" };
-const _hoisted_29 = { class: "ra-feature-grid" };
-const _hoisted_30 = { class: "ra-feature-row" };
+const _hoisted_7 = { class: "ra-source-column" };
+const _hoisted_8 = { class: "ra-source-head" };
+const _hoisted_9 = { class: "ra-source-body" };
+const _hoisted_10 = { class: "ra-source-url" };
+const _hoisted_11 = { class: "ra-source-head" };
+const _hoisted_12 = { class: "ra-source-body" };
+const _hoisted_13 = { class: "ra-source-url" };
+const _hoisted_14 = { class: "ra-source-head" };
+const _hoisted_15 = { class: "ra-source-body" };
+const _hoisted_16 = { class: "ra-source-url" };
+const _hoisted_17 = { class: "ra-section-title" };
+const _hoisted_18 = { class: "ra-actions-row" };
+const _hoisted_19 = { class: "ra-bind-title" };
+const _hoisted_20 = { class: "ra-bind-fields" };
+const _hoisted_21 = { class: "ra-bind-foot" };
+const _hoisted_22 = { class: "ra-two-col" };
+const _hoisted_23 = { class: "ra-foot" };
+const _hoisted_24 = { class: "ra-summary text-body-2 text-medium-emphasis" };
+const _hoisted_25 = { class: "ra-dialog-section" };
+const _hoisted_26 = { class: "ra-dialog-title" };
+const _hoisted_27 = { class: "ra-two-col" };
+const _hoisted_28 = { class: "ra-dialog-section" };
+const _hoisted_29 = { class: "ra-dialog-title" };
+const _hoisted_30 = { class: "ra-feature-grid" };
 const _hoisted_31 = { class: "ra-feature-row" };
 const _hoisted_32 = { class: "ra-feature-row" };
 const _hoisted_33 = { class: "ra-feature-row" };
 const _hoisted_34 = { class: "ra-feature-row" };
-const _hoisted_35 = { class: "ra-dialog-section" };
-const _hoisted_36 = { class: "ra-dialog-title" };
-const _hoisted_37 = { class: "ra-feature-grid ra-feature-single" };
-const _hoisted_38 = { class: "ra-feature-row" };
-const _hoisted_39 = {
+const _hoisted_35 = { class: "ra-feature-row" };
+const _hoisted_36 = { class: "ra-dialog-section" };
+const _hoisted_37 = { class: "ra-dialog-title" };
+const _hoisted_38 = { class: "ra-feature-grid ra-feature-single" };
+const _hoisted_39 = { class: "ra-feature-row" };
+const _hoisted_40 = {
   key: 0,
   class: "ra-stack-field"
 };
-const _hoisted_40 = { class: "ra-two-col ra-two-col-tight" };
-const _hoisted_41 = { class: "ra-dialog-section" };
-const _hoisted_42 = { class: "ra-dialog-title" };
-const _hoisted_43 = { class: "ra-feature-grid ra-feature-single" };
-const _hoisted_44 = { class: "ra-feature-row" };
-const _hoisted_45 = { class: "ra-dialog-section" };
-const _hoisted_46 = { class: "ra-dialog-title" };
-const _hoisted_47 = { class: "ra-feature-grid ra-feature-single" };
-const _hoisted_48 = { class: "ra-feature-row" };
-const _hoisted_49 = { class: "ra-stack-field" };
-const _hoisted_50 = { class: "ra-dialog-section" };
-const _hoisted_51 = { class: "ra-dialog-title" };
-const _hoisted_52 = { class: "ra-two-col ra-two-col-tight" };
-const _hoisted_53 = { class: "ra-hint text-caption text-medium-emphasis ra-hint-tight" };
-const _hoisted_54 = {
+const _hoisted_41 = { class: "ra-two-col ra-two-col-tight" };
+const _hoisted_42 = { class: "ra-dialog-section" };
+const _hoisted_43 = { class: "ra-dialog-title" };
+const _hoisted_44 = { class: "ra-feature-grid ra-feature-single" };
+const _hoisted_45 = { class: "ra-feature-row" };
+const _hoisted_46 = { class: "ra-dialog-section" };
+const _hoisted_47 = { class: "ra-dialog-title" };
+const _hoisted_48 = { class: "ra-feature-grid ra-feature-single" };
+const _hoisted_49 = { class: "ra-feature-row" };
+const _hoisted_50 = { class: "ra-stack-field" };
+const _hoisted_51 = { class: "ra-dialog-section" };
+const _hoisted_52 = { class: "ra-dialog-title" };
+const _hoisted_53 = { class: "ra-two-col ra-two-col-tight" };
+const _hoisted_54 = { class: "ra-hint text-caption text-medium-emphasis ra-hint-tight" };
+const _hoisted_55 = {
   key: 0,
   class: "ra-two-col ra-two-col-tight ra-field-row"
 };
-const _hoisted_55 = {
+const _hoisted_56 = {
   key: 1,
   class: "ra-two-col ra-two-col-tight ra-field-row"
 };
-const _hoisted_56 = {
+const _hoisted_57 = {
   key: 2,
   class: "ra-two-col ra-two-col-tight ra-field-row"
 };
-const _hoisted_57 = {
+const _hoisted_58 = {
   key: 3,
   class: "ra-three-col ra-field-row"
 };
-const _hoisted_58 = { class: "ra-dialog-section" };
-const _hoisted_59 = { class: "ra-dialog-title" };
-const _hoisted_60 = { class: "ra-feature-grid ra-feature-single" };
-const _hoisted_61 = { class: "ra-feature-row" };
-const _hoisted_62 = { class: "ra-feature-grid ra-feature-single" };
-const _hoisted_63 = { class: "ra-feature-row" };
-const _hoisted_64 = { class: "ra-feature-grid ra-feature-single" };
-const _hoisted_65 = { class: "ra-feature-row" };
+const _hoisted_59 = { class: "ra-dialog-section" };
+const _hoisted_60 = { class: "ra-dialog-title" };
+const _hoisted_61 = { class: "ra-feature-grid ra-feature-single" };
+const _hoisted_62 = { class: "ra-feature-row" };
+const _hoisted_63 = { class: "ra-feature-grid ra-feature-single" };
+const _hoisted_64 = { class: "ra-feature-row" };
+const _hoisted_65 = { class: "ra-feature-grid ra-feature-single" };
+const _hoisted_66 = { class: "ra-feature-row" };
+const _hoisted_67 = { class: "ra-dialog-section" };
+const _hoisted_68 = { class: "ra-dialog-title" };
+const _hoisted_69 = { class: "ra-stack-field ra-stack-field-tight" };
+const _hoisted_70 = { class: "ra-dialog-section" };
+const _hoisted_71 = { class: "ra-dialog-title" };
 
 const {computed,nextTick,onMounted,reactive,ref} = await importShared('vue');
 
@@ -191,6 +185,8 @@ const loading = ref(false);
 const saving = ref(false);
 const checking = ref(false);
 const metatubeDialog = ref(false);
+const javdbDialog = ref(false);
+const tpdbDialog = ref(false);
 const notice = ref('');
 const failures = ref([]);
 const checkResult = ref(null);
@@ -323,6 +319,19 @@ const sourceLabels = computed(() => [
   form.metatube_enabled ? 'MetaTube' : '',
   form.tpdb_enabled ? 'ThePornDB' : '',
 ].filter(Boolean));
+const javdbCredentialCount = computed(() => [
+  form.javdb_username, form.javdb_password, form.javdb_token,
+].filter(value => String(value || '').trim()).length);
+const javdbSummary = computed(() => {
+  if (String(form.javdb_token || '').trim()) return '登录令牌已填写'
+  const hasUser = Boolean(String(form.javdb_username || '').trim());
+  const hasPassword = Boolean(String(form.javdb_password || '').trim());
+  if (hasUser && hasPassword) return '账号和密码已填写'
+  if (hasUser || hasPassword) return '账号或密码未填完整'
+  return '尚未填写登录凭据'
+});
+const tpdbSummary = computed(() => String(form.tpdb_token || '').trim()
+  ? '访问令牌已填写' : '尚未填写访问令牌');
 const summary = computed(() => {
   const sources = sourceLabels.value.length ? `刮削源 ${sourceLabels.value.join(' → ')}` : '未启用刮削源';
   return `${sources} · 已启用 ${enabledBindings.value}/${form.bindings.length} 条绑定 · 每 ${intervalText.value}巡检一次`
@@ -356,6 +365,12 @@ function onEdit() {
 }
 function openMetatubeConfig() {
   metatubeDialog.value = true;
+}
+function openJavdbConfig() {
+  javdbDialog.value = true;
+}
+function openTpdbConfig() {
+  tpdbDialog.value = true;
 }
 function urlProblem(raw) {
   if (!raw) return '请填写 MetaTube 服务地址，例如 http://192.168.5.120:18080。'
@@ -662,11 +677,11 @@ return (_ctx, _cache) => {
   const _component_v_spacer = _resolveComponent("v-spacer");
   const _component_v_switch = _resolveComponent("v-switch");
   const _component_v_alert = _resolveComponent("v-alert");
-  const _component_v_text_field = _resolveComponent("v-text-field");
-  const _component_v_card = _resolveComponent("v-card");
   const _component_v_chip = _resolveComponent("v-chip");
   const _component_v_btn = _resolveComponent("v-btn");
+  const _component_v_card = _resolveComponent("v-card");
   const _component_v_select = _resolveComponent("v-select");
+  const _component_v_text_field = _resolveComponent("v-text-field");
   const _component_v_sheet = _resolveComponent("v-sheet");
   const _component_v_card_title = _resolveComponent("v-card-title");
   const _component_v_divider = _resolveComponent("v-divider");
@@ -710,7 +725,7 @@ return (_ctx, _cache) => {
             _: 1
           }),
           _createElementVNode("div", _hoisted_2, [
-            _cache[52] || (_cache[52] = _createElementVNode("div", { class: "ra-title" }, "浣熊成人刮削", -1)),
+            _cache[58] || (_cache[58] = _createElementVNode("div", { class: "ra-title" }, "浣熊成人刮削", -1)),
             _createElementVNode("div", _hoisted_3, "JavDB / MetaTube / ThePornDB 多源聚合 · v" + _toDisplayString(version.value), 1)
           ]),
           _createVNode(_component_v_spacer),
@@ -750,7 +765,7 @@ return (_ctx, _cache) => {
               class: "mb-4"
             }, {
               default: _withCtx(() => [
-                _cache[53] || (_cache[53] = _createElementVNode("div", { class: "font-weight-medium" }, "请先处理以下问题", -1)),
+                _cache[59] || (_cache[59] = _createElementVNode("div", { class: "font-weight-medium" }, "请先处理以下问题", -1)),
                 _createElementVNode("ul", _hoisted_4, [
                   (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(failures.value, (item, i) => {
                     return (_openBlock(), _createElementBlock("li", { key: i }, _toDisplayString(item), 1))
@@ -766,115 +781,175 @@ return (_ctx, _cache) => {
             size: "20",
             icon: "mdi-database-cog-outline"
           }),
-          _cache[54] || (_cache[54] = _createElementVNode("span", null, "刮削源", -1))
+          _cache[60] || (_cache[60] = _createElementVNode("span", null, "刮削源", -1))
         ]),
-        _cache[69] || (_cache[69] = _createElementVNode("div", { class: "ra-hint text-body-2 text-medium-emphasis" }, "番号作品按 JavDB → MetaTube → ThePornDB 的顺序查找，未启用或未命中的源自动跳过；欧美无番号作品可由 ThePornDB 按文件名匹配。", -1)),
+        _cache[80] || (_cache[80] = _createElementVNode("div", { class: "ra-hint text-body-2 text-medium-emphasis" }, "番号作品按 JavDB → MetaTube → ThePornDB 的顺序查找，未启用或未命中的源自动跳过；欧美无番号作品可由 ThePornDB 按文件名匹配。", -1)),
         _createElementVNode("div", _hoisted_6, [
-          _createVNode(_component_v_card, {
-            variant: "outlined",
-            rounded: "lg",
-            class: _normalizeClass(["ra-source-card", { 'ra-source-on': form.javdb_enabled }])
-          }, {
-            default: _withCtx(() => [
-              _createElementVNode("div", _hoisted_7, [
-                _createVNode(_component_v_avatar, {
-                  color: "primary",
-                  variant: "tonal",
-                  rounded: "lg",
-                  size: "36"
-                }, {
-                  default: _withCtx(() => [
+          _createElementVNode("div", _hoisted_7, [
+            _createVNode(_component_v_card, {
+              variant: "outlined",
+              rounded: "lg",
+              class: _normalizeClass(["ra-source-card", { 'ra-source-on': form.javdb_enabled }])
+            }, {
+              default: _withCtx(() => [
+                _createElementVNode("div", _hoisted_8, [
+                  _createVNode(_component_v_avatar, {
+                    color: "primary",
+                    variant: "tonal",
+                    rounded: "lg",
+                    size: "36"
+                  }, {
+                    default: _withCtx(() => [
+                      _createVNode(_component_v_icon, {
+                        icon: "mdi-database-search-outline",
+                        size: "20"
+                      })
+                    ]),
+                    _: 1
+                  }),
+                  _cache[61] || (_cache[61] = _createElementVNode("div", { class: "ra-source-heading" }, [
+                    _createElementVNode("div", { class: "ra-source-name" }, "JavDB"),
+                    _createElementVNode("div", { class: "ra-source-sub" }, "番号目录 · 评分与演员")
+                  ], -1)),
+                  _createVNode(_component_v_spacer),
+                  _createVNode(_component_v_switch, {
+                    modelValue: form.javdb_enabled,
+                    "onUpdate:modelValue": [
+                      _cache[2] || (_cache[2] = $event => ((form.javdb_enabled) = $event)),
+                      onEdit
+                    ],
+                    color: "primary",
+                    inset: "",
+                    "hide-details": "",
+                    label: "启用",
+                    class: "ra-source-switch"
+                  }, null, 8, ["modelValue"])
+                ]),
+                _createElementVNode("div", _hoisted_9, [
+                  _createElementVNode("div", _hoisted_10, [
                     _createVNode(_component_v_icon, {
-                      icon: "mdi-database-search-outline",
-                      size: "20"
-                    })
+                      size: "16",
+                      icon: "mdi-account-key-outline"
+                    }),
+                    _createElementVNode("span", null, _toDisplayString(javdbSummary.value), 1)
                   ]),
-                  _: 1
-                }),
-                _cache[55] || (_cache[55] = _createElementVNode("div", { class: "ra-source-heading" }, [
-                  _createElementVNode("div", { class: "ra-source-name" }, "JavDB"),
-                  _createElementVNode("div", { class: "ra-source-sub" }, "番号目录 · 评分与演员")
-                ], -1)),
-                _createVNode(_component_v_spacer),
-                _createVNode(_component_v_switch, {
-                  modelValue: form.javdb_enabled,
-                  "onUpdate:modelValue": [
-                    _cache[2] || (_cache[2] = $event => ((form.javdb_enabled) = $event)),
-                    onEdit
-                  ],
-                  color: "primary",
-                  inset: "",
-                  "hide-details": "",
-                  label: "启用",
-                  class: "ra-source-switch"
-                }, null, 8, ["modelValue"])
+                  _createVNode(_component_v_btn, {
+                    color: "primary",
+                    variant: "tonal",
+                    "prepend-icon": "mdi-tune-variant",
+                    block: "",
+                    class: "mt-3",
+                    onClick: openJavdbConfig
+                  }, {
+                    default: _withCtx(() => [
+                      _cache[62] || (_cache[62] = _createTextVNode(" 配置 JavDB ", -1)),
+                      (javdbCredentialCount.value)
+                        ? (_openBlock(), _createBlock(_component_v_chip, {
+                            key: 0,
+                            size: "x-small",
+                            class: "ms-2",
+                            color: "primary"
+                          }, {
+                            default: _withCtx(() => [
+                              _createTextVNode(_toDisplayString(javdbCredentialCount.value) + " 项", 1)
+                            ]),
+                            _: 1
+                          }))
+                        : _createCommentVNode("", true)
+                    ]),
+                    _: 1
+                  }),
+                  _cache[63] || (_cache[63] = _createElementVNode("div", { class: "ra-source-note text-caption text-medium-emphasis" }, "账号、密码与登录令牌在弹窗中配置，不在主设置页平铺。", -1))
+                ])
               ]),
-              (form.javdb_enabled)
-                ? (_openBlock(), _createElementBlock("div", _hoisted_8, [
-                    _createVNode(_component_v_text_field, {
-                      modelValue: form.javdb_username,
-                      "onUpdate:modelValue": [
-                        _cache[3] || (_cache[3] = $event => ((form.javdb_username) = $event)),
-                        onEdit
-                      ],
-                      label: "账号（可选）",
-                      variant: "outlined",
-                      color: "primary",
-                      "prepend-inner-icon": "mdi-account-outline",
-                      autocomplete: "off",
-                      spellcheck: "false",
-                      "hide-details": "",
-                      class: "mb-3"
-                    }, null, 8, ["modelValue"]),
-                    _createVNode(_component_v_text_field, {
-                      modelValue: form.javdb_password,
-                      "onUpdate:modelValue": [
-                        _cache[4] || (_cache[4] = $event => ((form.javdb_password) = $event)),
-                        onEdit
-                      ],
-                      label: "密码（可选）",
-                      variant: "outlined",
-                      color: "primary",
-                      "prepend-inner-icon": "mdi-lock-outline",
-                      type: reveal.javdb_password ? 'text' : 'password',
-                      "append-inner-icon": reveal.javdb_password ? 'mdi-eye-off-outline' : 'mdi-eye-outline',
-                      autocomplete: "new-password",
-                      spellcheck: "false",
-                      "hide-details": "",
-                      class: "mb-3",
-                      "onClick:appendInner": _cache[5] || (_cache[5] = $event => (reveal.javdb_password = !reveal.javdb_password))
-                    }, null, 8, ["modelValue", "type", "append-inner-icon"]),
-                    _createVNode(_component_v_text_field, {
-                      modelValue: form.javdb_token,
-                      "onUpdate:modelValue": [
-                        _cache[6] || (_cache[6] = $event => ((form.javdb_token) = $event)),
-                        onEdit
-                      ],
-                      label: "登录令牌（可选）",
-                      variant: "outlined",
-                      color: "primary",
-                      "prepend-inner-icon": "mdi-key-outline",
-                      type: reveal.javdb_token ? 'text' : 'password',
-                      "append-inner-icon": reveal.javdb_token ? 'mdi-eye-off-outline' : 'mdi-eye-outline',
-                      autocomplete: "new-password",
-                      spellcheck: "false",
-                      "hide-details": "",
-                      hint: "令牌优先直接使用；未填写令牌时用账号密码登录。",
-                      "persistent-hint": "",
-                      "onClick:appendInner": _cache[7] || (_cache[7] = $event => (reveal.javdb_token = !reveal.javdb_token))
-                    }, null, 8, ["modelValue", "type", "append-inner-icon"])
-                  ]))
-                : (_openBlock(), _createElementBlock("div", _hoisted_9, "当前关闭，不参与番号查找。"))
-            ]),
-            _: 1
-          }, 8, ["class"]),
+              _: 1
+            }, 8, ["class"]),
+            _createVNode(_component_v_card, {
+              variant: "outlined",
+              rounded: "lg",
+              class: _normalizeClass(["ra-source-card", { 'ra-source-on': form.tpdb_enabled }])
+            }, {
+              default: _withCtx(() => [
+                _createElementVNode("div", _hoisted_11, [
+                  _createVNode(_component_v_avatar, {
+                    color: "primary",
+                    variant: "tonal",
+                    rounded: "lg",
+                    size: "36"
+                  }, {
+                    default: _withCtx(() => [
+                      _createVNode(_component_v_icon, {
+                        icon: "mdi-filmstrip-box-multiple",
+                        size: "20"
+                      })
+                    ]),
+                    _: 1
+                  }),
+                  _cache[64] || (_cache[64] = _createElementVNode("div", { class: "ra-source-heading" }, [
+                    _createElementVNode("div", { class: "ra-source-name" }, "ThePornDB"),
+                    _createElementVNode("div", { class: "ra-source-sub" }, "外部资料库 · 欧美场景与 JAV 补充")
+                  ], -1)),
+                  _createVNode(_component_v_spacer),
+                  _createVNode(_component_v_switch, {
+                    modelValue: form.tpdb_enabled,
+                    "onUpdate:modelValue": [
+                      _cache[3] || (_cache[3] = $event => ((form.tpdb_enabled) = $event)),
+                      onEdit
+                    ],
+                    color: "primary",
+                    inset: "",
+                    "hide-details": "",
+                    label: "启用",
+                    class: "ra-source-switch"
+                  }, null, 8, ["modelValue"])
+                ]),
+                _createElementVNode("div", _hoisted_12, [
+                  _createElementVNode("div", _hoisted_13, [
+                    _createVNode(_component_v_icon, {
+                      size: "16",
+                      icon: "mdi-key-outline"
+                    }),
+                    _createElementVNode("span", null, _toDisplayString(tpdbSummary.value), 1)
+                  ]),
+                  _createVNode(_component_v_btn, {
+                    color: "primary",
+                    variant: "tonal",
+                    "prepend-icon": "mdi-tune-variant",
+                    block: "",
+                    class: "mt-3",
+                    onClick: openTpdbConfig
+                  }, {
+                    default: _withCtx(() => [
+                      _cache[66] || (_cache[66] = _createTextVNode(" 配置 ThePornDB ", -1)),
+                      (form.tpdb_token && String(form.tpdb_token).trim())
+                        ? (_openBlock(), _createBlock(_component_v_chip, {
+                            key: 0,
+                            size: "x-small",
+                            class: "ms-2",
+                            color: "primary"
+                          }, {
+                            default: _withCtx(() => [...(_cache[65] || (_cache[65] = [
+                              _createTextVNode("1 项", -1)
+                            ]))]),
+                            _: 1
+                          }))
+                        : _createCommentVNode("", true)
+                    ]),
+                    _: 1
+                  }),
+                  _cache[67] || (_cache[67] = _createElementVNode("div", { class: "ra-source-note text-caption text-medium-emphasis" }, "访问令牌在弹窗中配置，不在主设置页平铺。", -1))
+                ])
+              ]),
+              _: 1
+            }, 8, ["class"])
+          ]),
           _createVNode(_component_v_card, {
             variant: "outlined",
             rounded: "lg",
             class: _normalizeClass(["ra-source-card", { 'ra-source-on': form.metatube_enabled }])
           }, {
             default: _withCtx(() => [
-              _createElementVNode("div", _hoisted_10, [
+              _createElementVNode("div", _hoisted_14, [
                 _createVNode(_component_v_avatar, {
                   color: "primary",
                   variant: "tonal",
@@ -889,7 +964,7 @@ return (_ctx, _cache) => {
                   ]),
                   _: 1
                 }),
-                _cache[56] || (_cache[56] = _createElementVNode("div", { class: "ra-source-heading" }, [
+                _cache[68] || (_cache[68] = _createElementVNode("div", { class: "ra-source-heading" }, [
                   _createElementVNode("div", { class: "ra-source-name" }, "MetaTube"),
                   _createElementVNode("div", { class: "ra-source-sub" }, "聚合资料 · 精确番号匹配")
                 ], -1)),
@@ -897,7 +972,7 @@ return (_ctx, _cache) => {
                 _createVNode(_component_v_switch, {
                   modelValue: form.metatube_enabled,
                   "onUpdate:modelValue": [
-                    _cache[8] || (_cache[8] = $event => ((form.metatube_enabled) = $event)),
+                    _cache[4] || (_cache[4] = $event => ((form.metatube_enabled) = $event)),
                     onEdit
                   ],
                   color: "primary",
@@ -907,8 +982,8 @@ return (_ctx, _cache) => {
                   class: "ra-source-switch"
                 }, null, 8, ["modelValue"])
               ]),
-              _createElementVNode("div", _hoisted_11, [
-                _createElementVNode("div", _hoisted_12, [
+              _createElementVNode("div", _hoisted_15, [
+                _createElementVNode("div", _hoisted_16, [
                   _createVNode(_component_v_icon, {
                     size: "16",
                     icon: "mdi-server-network"
@@ -924,7 +999,7 @@ return (_ctx, _cache) => {
                   onClick: openMetatubeConfig
                 }, {
                   default: _withCtx(() => [
-                    _cache[57] || (_cache[57] = _createTextVNode(" 配置 MetaTube 功能 ", -1)),
+                    _cache[69] || (_cache[69] = _createTextVNode(" 配置 MetaTube 功能 ", -1)),
                     (activeFeatureCount.value)
                       ? (_openBlock(), _createBlock(_component_v_chip, {
                           key: 0,
@@ -941,92 +1016,27 @@ return (_ctx, _cache) => {
                   ]),
                   _: 1
                 }),
-                _cache[58] || (_cache[58] = _createElementVNode("div", { class: "ra-source-note text-caption text-medium-emphasis" }, "服务地址、评分、徽章、模板、翻译、提供方过滤与名称替换均在弹窗中配置。", -1))
+                _cache[70] || (_cache[70] = _createElementVNode("div", { class: "ra-source-note text-caption text-medium-emphasis" }, "服务地址、评分、徽章、模板、翻译、提供方过滤与名称替换均在弹窗中配置。", -1))
               ])
-            ]),
-            _: 1
-          }, 8, ["class"]),
-          _createVNode(_component_v_card, {
-            variant: "outlined",
-            rounded: "lg",
-            class: _normalizeClass(["ra-source-card ra-source-wide", { 'ra-source-on': form.tpdb_enabled }])
-          }, {
-            default: _withCtx(() => [
-              _createElementVNode("div", _hoisted_13, [
-                _createVNode(_component_v_avatar, {
-                  color: "primary",
-                  variant: "tonal",
-                  rounded: "lg",
-                  size: "36"
-                }, {
-                  default: _withCtx(() => [
-                    _createVNode(_component_v_icon, {
-                      icon: "mdi-filmstrip-box-multiple",
-                      size: "20"
-                    })
-                  ]),
-                  _: 1
-                }),
-                _cache[59] || (_cache[59] = _createElementVNode("div", { class: "ra-source-heading" }, [
-                  _createElementVNode("div", { class: "ra-source-name" }, "ThePornDB"),
-                  _createElementVNode("div", { class: "ra-source-sub" }, "外部资料库 · 欧美场景与 JAV 补充")
-                ], -1)),
-                _createVNode(_component_v_spacer),
-                _createVNode(_component_v_switch, {
-                  modelValue: form.tpdb_enabled,
-                  "onUpdate:modelValue": [
-                    _cache[9] || (_cache[9] = $event => ((form.tpdb_enabled) = $event)),
-                    onEdit
-                  ],
-                  color: "primary",
-                  inset: "",
-                  "hide-details": "",
-                  label: "启用",
-                  class: "ra-source-switch"
-                }, null, 8, ["modelValue"])
-              ]),
-              (form.tpdb_enabled)
-                ? (_openBlock(), _createElementBlock("div", _hoisted_14, [
-                    _createVNode(_component_v_text_field, {
-                      modelValue: form.tpdb_token,
-                      "onUpdate:modelValue": [
-                        _cache[10] || (_cache[10] = $event => ((form.tpdb_token) = $event)),
-                        onEdit
-                      ],
-                      label: "ThePornDB 访问令牌",
-                      variant: "outlined",
-                      color: "primary",
-                      "prepend-inner-icon": "mdi-key-outline",
-                      type: reveal.tpdb ? 'text' : 'password',
-                      "append-inner-icon": reveal.tpdb ? 'mdi-eye-off-outline' : 'mdi-eye-outline',
-                      autocomplete: "new-password",
-                      spellcheck: "false",
-                      "hide-details": "",
-                      hint: "用于番号补充查找，以及欧美无番号作品按文件名查找场景。",
-                      "persistent-hint": "",
-                      "onClick:appendInner": _cache[11] || (_cache[11] = $event => (reveal.tpdb = !reveal.tpdb))
-                    }, null, 8, ["modelValue", "type", "append-inner-icon"])
-                  ]))
-                : (_openBlock(), _createElementBlock("div", _hoisted_15, "当前关闭，不参与匹配与回退。"))
             ]),
             _: 1
           }, 8, ["class"])
         ]),
-        _createElementVNode("div", _hoisted_16, [
+        _createElementVNode("div", _hoisted_17, [
           _createVNode(_component_v_icon, {
             color: "primary",
             size: "20",
             icon: "mdi-folder-link-outline"
           }),
-          _cache[60] || (_cache[60] = _createElementVNode("span", null, "目录绑定", -1))
+          _cache[71] || (_cache[71] = _createElementVNode("span", null, "目录绑定", -1))
         ]),
-        _cache[70] || (_cache[70] = _createElementVNode("div", { class: "ra-hint text-body-2 text-medium-emphasis" }, "下载目录只读，硬链接进入媒体库；两目录不能相同或相互包含。来自 MoviePilot 的目录只读，避免两份配置漂移；手动绑定的路径可以编辑。", -1)),
+        _cache[81] || (_cache[81] = _createElementVNode("div", { class: "ra-hint text-body-2 text-medium-emphasis" }, "下载目录只读，硬链接进入媒体库；两目录不能相同或相互包含。来自 MoviePilot 的目录只读，避免两份配置漂移；手动绑定的路径可以编辑。", -1)),
         (directories.value.length)
           ? (_openBlock(), _createBlock(_component_v_select, {
               key: 3,
               modelValue: pick.value,
               "onUpdate:modelValue": [
-                _cache[12] || (_cache[12] = $event => ((pick).value = $event)),
+                _cache[5] || (_cache[5] = $event => ((pick).value = $event)),
                 onEdit
               ],
               items: directoryItems.value,
@@ -1039,7 +1049,7 @@ return (_ctx, _cache) => {
               class: "mb-3"
             }, null, 8, ["modelValue", "items"]))
           : _createCommentVNode("", true),
-        _createElementVNode("div", _hoisted_17, [
+        _createElementVNode("div", _hoisted_18, [
           (directories.value.length)
             ? (_openBlock(), _createBlock(_component_v_btn, {
                 key: 0,
@@ -1060,7 +1070,7 @@ return (_ctx, _cache) => {
             "prepend-icon": "mdi-plus",
             onClick: addBlank
           }, {
-            default: _withCtx(() => [...(_cache[61] || (_cache[61] = [
+            default: _withCtx(() => [...(_cache[72] || (_cache[72] = [
               _createTextVNode("手动添加绑定", -1)
             ]))]),
             _: 1
@@ -1073,7 +1083,7 @@ return (_ctx, _cache) => {
               variant: "tonal",
               class: "mb-4"
             }, {
-              default: _withCtx(() => [...(_cache[62] || (_cache[62] = [
+              default: _withCtx(() => [...(_cache[73] || (_cache[73] = [
                 _createTextVNode(" MoviePilot 尚未配置可用目录，可以手动添加下载目录和媒体库目录。 ", -1)
               ]))]),
               _: 1
@@ -1086,7 +1096,7 @@ return (_ctx, _cache) => {
               variant: "tonal",
               class: "mb-4"
             }, {
-              default: _withCtx(() => [...(_cache[63] || (_cache[63] = [
+              default: _withCtx(() => [...(_cache[74] || (_cache[74] = [
                 _createTextVNode(" 还没有目录绑定，可从上方选择 MoviePilot 目录或手动添加。 ", -1)
               ]))]),
               _: 1
@@ -1100,7 +1110,7 @@ return (_ctx, _cache) => {
             class: "ra-binding-row mb-5"
           }, {
             default: _withCtx(() => [
-              _createElementVNode("div", _hoisted_18, [
+              _createElementVNode("div", _hoisted_19, [
                 _createElementVNode("span", null, "绑定 " + _toDisplayString(index + 1), 1),
                 (isManagedBinding(row))
                   ? (_openBlock(), _createBlock(_component_v_chip, {
@@ -1109,7 +1119,7 @@ return (_ctx, _cache) => {
                       color: "primary",
                       variant: "tonal"
                     }, {
-                      default: _withCtx(() => [...(_cache[64] || (_cache[64] = [
+                      default: _withCtx(() => [...(_cache[75] || (_cache[75] = [
                         _createTextVNode("来自 MoviePilot", -1)
                       ]))]),
                       _: 1
@@ -1121,14 +1131,14 @@ return (_ctx, _cache) => {
                       size: "x-small",
                       variant: "tonal"
                     }, {
-                      default: _withCtx(() => [...(_cache[65] || (_cache[65] = [
+                      default: _withCtx(() => [...(_cache[76] || (_cache[76] = [
                         _createTextVNode("已停用", -1)
                       ]))]),
                       _: 1
                     }))
                   : _createCommentVNode("", true)
               ]),
-              _createElementVNode("div", _hoisted_19, [
+              _createElementVNode("div", _hoisted_20, [
                 _createVNode(_component_v_text_field, {
                   modelValue: row.name,
                   "onUpdate:modelValue": [$event => ((row.name) = $event), onEdit],
@@ -1172,7 +1182,7 @@ return (_ctx, _cache) => {
                   readonly: isManagedBinding(row)
                 }, null, 8, ["modelValue", "onUpdate:modelValue", "readonly"])
               ]),
-              _createElementVNode("div", _hoisted_20, [
+              _createElementVNode("div", _hoisted_21, [
                 _createVNode(_component_v_switch, {
                   modelValue: row.enabled,
                   "onUpdate:modelValue": [$event => ((row.enabled) = $event), onEdit],
@@ -1188,7 +1198,7 @@ return (_ctx, _cache) => {
                   "prepend-icon": "mdi-delete-outline",
                   onClick: $event => (removeBinding(index))
                 }, {
-                  default: _withCtx(() => [...(_cache[66] || (_cache[66] = [
+                  default: _withCtx(() => [...(_cache[77] || (_cache[77] = [
                     _createTextVNode("移除", -1)
                   ]))]),
                   _: 1
@@ -1217,11 +1227,11 @@ return (_ctx, _cache) => {
               _: 1
             }, 8, ["type", "title"]))
           : _createCommentVNode("", true),
-        _createElementVNode("div", _hoisted_21, [
+        _createElementVNode("div", _hoisted_22, [
           _createVNode(_component_v_text_field, {
             modelValue: form.interval,
             "onUpdate:modelValue": [
-              _cache[13] || (_cache[13] = $event => ((form.interval) = $event)),
+              _cache[6] || (_cache[6] = $event => ((form.interval) = $event)),
               onEdit
             ],
             modelModifiers: { number: true },
@@ -1237,7 +1247,7 @@ return (_ctx, _cache) => {
           _createVNode(_component_v_text_field, {
             modelValue: form.limit,
             "onUpdate:modelValue": [
-              _cache[14] || (_cache[14] = $event => ((form.limit) = $event)),
+              _cache[7] || (_cache[7] = $event => ((form.limit) = $event)),
               onEdit
             ],
             modelModifiers: { number: true },
@@ -1251,8 +1261,8 @@ return (_ctx, _cache) => {
             "hide-details": ""
           }, null, 8, ["modelValue"])
         ]),
-        _createElementVNode("div", _hoisted_22, [
-          _createElementVNode("span", _hoisted_23, _toDisplayString(loading.value ? '正在读取配置…' : summary.value), 1),
+        _createElementVNode("div", _hoisted_23, [
+          _createElementVNode("span", _hoisted_24, _toDisplayString(loading.value ? '正在读取配置…' : summary.value), 1),
           _createVNode(_component_v_spacer),
           _createVNode(_component_v_btn, {
             variant: "tonal",
@@ -1261,7 +1271,7 @@ return (_ctx, _cache) => {
             disabled: checking.value || loading.value,
             onClick: runCheck
           }, {
-            default: _withCtx(() => [...(_cache[67] || (_cache[67] = [
+            default: _withCtx(() => [...(_cache[78] || (_cache[78] = [
               _createTextVNode("检测配置", -1)
             ]))]),
             _: 1
@@ -1273,7 +1283,7 @@ return (_ctx, _cache) => {
             disabled: saving.value || loading.value,
             onClick: save
           }, {
-            default: _withCtx(() => [...(_cache[68] || (_cache[68] = [
+            default: _withCtx(() => [...(_cache[79] || (_cache[79] = [
               _createTextVNode("保存设置", -1)
             ]))]),
             _: 1
@@ -1284,7 +1294,7 @@ return (_ctx, _cache) => {
     }),
     _createVNode(_component_v_dialog, {
       modelValue: metatubeDialog.value,
-      "onUpdate:modelValue": _cache[51] || (_cache[51] = $event => ((metatubeDialog).value = $event)),
+      "onUpdate:modelValue": _cache[44] || (_cache[44] = $event => ((metatubeDialog).value = $event)),
       "max-width": "920",
       scrollable: ""
     }, {
@@ -1310,7 +1320,7 @@ return (_ctx, _cache) => {
                   ]),
                   _: 1
                 }),
-                _cache[71] || (_cache[71] = _createElementVNode("div", { class: "ra-modal-heading" }, [
+                _cache[82] || (_cache[82] = _createElementVNode("div", { class: "ra-modal-heading" }, [
                   _createElementVNode("div", { class: "ra-modal-title" }, "MetaTube 功能配置"),
                   _createElementVNode("div", { class: "ra-modal-sub text-caption text-medium-emphasis" }, "在弹窗内修改后点击“完成”，再保存设置页。自动更新由 MoviePilot 管理，本插件不重复提供。")
                 ], -1)),
@@ -1319,7 +1329,7 @@ return (_ctx, _cache) => {
                   icon: "",
                   variant: "text",
                   "aria-label": "关闭 MetaTube 配置",
-                  onClick: _cache[15] || (_cache[15] = $event => (metatubeDialog.value = false))
+                  onClick: _cache[8] || (_cache[8] = $event => (metatubeDialog.value = false))
                 }, {
                   default: _withCtx(() => [
                     _createVNode(_component_v_icon, { icon: "mdi-close" })
@@ -1332,20 +1342,20 @@ return (_ctx, _cache) => {
             _createVNode(_component_v_divider),
             _createVNode(_component_v_card_text, { class: "ra-modal-body" }, {
               default: _withCtx(() => [
-                _createElementVNode("div", _hoisted_24, [
-                  _createElementVNode("div", _hoisted_25, [
+                _createElementVNode("div", _hoisted_25, [
+                  _createElementVNode("div", _hoisted_26, [
                     _createVNode(_component_v_icon, {
                       color: "primary",
                       size: "20",
                       icon: "mdi-server-network"
                     }),
-                    _cache[72] || (_cache[72] = _createElementVNode("span", null, "连接", -1))
+                    _cache[83] || (_cache[83] = _createElementVNode("span", null, "连接", -1))
                   ]),
-                  _createElementVNode("div", _hoisted_26, [
+                  _createElementVNode("div", _hoisted_27, [
                     _createVNode(_component_v_text_field, {
                       modelValue: form.url,
                       "onUpdate:modelValue": [
-                        _cache[16] || (_cache[16] = $event => ((form.url) = $event)),
+                        _cache[9] || (_cache[9] = $event => ((form.url) = $event)),
                         onEdit
                       ],
                       label: "MetaTube 服务地址",
@@ -1360,7 +1370,7 @@ return (_ctx, _cache) => {
                     _createVNode(_component_v_text_field, {
                       modelValue: form.token,
                       "onUpdate:modelValue": [
-                        _cache[17] || (_cache[17] = $event => ((form.token) = $event)),
+                        _cache[10] || (_cache[10] = $event => ((form.token) = $event)),
                         onEdit
                       ],
                       label: "MetaTube 访问令牌",
@@ -1373,29 +1383,29 @@ return (_ctx, _cache) => {
                       "hide-details": "",
                       autocomplete: "new-password",
                       spellcheck: "false",
-                      "onClick:appendInner": _cache[18] || (_cache[18] = $event => (reveal.metatube = !reveal.metatube))
+                      "onClick:appendInner": _cache[11] || (_cache[11] = $event => (reveal.metatube = !reveal.metatube))
                     }, null, 8, ["modelValue", "type", "append-inner-icon"])
                   ])
                 ]),
-                _createElementVNode("div", _hoisted_27, [
-                  _createElementVNode("div", _hoisted_28, [
+                _createElementVNode("div", _hoisted_28, [
+                  _createElementVNode("div", _hoisted_29, [
                     _createVNode(_component_v_icon, {
                       color: "primary",
                       size: "20",
                       icon: "mdi-tune"
                     }),
-                    _cache[73] || (_cache[73] = _createElementVNode("span", null, "基础能力", -1))
+                    _cache[84] || (_cache[84] = _createElementVNode("span", null, "基础能力", -1))
                   ]),
-                  _createElementVNode("div", _hoisted_29, [
-                    _createElementVNode("div", _hoisted_30, [
-                      _cache[74] || (_cache[74] = _createElementVNode("div", { class: "ra-feature-copy" }, [
+                  _createElementVNode("div", _hoisted_30, [
+                    _createElementVNode("div", _hoisted_31, [
+                      _cache[85] || (_cache[85] = _createElementVNode("div", { class: "ra-feature-copy" }, [
                         _createElementVNode("div", { class: "ra-feature-label" }, "启用合集"),
                         _createElementVNode("div", { class: "ra-feature-desc text-caption text-medium-emphasis" }, "由系列信息写入 NFO 合集标签；原版默认关闭。")
                       ], -1)),
                       _createVNode(_component_v_switch, {
                         modelValue: form.enable_collections,
                         "onUpdate:modelValue": [
-                          _cache[19] || (_cache[19] = $event => ((form.enable_collections) = $event)),
+                          _cache[12] || (_cache[12] = $event => ((form.enable_collections) = $event)),
                           onEdit
                         ],
                         color: "primary",
@@ -1404,15 +1414,15 @@ return (_ctx, _cache) => {
                         "aria-label": "启用合集"
                       }, null, 8, ["modelValue"])
                     ]),
-                    _createElementVNode("div", _hoisted_31, [
-                      _cache[75] || (_cache[75] = _createElementVNode("div", { class: "ra-feature-copy" }, [
+                    _createElementVNode("div", _hoisted_32, [
+                      _cache[86] || (_cache[86] = _createElementVNode("div", { class: "ra-feature-copy" }, [
                         _createElementVNode("div", { class: "ra-feature-label" }, "启用导演"),
                         _createElementVNode("div", { class: "ra-feature-desc text-caption text-medium-emphasis" }, "写入导演信息到 NFO；仅使用刮削源实际提供的导演字段。")
                       ], -1)),
                       _createVNode(_component_v_switch, {
                         modelValue: form.enable_directors,
                         "onUpdate:modelValue": [
-                          _cache[20] || (_cache[20] = $event => ((form.enable_directors) = $event)),
+                          _cache[13] || (_cache[13] = $event => ((form.enable_directors) = $event)),
                           onEdit
                         ],
                         color: "primary",
@@ -1421,15 +1431,15 @@ return (_ctx, _cache) => {
                         "aria-label": "启用导演"
                       }, null, 8, ["modelValue"])
                     ]),
-                    _createElementVNode("div", _hoisted_32, [
-                      _cache[76] || (_cache[76] = _createElementVNode("div", { class: "ra-feature-copy" }, [
+                    _createElementVNode("div", _hoisted_33, [
+                      _cache[87] || (_cache[87] = _createElementVNode("div", { class: "ra-feature-copy" }, [
                         _createElementVNode("div", { class: "ra-feature-label" }, "启用评分"),
                         _createElementVNode("div", { class: "ra-feature-desc text-caption text-medium-emphasis" }, "把 MetaTube 社区评分换算为 0–10 写入 NFO，来源标记为 metatube。")
                       ], -1)),
                       _createVNode(_component_v_switch, {
                         modelValue: form.enable_ratings,
                         "onUpdate:modelValue": [
-                          _cache[21] || (_cache[21] = $event => ((form.enable_ratings) = $event)),
+                          _cache[14] || (_cache[14] = $event => ((form.enable_ratings) = $event)),
                           onEdit
                         ],
                         color: "primary",
@@ -1438,15 +1448,15 @@ return (_ctx, _cache) => {
                         "aria-label": "启用评分"
                       }, null, 8, ["modelValue"])
                     ]),
-                    _createElementVNode("div", _hoisted_33, [
-                      _cache[77] || (_cache[77] = _createElementVNode("div", { class: "ra-feature-copy" }, [
+                    _createElementVNode("div", _hoisted_34, [
+                      _cache[88] || (_cache[88] = _createElementVNode("div", { class: "ra-feature-copy" }, [
                         _createElementVNode("div", { class: "ra-feature-label" }, "启用预告片"),
                         _createElementVNode("div", { class: "ra-feature-desc text-caption text-medium-emphasis" }, "保留源提供的预告片地址并写入 NFO。")
                       ], -1)),
                       _createVNode(_component_v_switch, {
                         modelValue: form.enable_trailers,
                         "onUpdate:modelValue": [
-                          _cache[22] || (_cache[22] = $event => ((form.enable_trailers) = $event)),
+                          _cache[15] || (_cache[15] = $event => ((form.enable_trailers) = $event)),
                           onEdit
                         ],
                         color: "primary",
@@ -1455,15 +1465,15 @@ return (_ctx, _cache) => {
                         "aria-label": "启用预告片"
                       }, null, 8, ["modelValue"])
                     ]),
-                    _createElementVNode("div", _hoisted_34, [
-                      _cache[78] || (_cache[78] = _createElementVNode("div", { class: "ra-feature-copy" }, [
+                    _createElementVNode("div", _hoisted_35, [
+                      _cache[89] || (_cache[89] = _createElementVNode("div", { class: "ra-feature-copy" }, [
                         _createElementVNode("div", { class: "ra-feature-label" }, "启用真实演员名"),
                         _createElementVNode("div", { class: "ra-feature-desc text-caption text-medium-emphasis" }, "对 DUGA、FANZA、Getchu、MGS 来源，通过 AVBASE 查询并替换为真实演员名；查询失败时保留原名。")
                       ], -1)),
                       _createVNode(_component_v_switch, {
                         modelValue: form.enable_real_actor_names,
                         "onUpdate:modelValue": [
-                          _cache[23] || (_cache[23] = $event => ((form.enable_real_actor_names) = $event)),
+                          _cache[16] || (_cache[16] = $event => ((form.enable_real_actor_names) = $event)),
                           onEdit
                         ],
                         color: "primary",
@@ -1474,25 +1484,25 @@ return (_ctx, _cache) => {
                     ])
                   ])
                 ]),
-                _createElementVNode("div", _hoisted_35, [
-                  _createElementVNode("div", _hoisted_36, [
+                _createElementVNode("div", _hoisted_36, [
+                  _createElementVNode("div", _hoisted_37, [
                     _createVNode(_component_v_icon, {
                       color: "primary",
                       size: "20",
                       icon: "mdi-image-multiple-outline"
                     }),
-                    _cache[79] || (_cache[79] = _createElementVNode("span", null, "徽章与主图", -1))
+                    _cache[90] || (_cache[90] = _createElementVNode("span", null, "徽章与主图", -1))
                   ]),
-                  _createElementVNode("div", _hoisted_37, [
-                    _createElementVNode("div", _hoisted_38, [
-                      _cache[80] || (_cache[80] = _createElementVNode("div", { class: "ra-feature-copy" }, [
+                  _createElementVNode("div", _hoisted_38, [
+                    _createElementVNode("div", _hoisted_39, [
+                      _cache[91] || (_cache[91] = _createElementVNode("div", { class: "ra-feature-copy" }, [
                         _createElementVNode("div", { class: "ra-feature-label" }, "启用徽章"),
                         _createElementVNode("div", { class: "ra-feature-desc text-caption text-medium-emphasis" }, "检测到中文字幕时，通过 MetaTube 主图接口合成徽章，并添加「中文字幕」标签。")
                       ], -1)),
                       _createVNode(_component_v_switch, {
                         modelValue: form.enable_badges,
                         "onUpdate:modelValue": [
-                          _cache[24] || (_cache[24] = $event => ((form.enable_badges) = $event)),
+                          _cache[17] || (_cache[17] = $event => ((form.enable_badges) = $event)),
                           onEdit
                         ],
                         color: "primary",
@@ -1503,11 +1513,11 @@ return (_ctx, _cache) => {
                     ])
                   ]),
                   (form.enable_badges)
-                    ? (_openBlock(), _createElementBlock("div", _hoisted_39, [
+                    ? (_openBlock(), _createElementBlock("div", _hoisted_40, [
                         _createVNode(_component_v_text_field, {
                           modelValue: form.badge_url,
                           "onUpdate:modelValue": [
-                            _cache[25] || (_cache[25] = $event => ((form.badge_url) = $event)),
+                            _cache[18] || (_cache[18] = $event => ((form.badge_url) = $event)),
                             onEdit
                           ],
                           label: "徽章图片地址",
@@ -1522,11 +1532,11 @@ return (_ctx, _cache) => {
                         }, null, 8, ["modelValue"])
                       ]))
                     : _createCommentVNode("", true),
-                  _createElementVNode("div", _hoisted_40, [
+                  _createElementVNode("div", _hoisted_41, [
                     _createVNode(_component_v_text_field, {
                       modelValue: form.primary_image_ratio,
                       "onUpdate:modelValue": [
-                        _cache[26] || (_cache[26] = $event => ((form.primary_image_ratio) = $event)),
+                        _cache[19] || (_cache[19] = $event => ((form.primary_image_ratio) = $event)),
                         onEdit
                       ],
                       modelModifiers: { number: true },
@@ -1544,7 +1554,7 @@ return (_ctx, _cache) => {
                     _createVNode(_component_v_text_field, {
                       modelValue: form.default_image_quality,
                       "onUpdate:modelValue": [
-                        _cache[27] || (_cache[27] = $event => ((form.default_image_quality) = $event)),
+                        _cache[20] || (_cache[20] = $event => ((form.default_image_quality) = $event)),
                         onEdit
                       ],
                       modelModifiers: { number: true },
@@ -1562,25 +1572,25 @@ return (_ctx, _cache) => {
                     }, null, 8, ["modelValue"])
                   ])
                 ]),
-                _createElementVNode("div", _hoisted_41, [
-                  _createElementVNode("div", _hoisted_42, [
+                _createElementVNode("div", _hoisted_42, [
+                  _createElementVNode("div", _hoisted_43, [
                     _createVNode(_component_v_icon, {
                       color: "primary",
                       size: "20",
                       icon: "mdi-filter-variant"
                     }),
-                    _cache[81] || (_cache[81] = _createElementVNode("span", null, "提供方过滤", -1))
+                    _cache[92] || (_cache[92] = _createElementVNode("span", null, "提供方过滤", -1))
                   ]),
-                  _createElementVNode("div", _hoisted_43, [
-                    _createElementVNode("div", _hoisted_44, [
-                      _cache[82] || (_cache[82] = _createElementVNode("div", { class: "ra-feature-copy" }, [
+                  _createElementVNode("div", _hoisted_44, [
+                    _createElementVNode("div", _hoisted_45, [
+                      _cache[93] || (_cache[93] = _createElementVNode("div", { class: "ra-feature-copy" }, [
                         _createElementVNode("div", { class: "ra-feature-label" }, "启用提供方过滤"),
                         _createElementVNode("div", { class: "ra-feature-desc text-caption text-medium-emphasis" }, "只保留白名单中的 MetaTube 提供方；列表顺序也是匹配优先级。")
                       ], -1)),
                       _createVNode(_component_v_switch, {
                         modelValue: form.enable_movie_provider_filter,
                         "onUpdate:modelValue": [
-                          _cache[28] || (_cache[28] = $event => ((form.enable_movie_provider_filter) = $event)),
+                          _cache[21] || (_cache[21] = $event => ((form.enable_movie_provider_filter) = $event)),
                           onEdit
                         ],
                         color: "primary",
@@ -1595,7 +1605,7 @@ return (_ctx, _cache) => {
                         key: 0,
                         modelValue: form.movie_provider_filter,
                         "onUpdate:modelValue": [
-                          _cache[29] || (_cache[29] = $event => ((form.movie_provider_filter) = $event)),
+                          _cache[22] || (_cache[22] = $event => ((form.movie_provider_filter) = $event)),
                           onEdit
                         ],
                         label: "提供方列表",
@@ -1610,25 +1620,25 @@ return (_ctx, _cache) => {
                       }, null, 8, ["modelValue"]))
                     : _createCommentVNode("", true)
                 ]),
-                _createElementVNode("div", _hoisted_45, [
-                  _createElementVNode("div", _hoisted_46, [
+                _createElementVNode("div", _hoisted_46, [
+                  _createElementVNode("div", _hoisted_47, [
                     _createVNode(_component_v_icon, {
                       color: "primary",
                       size: "20",
                       icon: "mdi-format-title"
                     }),
-                    _cache[83] || (_cache[83] = _createElementVNode("span", null, "名称与标语模板", -1))
+                    _cache[94] || (_cache[94] = _createElementVNode("span", null, "名称与标语模板", -1))
                   ]),
-                  _createElementVNode("div", _hoisted_47, [
-                    _createElementVNode("div", _hoisted_48, [
-                      _cache[84] || (_cache[84] = _createElementVNode("div", { class: "ra-feature-copy" }, [
+                  _createElementVNode("div", _hoisted_48, [
+                    _createElementVNode("div", _hoisted_49, [
+                      _cache[95] || (_cache[95] = _createElementVNode("div", { class: "ra-feature-copy" }, [
                         _createElementVNode("div", { class: "ra-feature-label" }, "启用模板"),
                         _createElementVNode("div", { class: "ra-feature-desc text-caption text-medium-emphasis" }, "与原版一致：关闭时仍使用默认模板（{number} {title} / 配信開始日 {date}）；开启后使用下方自定义模板。")
                       ], -1)),
                       _createVNode(_component_v_switch, {
                         modelValue: form.enable_template,
                         "onUpdate:modelValue": [
-                          _cache[30] || (_cache[30] = $event => ((form.enable_template) = $event)),
+                          _cache[23] || (_cache[23] = $event => ((form.enable_template) = $event)),
                           onEdit
                         ],
                         color: "primary",
@@ -1638,11 +1648,11 @@ return (_ctx, _cache) => {
                       }, null, 8, ["modelValue"])
                     ])
                   ]),
-                  _createElementVNode("div", _hoisted_49, [
+                  _createElementVNode("div", _hoisted_50, [
                     _createVNode(_component_v_text_field, {
                       modelValue: form.name_template,
                       "onUpdate:modelValue": [
-                        _cache[31] || (_cache[31] = $event => ((form.name_template) = $event)),
+                        _cache[24] || (_cache[24] = $event => ((form.name_template) = $event)),
                         onEdit
                       ],
                       label: "名称模板",
@@ -1657,7 +1667,7 @@ return (_ctx, _cache) => {
                     _createVNode(_component_v_text_field, {
                       modelValue: form.tagline_template,
                       "onUpdate:modelValue": [
-                        _cache[32] || (_cache[32] = $event => ((form.tagline_template) = $event)),
+                        _cache[25] || (_cache[25] = $event => ((form.tagline_template) = $event)),
                         onEdit
                       ],
                       label: "标语模板",
@@ -1669,23 +1679,23 @@ return (_ctx, _cache) => {
                       spellcheck: "false",
                       autocomplete: "off"
                     }, null, 8, ["modelValue"]),
-                    _cache[85] || (_cache[85] = _createElementVNode("div", { class: "ra-hint text-caption text-medium-emphasis ra-hint-tight" }, " 可用变量：{number} {title} {series} {maker} {label} {director} {actors} {first_actor} {date} {year} {month} {provider} {id} ", -1))
+                    _cache[96] || (_cache[96] = _createElementVNode("div", { class: "ra-hint text-caption text-medium-emphasis ra-hint-tight" }, " 可用变量：{number} {title} {series} {maker} {label} {director} {actors} {first_actor} {date} {year} {month} {provider} {id} ", -1))
                   ])
                 ]),
-                _createElementVNode("div", _hoisted_50, [
-                  _createElementVNode("div", _hoisted_51, [
+                _createElementVNode("div", _hoisted_51, [
+                  _createElementVNode("div", _hoisted_52, [
                     _createVNode(_component_v_icon, {
                       color: "primary",
                       size: "20",
                       icon: "mdi-translate"
                     }),
-                    _cache[86] || (_cache[86] = _createElementVNode("span", null, "翻译", -1))
+                    _cache[97] || (_cache[97] = _createElementVNode("span", null, "翻译", -1))
                   ]),
-                  _createElementVNode("div", _hoisted_52, [
+                  _createElementVNode("div", _hoisted_53, [
                     _createVNode(_component_v_select, {
                       modelValue: form.translation_mode,
                       "onUpdate:modelValue": [
-                        _cache[33] || (_cache[33] = $event => ((form.translation_mode) = $event)),
+                        _cache[26] || (_cache[26] = $event => ((form.translation_mode) = $event)),
                         onEdit
                       ],
                       items: translationModeItems,
@@ -1698,7 +1708,7 @@ return (_ctx, _cache) => {
                     _createVNode(_component_v_select, {
                       modelValue: form.translation_engine,
                       "onUpdate:modelValue": [
-                        _cache[34] || (_cache[34] = $event => ((form.translation_engine) = $event)),
+                        _cache[27] || (_cache[27] = $event => ((form.translation_engine) = $event)),
                         onEdit
                       ],
                       items: translationEngineItems,
@@ -1709,17 +1719,17 @@ return (_ctx, _cache) => {
                       "hide-details": ""
                     }, null, 8, ["modelValue"])
                   ]),
-                  _createElementVNode("div", _hoisted_53, _toDisplayString(form.translation_mode === 'disabled'
+                  _createElementVNode("div", _hoisted_54, _toDisplayString(form.translation_mode === 'disabled'
                 ? '翻译已关闭，不会调用翻译引擎；下方引擎与凭据会保留，开启后生效。'
                 : form.translation_engine === 'googlefree'
                   ? '使用 MetaTube 内置的 Google 免费通道，无需填写密钥。'
                   : '由 MetaTube 服务端调用所选引擎，请填写对应凭据；失败时保留原文并继续入库。'), 1),
                   (form.translation_mode !== 'disabled' && form.translation_engine === 'baidu')
-                    ? (_openBlock(), _createElementBlock("div", _hoisted_54, [
+                    ? (_openBlock(), _createElementBlock("div", _hoisted_55, [
                         _createVNode(_component_v_text_field, {
                           modelValue: form.translation_baidu_app_id,
                           "onUpdate:modelValue": [
-                            _cache[35] || (_cache[35] = $event => ((form.translation_baidu_app_id) = $event)),
+                            _cache[28] || (_cache[28] = $event => ((form.translation_baidu_app_id) = $event)),
                             onEdit
                           ],
                           label: "百度翻译 App ID",
@@ -1732,7 +1742,7 @@ return (_ctx, _cache) => {
                         _createVNode(_component_v_text_field, {
                           modelValue: form.translation_baidu_app_key,
                           "onUpdate:modelValue": [
-                            _cache[36] || (_cache[36] = $event => ((form.translation_baidu_app_key) = $event)),
+                            _cache[29] || (_cache[29] = $event => ((form.translation_baidu_app_key) = $event)),
                             onEdit
                           ],
                           label: "百度翻译 App Key",
@@ -1746,11 +1756,11 @@ return (_ctx, _cache) => {
                       ]))
                     : _createCommentVNode("", true),
                   (form.translation_mode !== 'disabled' && form.translation_engine === 'google')
-                    ? (_openBlock(), _createElementBlock("div", _hoisted_55, [
+                    ? (_openBlock(), _createElementBlock("div", _hoisted_56, [
                         _createVNode(_component_v_text_field, {
                           modelValue: form.translation_google_api_key,
                           "onUpdate:modelValue": [
-                            _cache[37] || (_cache[37] = $event => ((form.translation_google_api_key) = $event)),
+                            _cache[30] || (_cache[30] = $event => ((form.translation_google_api_key) = $event)),
                             onEdit
                           ],
                           label: "Google 翻译 API Key",
@@ -1764,7 +1774,7 @@ return (_ctx, _cache) => {
                         _createVNode(_component_v_text_field, {
                           modelValue: form.translation_google_api_url,
                           "onUpdate:modelValue": [
-                            _cache[38] || (_cache[38] = $event => ((form.translation_google_api_url) = $event)),
+                            _cache[31] || (_cache[31] = $event => ((form.translation_google_api_url) = $event)),
                             onEdit
                           ],
                           label: "Google API 地址（可选）",
@@ -1778,11 +1788,11 @@ return (_ctx, _cache) => {
                       ]))
                     : _createCommentVNode("", true),
                   (form.translation_mode !== 'disabled' && form.translation_engine === 'deepl')
-                    ? (_openBlock(), _createElementBlock("div", _hoisted_56, [
+                    ? (_openBlock(), _createElementBlock("div", _hoisted_57, [
                         _createVNode(_component_v_text_field, {
                           modelValue: form.translation_deepl_api_key,
                           "onUpdate:modelValue": [
-                            _cache[39] || (_cache[39] = $event => ((form.translation_deepl_api_key) = $event)),
+                            _cache[32] || (_cache[32] = $event => ((form.translation_deepl_api_key) = $event)),
                             onEdit
                           ],
                           label: "DeepL API Key",
@@ -1796,7 +1806,7 @@ return (_ctx, _cache) => {
                         _createVNode(_component_v_text_field, {
                           modelValue: form.translation_deepl_api_url,
                           "onUpdate:modelValue": [
-                            _cache[40] || (_cache[40] = $event => ((form.translation_deepl_api_url) = $event)),
+                            _cache[33] || (_cache[33] = $event => ((form.translation_deepl_api_url) = $event)),
                             onEdit
                           ],
                           label: "DeepL API 地址（可选）",
@@ -1810,11 +1820,11 @@ return (_ctx, _cache) => {
                       ]))
                     : _createCommentVNode("", true),
                   (form.translation_mode !== 'disabled' && form.translation_engine === 'openai')
-                    ? (_openBlock(), _createElementBlock("div", _hoisted_57, [
+                    ? (_openBlock(), _createElementBlock("div", _hoisted_58, [
                         _createVNode(_component_v_text_field, {
                           modelValue: form.translation_openai_api_key,
                           "onUpdate:modelValue": [
-                            _cache[41] || (_cache[41] = $event => ((form.translation_openai_api_key) = $event)),
+                            _cache[34] || (_cache[34] = $event => ((form.translation_openai_api_key) = $event)),
                             onEdit
                           ],
                           label: "OpenAI API Key",
@@ -1828,7 +1838,7 @@ return (_ctx, _cache) => {
                         _createVNode(_component_v_text_field, {
                           modelValue: form.translation_openai_api_url,
                           "onUpdate:modelValue": [
-                            _cache[42] || (_cache[42] = $event => ((form.translation_openai_api_url) = $event)),
+                            _cache[35] || (_cache[35] = $event => ((form.translation_openai_api_url) = $event)),
                             onEdit
                           ],
                           label: "OpenAI API 地址（可选）",
@@ -1842,7 +1852,7 @@ return (_ctx, _cache) => {
                         _createVNode(_component_v_text_field, {
                           modelValue: form.translation_openai_model,
                           "onUpdate:modelValue": [
-                            _cache[43] || (_cache[43] = $event => ((form.translation_openai_model) = $event)),
+                            _cache[36] || (_cache[36] = $event => ((form.translation_openai_model) = $event)),
                             onEdit
                           ],
                           label: "OpenAI 模型（可选）",
@@ -1856,26 +1866,26 @@ return (_ctx, _cache) => {
                       ]))
                     : _createCommentVNode("", true)
                 ]),
-                _createElementVNode("div", _hoisted_58, [
-                  _createElementVNode("div", _hoisted_59, [
+                _createElementVNode("div", _hoisted_59, [
+                  _createElementVNode("div", _hoisted_60, [
                     _createVNode(_component_v_icon, {
                       color: "primary",
                       size: "20",
                       icon: "mdi-text-search-variant"
                     }),
-                    _cache[87] || (_cache[87] = _createElementVNode("span", null, "名称替换", -1))
+                    _cache[98] || (_cache[98] = _createElementVNode("span", null, "名称替换", -1))
                   ]),
-                  _cache[91] || (_cache[91] = _createElementVNode("div", { class: "ra-hint text-caption text-medium-emphasis" }, "每行一条规则，格式为「原文=替换内容」，仅替换首次出现的等号；等号右侧留空表示删除匹配到的原文。", -1)),
-                  _createElementVNode("div", _hoisted_60, [
-                    _createElementVNode("div", _hoisted_61, [
-                      _cache[88] || (_cache[88] = _createElementVNode("div", { class: "ra-feature-copy" }, [
+                  _cache[102] || (_cache[102] = _createElementVNode("div", { class: "ra-hint text-caption text-medium-emphasis" }, "每行一条规则，格式为「原文=替换内容」，仅替换首次出现的等号；等号右侧留空表示删除匹配到的原文。", -1)),
+                  _createElementVNode("div", _hoisted_61, [
+                    _createElementVNode("div", _hoisted_62, [
+                      _cache[99] || (_cache[99] = _createElementVNode("div", { class: "ra-feature-copy" }, [
                         _createElementVNode("div", { class: "ra-feature-label" }, "启用标题替换"),
                         _createElementVNode("div", { class: "ra-feature-desc text-caption text-medium-emphasis" }, "完成翻译后、套用模板前，对标题执行替换。")
                       ], -1)),
                       _createVNode(_component_v_switch, {
                         modelValue: form.enable_title_substitution,
                         "onUpdate:modelValue": [
-                          _cache[44] || (_cache[44] = $event => ((form.enable_title_substitution) = $event)),
+                          _cache[37] || (_cache[37] = $event => ((form.enable_title_substitution) = $event)),
                           onEdit
                         ],
                         color: "primary",
@@ -1890,7 +1900,7 @@ return (_ctx, _cache) => {
                         key: 0,
                         modelValue: form.title_substitution_table,
                         "onUpdate:modelValue": [
-                          _cache[45] || (_cache[45] = $event => ((form.title_substitution_table) = $event)),
+                          _cache[38] || (_cache[38] = $event => ((form.title_substitution_table) = $event)),
                           onEdit
                         ],
                         label: "标题替换表",
@@ -1904,16 +1914,16 @@ return (_ctx, _cache) => {
                         class: "mb-4"
                       }, null, 8, ["modelValue"]))
                     : _createCommentVNode("", true),
-                  _createElementVNode("div", _hoisted_62, [
-                    _createElementVNode("div", _hoisted_63, [
-                      _cache[89] || (_cache[89] = _createElementVNode("div", { class: "ra-feature-copy" }, [
+                  _createElementVNode("div", _hoisted_63, [
+                    _createElementVNode("div", _hoisted_64, [
+                      _cache[100] || (_cache[100] = _createElementVNode("div", { class: "ra-feature-copy" }, [
                         _createElementVNode("div", { class: "ra-feature-label" }, "启用演员替换"),
                         _createElementVNode("div", { class: "ra-feature-desc text-caption text-medium-emphasis" }, "逐名处理演员列表；替换结果为空时移除该演员。")
                       ], -1)),
                       _createVNode(_component_v_switch, {
                         modelValue: form.enable_actor_substitution,
                         "onUpdate:modelValue": [
-                          _cache[46] || (_cache[46] = $event => ((form.enable_actor_substitution) = $event)),
+                          _cache[39] || (_cache[39] = $event => ((form.enable_actor_substitution) = $event)),
                           onEdit
                         ],
                         color: "primary",
@@ -1928,7 +1938,7 @@ return (_ctx, _cache) => {
                         key: 1,
                         modelValue: form.actor_substitution_table,
                         "onUpdate:modelValue": [
-                          _cache[47] || (_cache[47] = $event => ((form.actor_substitution_table) = $event)),
+                          _cache[40] || (_cache[40] = $event => ((form.actor_substitution_table) = $event)),
                           onEdit
                         ],
                         label: "演员替换表",
@@ -1942,16 +1952,16 @@ return (_ctx, _cache) => {
                         class: "mb-4"
                       }, null, 8, ["modelValue"]))
                     : _createCommentVNode("", true),
-                  _createElementVNode("div", _hoisted_64, [
-                    _createElementVNode("div", _hoisted_65, [
-                      _cache[90] || (_cache[90] = _createElementVNode("div", { class: "ra-feature-copy" }, [
+                  _createElementVNode("div", _hoisted_65, [
+                    _createElementVNode("div", _hoisted_66, [
+                      _cache[101] || (_cache[101] = _createElementVNode("div", { class: "ra-feature-copy" }, [
                         _createElementVNode("div", { class: "ra-feature-label" }, "启用类型替换"),
                         _createElementVNode("div", { class: "ra-feature-desc text-caption text-medium-emphasis" }, "逐项处理类型标签；替换结果为空时移除该标签。")
                       ], -1)),
                       _createVNode(_component_v_switch, {
                         modelValue: form.enable_genre_substitution,
                         "onUpdate:modelValue": [
-                          _cache[48] || (_cache[48] = $event => ((form.enable_genre_substitution) = $event)),
+                          _cache[41] || (_cache[41] = $event => ((form.enable_genre_substitution) = $event)),
                           onEdit
                         ],
                         color: "primary",
@@ -1966,7 +1976,7 @@ return (_ctx, _cache) => {
                         key: 2,
                         modelValue: form.genre_substitution_table,
                         "onUpdate:modelValue": [
-                          _cache[49] || (_cache[49] = $event => ((form.genre_substitution_table) = $event)),
+                          _cache[42] || (_cache[42] = $event => ((form.genre_substitution_table) = $event)),
                           onEdit
                         ],
                         label: "类型替换表",
@@ -1986,15 +1996,288 @@ return (_ctx, _cache) => {
             _createVNode(_component_v_divider),
             _createVNode(_component_v_card_actions, { class: "ra-modal-actions" }, {
               default: _withCtx(() => [
-                _cache[93] || (_cache[93] = _createElementVNode("span", { class: "text-caption text-medium-emphasis" }, "修改后请点击“完成”，再点击设置页底部的“保存设置”。", -1)),
+                _cache[104] || (_cache[104] = _createElementVNode("span", { class: "text-caption text-medium-emphasis" }, "修改后请点击“完成”，再点击设置页底部的“保存设置”。", -1)),
                 _createVNode(_component_v_spacer),
                 _createVNode(_component_v_btn, {
                   color: "primary",
                   variant: "tonal",
                   "prepend-icon": "mdi-check",
-                  onClick: _cache[50] || (_cache[50] = $event => (metatubeDialog.value = false))
+                  onClick: _cache[43] || (_cache[43] = $event => (metatubeDialog.value = false))
                 }, {
-                  default: _withCtx(() => [...(_cache[92] || (_cache[92] = [
+                  default: _withCtx(() => [...(_cache[103] || (_cache[103] = [
+                    _createTextVNode("完成", -1)
+                  ]))]),
+                  _: 1
+                })
+              ]),
+              _: 1
+            })
+          ]),
+          _: 1
+        })
+      ]),
+      _: 1
+    }, 8, ["modelValue"]),
+    _createVNode(_component_v_dialog, {
+      modelValue: javdbDialog.value,
+      "onUpdate:modelValue": _cache[52] || (_cache[52] = $event => ((javdbDialog).value = $event)),
+      "max-width": "720",
+      scrollable: ""
+    }, {
+      default: _withCtx(() => [
+        _createVNode(_component_v_card, {
+          rounded: "xl",
+          class: "ra-modal-card"
+        }, {
+          default: _withCtx(() => [
+            _createVNode(_component_v_card_title, { class: "ra-modal-head" }, {
+              default: _withCtx(() => [
+                _createVNode(_component_v_avatar, {
+                  color: "primary",
+                  variant: "tonal",
+                  rounded: "lg",
+                  size: "40"
+                }, {
+                  default: _withCtx(() => [
+                    _createVNode(_component_v_icon, {
+                      icon: "mdi-database-search-outline",
+                      size: "22"
+                    })
+                  ]),
+                  _: 1
+                }),
+                _cache[105] || (_cache[105] = _createElementVNode("div", { class: "ra-modal-heading" }, [
+                  _createElementVNode("div", { class: "ra-modal-title" }, "JavDB 配置"),
+                  _createElementVNode("div", { class: "ra-modal-sub text-caption text-medium-emphasis" }, "在弹窗内修改后点击“完成”，再保存设置页。登录令牌优先；没有令牌时使用账号和密码登录。")
+                ], -1)),
+                _createVNode(_component_v_spacer),
+                _createVNode(_component_v_btn, {
+                  icon: "",
+                  variant: "text",
+                  "aria-label": "关闭 JavDB 配置",
+                  onClick: _cache[45] || (_cache[45] = $event => (javdbDialog.value = false))
+                }, {
+                  default: _withCtx(() => [
+                    _createVNode(_component_v_icon, { icon: "mdi-close" })
+                  ]),
+                  _: 1
+                })
+              ]),
+              _: 1
+            }),
+            _createVNode(_component_v_divider),
+            _createVNode(_component_v_card_text, { class: "ra-modal-body" }, {
+              default: _withCtx(() => [
+                _createElementVNode("div", _hoisted_67, [
+                  _createElementVNode("div", _hoisted_68, [
+                    _createVNode(_component_v_icon, {
+                      color: "primary",
+                      size: "20",
+                      icon: "mdi-account-key-outline"
+                    }),
+                    _cache[106] || (_cache[106] = _createElementVNode("span", null, "登录凭据", -1))
+                  ]),
+                  (!form.javdb_enabled)
+                    ? (_openBlock(), _createBlock(_component_v_alert, {
+                        key: 0,
+                        type: "info",
+                        variant: "tonal",
+                        density: "compact",
+                        class: "mb-4"
+                      }, {
+                        default: _withCtx(() => [...(_cache[107] || (_cache[107] = [
+                          _createTextVNode("JavDB 当前关闭。可以先填写凭据，回到设置页打开开关后再保存。", -1)
+                        ]))]),
+                        _: 1
+                      }))
+                    : _createCommentVNode("", true),
+                  _createElementVNode("div", _hoisted_69, [
+                    _createVNode(_component_v_text_field, {
+                      modelValue: form.javdb_username,
+                      "onUpdate:modelValue": [
+                        _cache[46] || (_cache[46] = $event => ((form.javdb_username) = $event)),
+                        onEdit
+                      ],
+                      label: "账号（可选）",
+                      variant: "outlined",
+                      color: "primary",
+                      "prepend-inner-icon": "mdi-account-outline",
+                      autocomplete: "off",
+                      spellcheck: "false",
+                      "hide-details": ""
+                    }, null, 8, ["modelValue"]),
+                    _createVNode(_component_v_text_field, {
+                      modelValue: form.javdb_password,
+                      "onUpdate:modelValue": [
+                        _cache[47] || (_cache[47] = $event => ((form.javdb_password) = $event)),
+                        onEdit
+                      ],
+                      label: "密码（可选）",
+                      variant: "outlined",
+                      color: "primary",
+                      "prepend-inner-icon": "mdi-lock-outline",
+                      type: reveal.javdb_password ? 'text' : 'password',
+                      "append-inner-icon": reveal.javdb_password ? 'mdi-eye-off-outline' : 'mdi-eye-outline',
+                      autocomplete: "new-password",
+                      spellcheck: "false",
+                      "hide-details": "",
+                      "onClick:appendInner": _cache[48] || (_cache[48] = $event => (reveal.javdb_password = !reveal.javdb_password))
+                    }, null, 8, ["modelValue", "type", "append-inner-icon"]),
+                    _createVNode(_component_v_text_field, {
+                      modelValue: form.javdb_token,
+                      "onUpdate:modelValue": [
+                        _cache[49] || (_cache[49] = $event => ((form.javdb_token) = $event)),
+                        onEdit
+                      ],
+                      label: "登录令牌（可选）",
+                      variant: "outlined",
+                      color: "primary",
+                      "prepend-inner-icon": "mdi-key-outline",
+                      type: reveal.javdb_token ? 'text' : 'password',
+                      "append-inner-icon": reveal.javdb_token ? 'mdi-eye-off-outline' : 'mdi-eye-outline',
+                      autocomplete: "new-password",
+                      spellcheck: "false",
+                      "hide-details": "",
+                      "onClick:appendInner": _cache[50] || (_cache[50] = $event => (reveal.javdb_token = !reveal.javdb_token))
+                    }, null, 8, ["modelValue", "type", "append-inner-icon"])
+                  ]),
+                  _cache[108] || (_cache[108] = _createElementVNode("div", { class: "ra-source-note text-caption text-medium-emphasis" }, "填写登录令牌后优先直接使用；未填写令牌时使用账号和密码登录。", -1))
+                ])
+              ]),
+              _: 1
+            }),
+            _createVNode(_component_v_divider),
+            _createVNode(_component_v_card_actions, { class: "ra-modal-actions" }, {
+              default: _withCtx(() => [
+                _cache[110] || (_cache[110] = _createElementVNode("span", { class: "text-caption text-medium-emphasis" }, "修改后请点击“完成”，再点击设置页底部的“保存设置”。", -1)),
+                _createVNode(_component_v_spacer),
+                _createVNode(_component_v_btn, {
+                  color: "primary",
+                  variant: "tonal",
+                  "prepend-icon": "mdi-check",
+                  onClick: _cache[51] || (_cache[51] = $event => (javdbDialog.value = false))
+                }, {
+                  default: _withCtx(() => [...(_cache[109] || (_cache[109] = [
+                    _createTextVNode("完成", -1)
+                  ]))]),
+                  _: 1
+                })
+              ]),
+              _: 1
+            })
+          ]),
+          _: 1
+        })
+      ]),
+      _: 1
+    }, 8, ["modelValue"]),
+    _createVNode(_component_v_dialog, {
+      modelValue: tpdbDialog.value,
+      "onUpdate:modelValue": _cache[57] || (_cache[57] = $event => ((tpdbDialog).value = $event)),
+      "max-width": "640",
+      scrollable: ""
+    }, {
+      default: _withCtx(() => [
+        _createVNode(_component_v_card, {
+          rounded: "xl",
+          class: "ra-modal-card"
+        }, {
+          default: _withCtx(() => [
+            _createVNode(_component_v_card_title, { class: "ra-modal-head" }, {
+              default: _withCtx(() => [
+                _createVNode(_component_v_avatar, {
+                  color: "primary",
+                  variant: "tonal",
+                  rounded: "lg",
+                  size: "40"
+                }, {
+                  default: _withCtx(() => [
+                    _createVNode(_component_v_icon, {
+                      icon: "mdi-filmstrip-box-multiple",
+                      size: "22"
+                    })
+                  ]),
+                  _: 1
+                }),
+                _cache[111] || (_cache[111] = _createElementVNode("div", { class: "ra-modal-heading" }, [
+                  _createElementVNode("div", { class: "ra-modal-title" }, "ThePornDB 配置"),
+                  _createElementVNode("div", { class: "ra-modal-sub text-caption text-medium-emphasis" }, "在弹窗内修改后点击“完成”，再保存设置页。")
+                ], -1)),
+                _createVNode(_component_v_spacer),
+                _createVNode(_component_v_btn, {
+                  icon: "",
+                  variant: "text",
+                  "aria-label": "关闭 ThePornDB 配置",
+                  onClick: _cache[53] || (_cache[53] = $event => (tpdbDialog.value = false))
+                }, {
+                  default: _withCtx(() => [
+                    _createVNode(_component_v_icon, { icon: "mdi-close" })
+                  ]),
+                  _: 1
+                })
+              ]),
+              _: 1
+            }),
+            _createVNode(_component_v_divider),
+            _createVNode(_component_v_card_text, { class: "ra-modal-body" }, {
+              default: _withCtx(() => [
+                _createElementVNode("div", _hoisted_70, [
+                  _createElementVNode("div", _hoisted_71, [
+                    _createVNode(_component_v_icon, {
+                      color: "primary",
+                      size: "20",
+                      icon: "mdi-key-outline"
+                    }),
+                    _cache[112] || (_cache[112] = _createElementVNode("span", null, "访问令牌", -1))
+                  ]),
+                  (!form.tpdb_enabled)
+                    ? (_openBlock(), _createBlock(_component_v_alert, {
+                        key: 0,
+                        type: "info",
+                        variant: "tonal",
+                        density: "compact",
+                        class: "mb-4"
+                      }, {
+                        default: _withCtx(() => [...(_cache[113] || (_cache[113] = [
+                          _createTextVNode("ThePornDB 当前关闭。可以先填写令牌，回到设置页打开开关后再保存。", -1)
+                        ]))]),
+                        _: 1
+                      }))
+                    : _createCommentVNode("", true),
+                  _createVNode(_component_v_text_field, {
+                    modelValue: form.tpdb_token,
+                    "onUpdate:modelValue": [
+                      _cache[54] || (_cache[54] = $event => ((form.tpdb_token) = $event)),
+                      onEdit
+                    ],
+                    label: "ThePornDB 访问令牌",
+                    variant: "outlined",
+                    color: "primary",
+                    "prepend-inner-icon": "mdi-key-outline",
+                    type: reveal.tpdb ? 'text' : 'password',
+                    "append-inner-icon": reveal.tpdb ? 'mdi-eye-off-outline' : 'mdi-eye-outline',
+                    autocomplete: "new-password",
+                    spellcheck: "false",
+                    "hide-details": "",
+                    "onClick:appendInner": _cache[55] || (_cache[55] = $event => (reveal.tpdb = !reveal.tpdb))
+                  }, null, 8, ["modelValue", "type", "append-inner-icon"]),
+                  _cache[114] || (_cache[114] = _createElementVNode("div", { class: "ra-source-note text-caption text-medium-emphasis" }, "用于番号补充查找，以及欧美无番号作品按文件名查找场景。", -1))
+                ])
+              ]),
+              _: 1
+            }),
+            _createVNode(_component_v_divider),
+            _createVNode(_component_v_card_actions, { class: "ra-modal-actions" }, {
+              default: _withCtx(() => [
+                _cache[116] || (_cache[116] = _createElementVNode("span", { class: "text-caption text-medium-emphasis" }, "修改后请点击“完成”，再点击设置页底部的“保存设置”。", -1)),
+                _createVNode(_component_v_spacer),
+                _createVNode(_component_v_btn, {
+                  color: "primary",
+                  variant: "tonal",
+                  "prepend-icon": "mdi-check",
+                  onClick: _cache[56] || (_cache[56] = $event => (tpdbDialog.value = false))
+                }, {
+                  default: _withCtx(() => [...(_cache[115] || (_cache[115] = [
                     _createTextVNode("完成", -1)
                   ]))]),
                   _: 1
@@ -2013,6 +2296,6 @@ return (_ctx, _cache) => {
 }
 
 };
-const SettingsPanel = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-25354011"]]);
+const SettingsPanel = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-f969dbb0"]]);
 
 export { SettingsPanel as S };

@@ -1,4 +1,6 @@
-# 浣熊成人刮削 RaccoonAdult 0.3.0 · MoviePilot V3 插件
+# 浣熊成人刮削 RaccoonAdult 0.3.1 · MoviePilot V3 插件
+
+> **0.3.1** 配置页的 JavDB 与 ThePornDB 凭据设置改为独立弹窗：主设置页只显示启用开关、凭据填写摘要和“配置 JavDB / 配置 ThePornDB”按钮，账号、密码、登录令牌和访问令牌均在弹窗中填写；ThePornDB 卡片移到 JavDB 下方（左列依次为 JavDB、ThePornDB，右列为 MetaTube）。弹窗内支持显示/隐藏凭据，点击“完成”后仍需在设置页点击“保存设置”生效；配置字段与后端接口不变。
 
 > **0.3.0** 恢复 JavDB、ThePornDB 刮削源并支持三源独立开关与自动回退；MetaTube 原版插件配置（评分、徽章、模板、翻译模式/引擎及凭据、导演、预告片、合集、真人演员名、提供方过滤、主图比例/质量、标题/演员/类型替换）统一收进中文「MetaTube 功能配置」弹窗；修复设置页输出方案 `media_profile` 被写死为飞牛的问题，并重做已配置目录选择与目录绑定保存逻辑。
 
