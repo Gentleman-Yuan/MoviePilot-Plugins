@@ -128,6 +128,7 @@ class PluginActionContractsTest(unittest.TestCase):
             self.stop_accepted = stop_accepted
             self.retry_calls = []
             self.stop_calls = []
+            self.repair_calls = []
 
         def retry_and_start(self, keys):
             self.retry_calls.append(keys)
@@ -136,6 +137,11 @@ class PluginActionContractsTest(unittest.TestCase):
         def stop(self):
             self.stop_calls.append(True)
             return self.stop_accepted
+
+        def repair_orphans(self, codes, action):
+            self.repair_calls.append((list(codes), action))
+            return {"success": True, "changed": len(codes), "items": [],
+                    "message": "已移入恢复区，可随时从恢复区找回"}
 
     def _plugin(self, running=False):
         plugin = object.__new__(plugin_mod.RaccoonAdult)
@@ -152,6 +158,42 @@ class PluginActionContractsTest(unittest.TestCase):
             self.assertEqual(result["changed"], 0)
             self.assertFalse(result["started"])
         self.assertEqual(plugin._engine.retry_calls, [])
+
+    def test_orphan_repair_only_accepts_quarantine_with_explicit_directory_names(self):
+        plugin = self._plugin()
+        for bad in (
+            {}, {"codes": ["CLA-285"]}, {"codes": ["CLA-285"], "action": "adopt"},
+            {"codes": ["CLA-285"], "action": "restore"}, {"codes": [], "action": "quarantine"},
+            {"codes": "CLA-285", "action": "quarantine"}, {"codes": [1], "action": "quarantine"},
+            {"codes": ["  "], "action": "quarantine"},
+        ):
+            result = plugin.api_repair_orphans(bad)
+            self.assertFalse(result["success"], repr(bad))
+            self.assertEqual(result["changed"], 0)
+            self.assertIn("不能恢复为正常刮削记录", result["message"])
+        self.assertEqual(plugin._engine.repair_calls, [])
+
+    def test_orphan_repair_forwards_only_quarantine_to_engine(self):
+        plugin = self._plugin()
+        result = plugin.api_repair_orphans({"codes": ["CLA-285"], "action": "quarantine"})
+        self.assertTrue(result["success"])
+        self.assertIn("恢复区", result["message"])
+        self.assertEqual(plugin._engine.repair_calls, [(["CLA-285"], "quarantine")])
+
+    def test_api_manifest_no_longer_advertises_disk_adoption(self):
+        plugin = self._plugin()
+        routes = {row["path"]: row["summary"] for row in plugin.get_api()}
+        self.assertIn("磁盘产物不能恢复为正常刮削记录", routes["/orphans/repair"])
+
+    def test_dashboard_offers_only_quarantine_for_orphans(self):
+        dashboard = (PLUGIN_DIR / "src" / "components" / "ScrapeDashboard.vue").read_text(
+            encoding="utf-8")
+        self.assertIn("codes: [item.code], action: 'quarantine'", dashboard)
+        self.assertIn("未登记的媒体库残留目录", dashboard)
+        self.assertIn("磁盘产物不能恢复成正常刮削记录", (PLUGIN_DIR / "README.md").read_text(
+            encoding="utf-8"))
+        self.assertNotIn("item.recoverable", dashboard)
+        self.assertNotIn("restoreLabel", dashboard)
 
     def test_retry_preserves_none_empty_and_named_selection(self):
         plugin = self._plugin()
@@ -297,7 +339,7 @@ class PluginIdentityTest(unittest.TestCase):
         repo_readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
         self.assertEqual(plugin.plugin_name, "浣熊成人刮削增强版")
-        self.assertEqual(plugin.plugin_version, "0.3.21")
+        self.assertEqual(plugin.plugin_version, "0.3.22")
         self.assertEqual(registry["name"], plugin.plugin_name)
         self.assertEqual(registry["version"], plugin.plugin_version)
         self.assertEqual(package["version"], plugin.plugin_version)

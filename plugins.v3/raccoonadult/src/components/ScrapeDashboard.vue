@@ -1,6 +1,6 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { createRequestGate, stopFeedback } from '../utils/dashboardRuntime.js'
+import { createRequestGate, stopFeedback, unwrapDashboardResponse as unwrap } from '../utils/dashboardRuntime.js'
 import { buildFolderGroups, buildFolderRows } from '../utils/dashboardFolders.js'
 // Vuetify 控件由宿主全局注册（MoviePilot-Frontend createVuetify components），
 // 模板直接使用 <v-*> 标签，不再在插件内打包第二份 Vuetify（开发指南 8.2/8.3）。
@@ -96,10 +96,6 @@ const SORT_OPTIONS = [
 ]
 const STATUS_SORT_ORDER = { failed: 0, unsupported: 1, pending: 2, done: 3 }
 
-function unwrap(response) {
-  if (response && response.success !== undefined && response.data !== undefined) return response.data
-  return response?.data ?? response
-}
 function errorText(e) {
   const d = e?.response?.data || {}
   return typeof (d.detail || d.message) === 'string' ? (d.detail || d.message) : (e?.message || '请求失败')
@@ -369,20 +365,20 @@ async function loadOrphans() {
     if (res?.success === false) throw new Error(res?.message || '读取无记录目录失败')
     orphans.value = Array.isArray(res?.items) ? res.items : []
   } catch (e) {
-    if (!disposed) notify('检查无记录目录失败：' + errorText(e), 'error')
+    if (!disposed) notify('检查未登记残留目录失败：' + errorText(e), 'error')
   } finally {
     if (!disposed) orphanLoading.value = false
   }
 }
-async function repairOrphan(item, action) {
+async function repairOrphan(item) {
   if (!item || orphanBusy.value) return
-  orphanBusy.value = action + ':' + item.code
+  orphanBusy.value = 'quarantine:' + item.code
   try {
     const res = unwrap(await props.api.post(`${base.value}/orphans/repair`, {
-      codes: [item.code], action,
+      codes: [item.code], action: 'quarantine',
     }))
     if (res?.success === false) throw new Error(res?.message || '处理未完成')
-    notify(res?.message || (action === 'adopt' ? '已恢复刮削记录' : '已移入恢复区'))
+    notify(res?.message || '已移入恢复区')
     orphanConfirm.value = null
     await Promise.all([load(true), loadOrphans()])
   } catch (e) {
@@ -391,13 +387,9 @@ async function repairOrphan(item, action) {
     orphanBusy.value = ''
   }
 }
-function askOrphan(item, action) {
+function askOrphan(item) {
   if (orphanBusy.value) return
-  if (action === 'quarantine') {
-    orphanConfirm.value = item
-    return
-  }
-  repairOrphan(item, action)
+  orphanConfirm.value = item
 }
 function scheduleLoad(delay) {
   const timer = setTimeout(() => {
@@ -894,9 +886,9 @@ onBeforeUnmount(() => {
       <div class="ra-orphans-head">
         <v-icon icon="mdi-folder-alert-outline" color="warning" />
         <div>
-          <div class="font-weight-medium">发现 {{ orphans.length }} 个没有刮削记录的媒体库目录</div>
+          <div class="font-weight-medium">发现 {{ orphans.length }} 个未登记的媒体库残留目录</div>
           <div class="text-caption text-medium-emphasis">
-            磁盘上有视频，但状态里没有对应记录。检查不会改动文件；可明确操作，避免出现无法管理的孤立产物。
+            磁盘上有产物，但当前没有正常的刮削记录。磁盘产物不能恢复成正常刮削记录，它们不会计入成功，也不会自动入库；可确认后把整个目录移入恢复区，文件不会删除。
           </div>
         </div>
         <v-progress-circular v-if="orphanLoading" size="18" width="2" indeterminate />
@@ -909,17 +901,6 @@ onBeforeUnmount(() => {
         </div>
         <div class="ra-orphan-actions">
           <v-btn
-            v-if="item.recoverable"
-            size="small"
-            variant="tonal"
-            color="primary"
-            prepend-icon="mdi-file-restore-outline"
-            :loading="orphanBusy === 'adopt:' + item.code"
-            :disabled="Boolean(orphanBusy) || running"
-            title="仅在 NFO 可由当前插件格式精确复现且文件校验通过时恢复记录"
-            @click="askOrphan(item, 'adopt')"
-          >恢复记录</v-btn>
-          <v-btn
             size="small"
             variant="tonal"
             color="warning"
@@ -927,7 +908,7 @@ onBeforeUnmount(() => {
             :loading="orphanBusy === 'quarantine:' + item.code"
             :disabled="Boolean(orphanBusy) || running"
             title="把整个目录移出媒体库到可恢复区，不删除文件"
-            @click="askOrphan(item, 'quarantine')"
+            @click="askOrphan(item)"
           >移入恢复区</v-btn>
         </div>
       </div>
@@ -1293,7 +1274,7 @@ onBeforeUnmount(() => {
 
     <v-dialog :model-value="Boolean(orphanConfirm)" max-width="560" @update:model-value="v => { if (!v) orphanConfirm = null }">
       <v-card v-if="orphanConfirm" rounded="lg">
-        <v-card-title class="text-subtitle-1 font-weight-bold">把孤立目录移入恢复区？</v-card-title>
+        <v-card-title class="text-subtitle-1 font-weight-bold">把未登记残留目录移入恢复区？</v-card-title>
         <v-card-text>
           <p class="mb-2">{{ orphanConfirm.binding_name }} / {{ orphanConfirm.name }}（{{ orphanConfirm.file_count }} 个文件）会从媒体库移出，不再出现在 Emby/飞牛中。</p>
           <p class="text-medium-emphasis mb-0">文件不会被删除，可在媒体库根目录同级的 <code>.raccoonadult-recovery</code> 中取回。本操作不会改动下载源或其他记录。</p>
@@ -1306,7 +1287,7 @@ onBeforeUnmount(() => {
             variant="flat"
             prepend-icon="mdi-folder-move-outline"
             :loading="orphanBusy === 'quarantine:' + orphanConfirm.code"
-            @click="repairOrphan(orphanConfirm, 'quarantine')"
+            @click="repairOrphan(orphanConfirm)"
           >移入恢复区</v-btn>
         </v-card-actions>
       </v-card>

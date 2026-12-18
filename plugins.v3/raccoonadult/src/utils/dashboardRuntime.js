@@ -18,6 +18,21 @@ export function createRequestGate() {
   }
 }
 
+// 插件接口可能直接返回 {success:false,...}，也可能被宿主包装成 resolved value。
+// 失败信封必须先抛错，不能解包成 null 后被当作一次成功的空操作。
+export function unwrapDashboardResponse(response) {
+  if (response == null) return undefined
+  if (response && response.success !== undefined) {
+    if (response.success === false) {
+      const message = typeof response.message === 'string' && response.message
+        ? response.message : '操作未完成'
+      throw new Error(message)
+    }
+    if (response.data !== undefined) return response.data
+  }
+  return response.data ?? response
+}
+
 // Current backends expose status.task_kind and let /stop cancel a manual
 // worker cooperatively.  An older backend has no task_kind and its manual
 // worker ignores the stop flag even though /stop still answers

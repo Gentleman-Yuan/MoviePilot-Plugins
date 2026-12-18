@@ -37,7 +37,7 @@ class RaccoonAdult(_PluginBase):
     plugin_name = "浣熊成人刮削增强版"
     plugin_desc = "JavDB / MetaTube / ThePornDB 多源刮削，多下载/媒体库目录绑定，硬链接入库"
     plugin_icon = "raccoonadult.png"
-    plugin_version = "0.3.21"
+    plugin_version = "0.3.22"
     plugin_author = "feng & Muse"
     author_url = "https://github.com/amufeng/MoviePilot-Plugins"
     plugin_config_prefix = "raccoonadult_"
@@ -290,7 +290,7 @@ class RaccoonAdult(_PluginBase):
             {"path": "/orphans", "endpoint": self.api_orphans, "methods": ["GET"],
              "auth": "bear", "summary": "只读检查无刮削记录的媒体库目录"},
             {"path": "/orphans/repair", "endpoint": self.api_repair_orphans, "methods": ["POST"],
-             "auth": "bear", "summary": "显式恢复可证明的产物记录或隔离孤立目录"},
+             "auth": "bear", "summary": "将未登记的媒体库残留目录移入恢复区；磁盘产物不能恢复为正常刮削记录"},
             {"path": "/search", "endpoint": self.api_search, "methods": ["POST"],
              "auth": "bear", "summary": "搜索多源候选影片"},
             {"path": "/manual_match", "endpoint": self.api_manual_match, "methods": ["POST"],
@@ -402,11 +402,11 @@ class RaccoonAdult(_PluginBase):
         body = payload if isinstance(payload, dict) else {}
         action = body.get("action")
         codes = body.get("codes")
-        if action not in ("adopt", "quarantine") or not isinstance(codes, list) \
+        if action != "quarantine" or not isinstance(codes, list) \
                 or not codes or not all(
                     isinstance(code, str) and code.strip() for code in codes):
             return {"success": False, "changed": 0, "items": [],
-                    "message": "action 必须是 adopt 或 quarantine，codes 必须是非空目录名称列表"}
+                    "message": "只能将未登记残留目录移入恢复区（action=quarantine）；磁盘产物不能恢复为正常刮削记录，codes 必须是非空目录名称列表"}
         result = self._engine.repair_orphans(codes, action)
         return {"success": bool(result.get("success")),
                 "message": str(result.get("message") or ""),

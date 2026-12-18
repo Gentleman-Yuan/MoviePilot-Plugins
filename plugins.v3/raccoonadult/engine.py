@@ -664,7 +664,57 @@ class ScrapeEngine:
         self._retired = False
         self._worker: Optional[threading.Thread] = None
         self._client = None
+        self._retire_unverified_recoveries()
         self._reconcile_legacy_records()
+
+    def _retire_unverified_recoveries(self) -> None:
+        """Move disk-only recovery placeholders out of normal scrape history.
+
+        Older releases allowed an explicit orphan repair to insert a ``done``
+        row reconstructed solely from files in the media library.  Such a row
+        has no download entry, carries a self-mapping ``files`` table and was
+        never scraped into that destination.  Counting it as a successful
+        scrape makes a missing record look healthy and hides the folder from
+        the orphan inventory.  Keep the evidence in an internal retirement
+        ledger, but never touch the files; the folder must be reported as an
+        untracked library leftover and may only be quarantined explicitly.
+        """
+        now = int(self.clock())
+        message = "已将历史产物占位记录移出正常刮削历史；文件未改动，目录按未登记残留重新检查"
+
+        def mutate(state):
+            items = state.get("items") or {}
+            retired = []
+            for key, row in list(items.items()):
+                if not isinstance(row, dict):
+                    continue
+                if row.get("stage") != "历史产物恢复" and not row.get("recovered_at"):
+                    continue
+                items.pop(key, None)
+                retired.append({
+                    "key": key, "binding_id": str(row.get("binding_id") or ""),
+                    "name": str(row.get("name") or ""),
+                    "code": str(row.get("code") or ""),
+                    "lib_dir": str(row.get("lib_dir") or ""),
+                    "reason": "unverified_recovery_not_a_scrape_record",
+                    "retired_at": now, "record": copy.deepcopy(row),
+                })
+            if not retired:
+                return 0
+            archive = state.setdefault("retired_recoveries", [])
+            if not isinstance(archive, list):
+                archive = []
+                state["retired_recoveries"] = archive
+            archive.extend(retired)
+            del archive[:-200]
+            logs = state.setdefault("logs", [])
+            if isinstance(logs, list):
+                logs.append({"ts": now, "level": "warning",
+                             "message": f"{message}（{len(retired)} 条）"})
+                del logs[:-StateStore.MAX_LOGS]
+            return len(retired)
+
+        self.store.mutate(mutate)
 
     def _reconcile_legacy_records(self) -> None:
         """Fold old ``legacy-*`` history into the live binding's records.
@@ -2474,6 +2524,9 @@ class ScrapeEngine:
                 except (OSError, EngineError, SafetyError):
                     manifest = ""
                 if code and manifest and adult_code_conflict(name) is None:
+                    # Read-only metadata preview only.  It never authorizes a
+                    # recovered row: a library leftover has no normal scrape
+                    # record and must not be counted as a successful job.
                     recovery = recover_movie_nfo(entry.path, code)
                 info = {
                     "code": code or name, "name": name, "title": (
@@ -2481,7 +2534,7 @@ class ScrapeEngine:
                     "binding_id": binding.id, "binding_name": binding.name,
                     "lib_dir": entry.path, "video_count": len(videos),
                     "file_count": len(entry.files),
-                    "recoverable": recovery is not None,
+                    "recoverable": False,
                     "source": recovery["source"] if recovery else "",
                 }
                 findings.append((info, entry, recovery))
@@ -2494,22 +2547,25 @@ class ScrapeEngine:
         findings = self._orphan_findings(snapshot, compiled)
         items = [item[0] for item in findings]
         return {"success": True, "items": items, "total": len(items),
-                "recoverable": sum(1 for item in items if item["recoverable"]),
-                "message": (f"发现 {len(items)} 个无刮削记录的媒体库目录"
-                            if items else "没有发现无刮削记录的媒体库目录")}
+                "recoverable": 0,
+                "message": (f"发现 {len(items)} 个未登记的媒体库残留目录"
+                            if items else "没有发现未登记的媒体库残留目录")}
 
     def repair_orphans(self, codes: List[str], action: str) -> Dict[str, Any]:
-        """Explicitly recover unambiguous plugin output or retire a folder.
+        """Explicitly retire an untracked folder without destroying its bytes.
 
-        Nothing here runs as a side effect of scheduled scans.  ``adopt``
-        only rebuilds state when the NFO is structurally reproducible by
-        this plugin's serializer and current folder bytes revalidate.
-        ``quarantine`` moves the folder to the same recoverable area used
-        by history deletion.  Other rows and files are never touched.
+        Disk artifacts are evidence, not a successful scrape.  They are never
+        promoted to ``items`` (including the retired ``adopt`` action, which
+        now fails with an explanation).  ``quarantine`` moves the folder to
+        the same recoverable area used by history deletion.  Other rows and
+        files are never touched.
         """
-        if action not in ("adopt", "quarantine"):
+        if action == "adopt":
             return {"success": False, "changed": 0, "items": [],
-                    "message": "action 必须是 adopt 或 quarantine"}
+                    "message": "磁盘产物不能恢复成正常刮削记录；请重新从下载源刮削，或移入恢复区"}
+        if action != "quarantine":
+            return {"success": False, "changed": 0, "items": [],
+                    "message": "action 必须是 quarantine"}
         if (not isinstance(codes, list) or not codes
                 or not all(isinstance(code, str) and code.strip() for code in codes)):
             return {"success": False, "changed": 0, "items": [],
@@ -2535,92 +2591,41 @@ class ScrapeEngine:
                 if not found:
                     problems.append(f"{code}：目录已变化、不存在或目标不唯一")
                     continue
-                info, entry, recovery = found
-                if action == "adopt":
-                    if recovery is None:
-                        problems.append(f"{code}：NFO 不能无歧义还原为本插件格式，未入库")
-                        continue
-                    code_value = info["code"]
-                    key = entry.binding.id + ":" + entry.name
-                    before = self.store.snapshot()
-                    if key in (before.get("items") or {}):
-                        problems.append(f"{code}：记录键已存在，未覆盖")
-                        continue
-                    try:
-                        manifest = manifest_of(entry)
-                        if not manifest or manifest != manifest_of(entry):
-                            raise EngineError("目录内容检查期间发生变化")
-                        relative = {
-                            os.path.relpath(path, entry.path): os.path.relpath(path, entry.path)
-                            for path in entry.files
-                        }
-                        now = int(self.clock())
-                        meta = copy.deepcopy(recovery["meta"])
-                        row = {
+                _info, entry, _recovery = found
+                self._quarantine_path = ""
+                fake = {"lib_dir": entry.path, "code": code, "name": entry.name}
+                status, problem = self._quarantine_destination(
+                    {"items": {}}, "__orphan__", fake, entry.binding)
+                if status != "quarantined" or problem:
+                    problems.append(f"{code}：{problem or '目录未移动'}")
+                    continue
+                recovery_path = self._quarantine_path
+
+                def commit_quarantine(state):
+                    ledger = state.setdefault("quarantine", [])
+                    if isinstance(ledger, list):
+                        ledger.append({
+                            "key": "", "code": code, "name": entry.name,
                             "binding_id": entry.binding.id,
-                            "binding_name": entry.binding.name,
-                            "name": entry.name, "code": code_value,
-                            "status": "done", "stage": "历史产物恢复",
-                            "reason": "", "attempts": 0, "next_retry": 0,
-                            "updated_at": now, "manifest": manifest,
-                            "retry_manifest": "", "lib_dir": entry.path,
-                            "files": relative, "recovered_at": now,
-                            "title": meta.get("title") or code_value,
-                            "providers": _provider_list(meta),
-                            "actors": list(meta.get("actors") or []),
-                            "tags": list(meta.get("tags") or []),
-                            "meta": meta,
-                        }
+                            "original_path": entry.path,
+                            "recovery_path": recovery_path,
+                            "reason": "orphan", "at": int(self.clock()),
+                        })
+                        del ledger[:-200]
+                    return True
 
-                        def commit(state):
-                            items = state.setdefault("items", {})
-                            if key in items:
-                                raise EngineError("记录键已存在，未覆盖")
-                            items[key] = row
-                            return True
-
-                        self.store.mutate(commit)
-                        done.append({"code": code_value, "key": key,
-                                     "action": "adopted", "title": row["title"]})
-                        self._log(f"{code_value}：已从磁盘产物恢复刮削记录（{len(entry.files)} 个文件）",
-                                  "info")
-                    except (OSError, EngineError, SafetyError, ValueError) as exc:
-                        problems.append(f"{code}：{_one_line(exc, 120)}")
-                else:
-                    self._quarantine_path = ""
-                    fake = {"lib_dir": entry.path, "code": code, "name": entry.name}
-                    status, problem = self._quarantine_destination(
-                        {"items": {}}, "__orphan__", fake, entry.binding)
-                    if status != "quarantined" or problem:
-                        problems.append(f"{code}：{problem or '目录未移动'}")
-                        continue
-                    recovery_path = self._quarantine_path
-
-                    def commit_quarantine(state):
-                        ledger = state.setdefault("quarantine", [])
-                        if isinstance(ledger, list):
-                            ledger.append({
-                                "key": "", "code": code, "name": entry.name,
-                                "binding_id": entry.binding.id,
-                                "original_path": entry.path,
-                                "recovery_path": recovery_path,
-                                "reason": "orphan", "at": int(self.clock()),
-                            })
-                            del ledger[:-200]
-                        return True
-
-                    self.store.mutate(commit_quarantine)
-                    done.append({"code": code, "action": "quarantined",
-                                 "recovery_path": recovery_path})
-                    self._log(f"{code}：孤立目录已移入恢复区（{recovery_path}）", "info")
+                self.store.mutate(commit_quarantine)
+                done.append({"code": code, "action": "quarantined",
+                             "recovery_path": recovery_path})
+                self._log(f"{code}：未登记残留目录已移入恢复区（{recovery_path}）", "info")
         finally:
             self._active.release()
         return {
             "success": bool(done) and not problems,
             "changed": len(done), "items": done,
             "message": ("；".join(problems) if problems else
-                        ("已恢复刮削记录" if action == "adopt" else "已隔离孤立目录")
-                        + f" {len(done)} 个"),
+                         "已隔离未登记残留目录"
+                         + f" {len(done)} 个"),
             "problems": problems,
         }
 

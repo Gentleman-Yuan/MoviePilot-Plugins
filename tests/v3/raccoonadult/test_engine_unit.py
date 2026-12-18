@@ -628,42 +628,94 @@ class EngineCase(unittest.TestCase):
         # 只读巡检不能把无记录目录当普通历史记录，也不能再次修改其文件。
         self.assertEqual(fresh.status()["items"], [])
 
-    def test_explicit_orphan_adopt_restores_real_row_without_changing_files(self):
+    def test_disk_only_movie_artifacts_are_not_promoted_even_when_nfo_is_exact(self):
         lib = self._recoverable_orphan_work("FC2-PPV-1234567")
         (lib / ".DS_Store").write_bytes(b"nas-hidden-metadata")
         links_before = {p.name: (p.stat().st_ino, p.stat().st_nlink)
                         for p in lib.iterdir() if p.name != ".DS_Store"}
         fresh = self.engine(FakeClient([]))
+        listed = fresh.library_orphans()
+        self.assertEqual(listed["total"], 1)
+        self.assertFalse(listed["items"][0]["recoverable"])
         result = fresh.repair_orphans(["FC2-PPV-1234567"], "adopt")
-        self.assertTrue(result["success"], result)
-        self.assertEqual((result["changed"], result["problems"]), (1, []))
-        key = "anime:FC2-PPV-1234567"
-        row = fresh.store.snapshot()["items"][key]
-        self.assertEqual((row["binding_id"], row["name"], row["code"], row["status"]),
-                         ("anime", "FC2-PPV-1234567", "FC2-PPV-1234567", "done"))
-        self.assertEqual(row["lib_dir"], str(lib))
-        self.assertEqual(set(row["files"]), set(links_before))
-        self.assertEqual(row["files"], {name: name for name in links_before})
+        self.assertFalse(result["success"])
+        self.assertEqual(result["changed"], 0)
+        self.assertIn("不能恢复成正常刮削记录", result["message"])
+        self.assertEqual(fresh.store.snapshot()["items"], {})
+        self.assertEqual(fresh.status()["counts"].get("done", 0), 0)
+        self.assertEqual(fresh.library_orphans()["total"], 1)
         self.assertEqual((lib / ".DS_Store").read_bytes(), b"nas-hidden-metadata")
-        self.assertEqual(fresh.library_orphans()["total"], 0)
         self.assertEqual({p.name: (p.stat().st_ino, p.stat().st_nlink)
                           for p in lib.iterdir() if p.name != ".DS_Store"}, links_before)
-        # 再有扫描不应重复入库或改写已恢复的记录。
+        # 普通扫描只盘点，不应把它重新计为成功或改动产物。
         self.assertEqual(fresh.run_once()["processed"], 0)
-        self.assertEqual(len(fresh.store.snapshot()["items"]), 1)
+        self.assertEqual(fresh.store.snapshot()["items"], {})
+        self.assertEqual(fresh.library_orphans()["total"], 1)
 
-    def test_orphan_adopt_refuses_foreign_or_incomplete_nfo(self):
+    def test_orphan_adopt_is_rejected_without_touching_state_or_files(self):
         lib = self._orphan_emby_work("CLA-285")
         (lib / "movie.nfo").write_text("<movie><title>别的来源</title></movie>", encoding="utf-8")
+        before = {p.name: p.read_bytes() for p in lib.iterdir()}
         fresh = self.engine(FakeClient([]))
         listed = fresh.library_orphans()
         self.assertFalse(listed["items"][0]["recoverable"])
         result = fresh.repair_orphans(["CLA-285"], "adopt")
         self.assertFalse(result["success"])
         self.assertEqual(result["changed"], 0)
-        self.assertIn("不能无歧义", result["message"])
+        self.assertIn("不能恢复成正常刮削记录", result["message"])
         self.assertEqual(fresh.store.snapshot()["items"], {})
         self.assertTrue(lib.is_dir())
+        self.assertEqual({p.name: p.read_bytes() for p in lib.iterdir()}, before)
+
+    def test_startup_retires_stored_disk_only_recoveries_and_restores_orphan_inventory(self):
+        lib = self._recoverable_orphan_work("FC2-PPV-4901295")
+        before = {p.name: (p.stat().st_ino, p.stat().st_nlink, p.read_bytes())
+                  for p in lib.iterdir()}
+        key = "anime:FC2-PPV-4901295"
+        recovered = {
+            "key": key, "binding_id": "anime", "binding_name": "下载",
+            "name": "FC2-PPV-4901295", "code": "FC2-PPV-4901295",
+            "status": "done", "stage": "历史产物恢复", "reason": "",
+            "attempts": 0, "next_retry": 0, "updated_at": 1797593913,
+            "manifest": "", "retry_manifest": "", "lib_dir": str(lib),
+            "files": {p.name: p.name for p in lib.iterdir()},
+            "recovered_at": 1797593913, "title": "磁盘产物", "providers": ["MetaTube"],
+        }
+        normal = {"binding_id": "anime", "binding_name": "下载", "name": "KEEP-001",
+                  "code": "KEEP-001", "status": "done", "stage": "完成",
+                  "reason": "", "updated_at": 1797593913, "lib_dir": str(self.root / "library" / "KEEP-001")}
+        state_path = str(self.root / "data" / "state-v2.json")
+        state = StateStore(state_path)
+        state.mutate(lambda raw: raw["items"].update({key: recovered, "anime:KEEP-001": normal}))
+
+        fresh = self.engine(FakeClient([]))
+        snapshot = fresh.store.snapshot()
+        self.assertEqual(set(snapshot["items"]), {"anime:KEEP-001"},
+                         "real scrape history must survive while disk-only recovery placeholders are retired")
+        counts = fresh.status()["counts"]
+        self.assertEqual(counts.get("done"), 1)
+        self.assertFalse(any(counts.get(state) for state in ("failed", "pending", "unsupported")))
+        archived = snapshot["retired_recoveries"]
+        self.assertEqual(len(archived), 1)
+        self.assertEqual((archived[0]["key"], archived[0]["code"]), (key, "FC2-PPV-4901295"))
+        self.assertEqual(archived[0]["record"]["recovered_at"], 1797593913)
+        self.assertEqual(archived[0]["reason"], "unverified_recovery_not_a_scrape_record")
+        listed = fresh.library_orphans()
+        self.assertEqual(listed["total"], 1)
+        info = listed["items"][0]
+        self.assertEqual((info["code"], info["video_count"], info["recoverable"]),
+                         ("FC2-PPV-4901295", 1, False))
+        self.assertEqual({p.name: (p.stat().st_ino, p.stat().st_nlink, p.read_bytes())
+                          for p in lib.iterdir()}, before)
+        self.assertEqual(fresh.run_once()["processed"], 0)
+        after = fresh.store.snapshot()
+        self.assertEqual(set(after["items"]), {"anime:KEEP-001"})
+        self.assertEqual(len(after["retired_recoveries"]), 1)
+        self.assertIn("历史产物占位记录", after["logs"][-1]["message"])
+        # A second engine startup must not duplicate the audit archive.
+        again = self.engine(FakeClient([]))
+        self.assertEqual(len(again.store.snapshot()["retired_recoveries"]), 1)
+        self.assertEqual(again.library_orphans()["total"], 1)
 
     def test_explicit_orphan_quarantine_moves_only_folder_and_records_path(self):
         lib = self._orphan_emby_work("CLA-285")
