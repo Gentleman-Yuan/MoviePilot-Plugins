@@ -1,6 +1,6 @@
 {
   "RaccoonAdult": {
-    "author": "feng & Muse",
+    "author": "Gentleman-Yuan",
     "description": "浣熊成人刮削增强版：支持 JavDB、MetaTube、ThePornDB 的成人影片刮削插件；JavDB/ThePornDB 凭据与 MetaTube 原版配置均为中文弹窗；多目录硬链接入库，支持飞牛、Emby",
     "history": {
       "v0.3.24": "刮削工作台新增缺失文件提示与待选择流程：已入库记录会逐条核对源文件和硬链接，缺失或类型异常时列出具体路径与恢复办法；同番号已有不同大小的媒体库文件、或存在多个待处理下载源时进入待选择，不再覆盖或强行入库。用户可改用此下载源（旧目录整体移入恢复区）或保留现有版本，选择随记录保存。",
