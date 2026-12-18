@@ -1,5 +1,6 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { createRequestGate, stopFeedback } from '../utils/dashboardRuntime.js'
 // Vuetify 控件由宿主全局注册（MoviePilot-Frontend createVuetify components），
 // 模板直接使用 <v-*> 标签，不再在插件内打包第二份 Vuetify（开发指南 8.2/8.3）。
 
@@ -14,12 +15,19 @@ const status = ref(null)
 const loading = ref(true)
 const loadError = ref('')
 const action = ref('')
+const retrying = ref('')
 const filter = ref('all')
 const keyword = ref('')
 const page = ref(1)
-const pageSize = ref(20)
-const pageSizes = [20, 50, 100, 150, 200]
+const pageSize = ref(50)
+const pageSizes = [25, 50, 100, 500, 1000]
+const sortBy = ref('')
+const sortOrder = ref('asc')
+const viewMode = ref('list')
 const toast = reactive({ show: false, text: '', color: 'success' })
+// The backend serves only the artwork recorded for this history key.  Read
+// it through the host API client so the same auth/session remains in use.
+const posterState = reactive({})
 
 const deleteOpen = ref(false)
 const deleteTarget = ref(null)
@@ -47,8 +55,14 @@ const codeError = ref('')
 const searchError = ref('')
 const activeMatchError = computed(() => matchTab.value === 'search' ? searchError.value : codeError.value)
 const matchSubmitting = ref(false)
+// 后端 status 不区分自动巡检与手动匹配；本页提交成功的手动任务只能靠本地
+// 状态识别，直到某次在提交之后发起的 status 读取确认 running=false。
+const manualPending = ref(false)
 let searchSeq = 0
 let submitSeq = 0
+const loadGate = createRequestGate()
+let disposed = false
+const loadTimers = new Set()
 
 const STATUS = {
   done: { label: '成功', color: 'success', icon: 'mdi-check-circle-outline' },
@@ -57,12 +71,21 @@ const STATUS = {
   unsupported: { label: '无法识别', color: 'warning', icon: 'mdi-help-circle-outline' },
 }
 const FILTERS = [
-  { value: 'all', label: '全部', icon: 'mdi-view-list-outline' },
-  { value: 'done', label: '成功', icon: 'mdi-check-circle-outline' },
-  { value: 'failed', label: '失败', icon: 'mdi-alert-circle-outline' },
-  { value: 'pending', label: '待处理', icon: 'mdi-clock-outline' },
-  { value: 'unsupported', label: '无法识别', icon: 'mdi-help-circle-outline' },
+  { value: 'all', label: '全部', icon: 'mdi-filter-multiple-outline', color: 'primary' },
+  { value: 'done', label: '成功', icon: 'mdi-check-circle', color: 'success' },
+  { value: 'failed', label: '失败', icon: 'mdi-alert-circle', color: 'error' },
+  { value: 'pending', label: '待处理', icon: 'mdi-clock-outline', color: 'info' },
+  { value: 'unsupported', label: '无法识别', icon: 'mdi-help-circle-outline', color: 'warning' },
 ]
+const SORT_OPTIONS = [
+  { title: '标题', value: 'title' },
+  { title: '番号', value: 'code' },
+  { title: '路径', value: 'path' },
+  { title: '状态', value: 'status' },
+  { title: '时间', value: 'updated_at' },
+  { title: '处理次数', value: 'attempts' },
+]
+const STATUS_SORT_ORDER = { failed: 0, unsupported: 1, pending: 2, done: 3 }
 
 function unwrap(response) {
   if (response && response.success !== undefined && response.data !== undefined) return response.data
@@ -109,7 +132,43 @@ const bindings = computed(() => Array.isArray(status.value?.bindings) ? status.v
 const counts = computed(() => status.value?.counts || {})
 const running = computed(() => Boolean(status.value?.running))
 const enabled = computed(() => Boolean(status.value?.enabled))
+// 新后端的 status 带 task_kind（scan/manual），/stop 也接受手动任务的取消
+// 请求；旧后端两者都没有，只能靠本页提交记录识别并保守地不提供停止。
+const hasTaskKind = computed(() => Boolean(status.value && Object.prototype.hasOwnProperty.call(status.value, 'task_kind')))
+const manualRunning = computed(() => running.value && status.value?.task_kind === 'manual')
+const manualActive = computed(() => {
+  if (hasTaskKind.value && running.value) return manualRunning.value
+  return manualPending.value || manualRunning.value
+})
+const manualStopUnsupported = computed(() => manualActive.value && !hasTaskKind.value)
+const runButtonLabel = computed(() => {
+  if (manualStopUnsupported.value || (manualActive.value && !running.value)) return '手动匹配中'
+  if (running.value) return manualRunning.value ? '停止手动匹配' : '停止巡检'
+  return '立即巡检'
+})
+const runButtonIcon = computed(() => {
+  if (manualStopUnsupported.value || (manualActive.value && !running.value)) return 'mdi-timer-sand'
+  return running.value ? 'mdi-stop' : 'mdi-play'
+})
+const runButtonColor = computed(() => (running.value && !manualStopUnsupported.value ? 'error' : 'primary'))
+const runButtonLoading = computed(() => {
+  if (manualStopUnsupported.value) return false
+  return running.value ? action.value === 'stop' : action.value === 'run'
+})
+const runButtonDisabled = computed(() => {
+  if (manualStopUnsupported.value) return true
+  if (manualPending.value && !running.value) return true
+  if (running.value) return Boolean(action.value) && action.value !== 'stop'
+  return !enabled.value || Boolean(action.value) || Boolean(retrying.value)
+})
+const runButtonTitle = computed(() => {
+  if (manualStopUnsupported.value) return '手动匹配进行中，当前后端暂不支持停止；请等待任务完成'
+  if (manualActive.value && !running.value) return '正在启动手动匹配'
+  if (running.value) return manualRunning.value ? '停止手动匹配' : '停止当前巡检'
+  return '立即巡检一次'
+})
 const problems = computed(() => Array.isArray(status.value?.problems) ? status.value.problems : [])
+const retryableCount = computed(() => Number(counts.value.failed || 0) + Number(counts.value.unsupported || 0))
 const intervalText = computed(() => {
   const n = Number(status.value?.scan_interval || 5)
   if (n >= 60 && n % 60 === 0) return `${n / 60} 分钟`
@@ -124,16 +183,65 @@ const filtered = computed(() => {
       .some(value => String(value || '').toLowerCase().includes(q))
   })
 })
-const pageCount = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageSize.value)))
+const currentFilter = computed(() => FILTERS.find(f => f.value === filter.value) || FILTERS[0])
+const filterButtonColor = computed(() => filter.value === 'all' ? 'grey' : currentFilter.value.color)
+const sorted = computed(() => {
+  const list = filtered.value.slice()
+  if (!sortBy.value) return list
+  const key = sortBy.value
+  const direction = sortOrder.value === 'desc' ? -1 : 1
+  const valueFor = item => {
+    switch (key) {
+      case 'title': return displayTitle(item)
+      case 'code': return item.code || ''
+      case 'path': return sourcePath(item)
+      case 'status': return STATUS_SORT_ORDER[item.status] ?? 99
+      case 'updated_at': return Number(item.updated_at) || 0
+      case 'attempts': return Number(item.attempts) || 0
+      default: return ''
+    }
+  }
+  return list.sort((a, b) => {
+    const av = valueFor(a)
+    const bv = valueFor(b)
+    const compared = typeof av === 'number' && typeof bv === 'number'
+      ? av - bv
+      : String(av ?? '').localeCompare(String(bv ?? ''), 'zh-CN', { numeric: true, sensitivity: 'base' })
+    return compared * direction
+  })
+})
+const pageCount = computed(() => Math.max(1, Math.ceil(sorted.value.length / pageSize.value)))
 const paged = computed(() => {
   const start = (page.value - 1) * pageSize.value
-  return filtered.value.slice(start, start + pageSize.value)
+  return sorted.value.slice(start, start + pageSize.value)
+})
+const tableRows = computed(() => {
+  if (viewMode.value !== 'group') {
+    return paged.value.map(item => ({ kind: 'item', key: item.key, item }))
+  }
+  const buckets = new Map()
+  for (const item of paged.value) {
+    const status = STATUS[item.status] ? item.status : 'unknown'
+    if (!buckets.has(status)) buckets.set(status, [])
+    buckets.get(status).push(item)
+  }
+  const rows = []
+  for (const status of ['failed', 'unsupported', 'pending', 'done', 'unknown']) {
+    const groupItems = buckets.get(status)
+    if (!groupItems?.length) continue
+    const info = STATUS[status] || { label: '未知', color: 'grey', icon: 'mdi-help-circle-outline' }
+    rows.push({ kind: 'group', key: `group:${status}`, group: { status, info, items: groupItems } })
+    for (const item of groupItems) {
+      rows.push({ kind: 'item', key: `${status}:${item.key}`, item })
+    }
+  }
+  return rows
 })
 const rangeText = computed(() => {
-  if (!filtered.value.length) return '共 0 条记录'
+  if (!sorted.value.length) return '共 0 条记录'
   const start = (page.value - 1) * pageSize.value + 1
-  const end = Math.min(page.value * pageSize.value, filtered.value.length)
-  return `显示 ${start}–${end} / 共 ${filtered.value.length} 条`
+  const end = Math.min(page.value * pageSize.value, sorted.value.length)
+  return `显示 ${start}–${end} / 共 ${sorted.value.length} 条`
 })
 const lastRunText = computed(() => {
   const run = status.value?.last_run || {}
@@ -142,9 +250,12 @@ const lastRunText = computed(() => {
     + `成功 ${run.done || 0}，失败 ${run.failed || 0}`
 })
 
-watch([filtered, pageSize], () => {
+watch([sorted, pageSize], () => {
   if (page.value > pageCount.value) page.value = pageCount.value
   if (page.value < 1) page.value = 1
+})
+watch(keyword, () => {
+  page.value = 1
 })
 
 function filterCount(value) {
@@ -153,6 +264,18 @@ function filterCount(value) {
 function onFilter(value) {
   filter.value = value
   page.value = 1
+}
+function setSort(value) {
+  if (sortBy.value !== value) page.value = 1
+  sortBy.value = value
+  if (!value) sortOrder.value = 'asc'
+}
+function toggleSortOrder() {
+  if (!sortBy.value) return
+  sortOrder.value = sortOrder.value === 'asc' ? 'desc' : 'asc'
+}
+function setViewMode(value) {
+  viewMode.value = value
 }
 function bindingFor(item) {
   return bindings.value.find(row => row.id === item?.binding_id) || null
@@ -185,23 +308,46 @@ function destinationText(item) {
   return item?.status === 'pending' ? '等待处理' : '媒体库路径'
 }
 async function load(silent = false) {
+  const token = loadGate.begin()
   if (!silent) loading.value = true
   try {
     const data = unwrap(await props.api.get(`${base.value}/status`))
+    if (disposed || !loadGate.isCurrent(token)) return false
     if (!data || typeof data !== 'object') throw new Error('后端未返回状态')
     status.value = data
+    const reportsTaskKind = Object.prototype.hasOwnProperty.call(data, 'task_kind')
+    if (!data.running || (reportsTaskKind && data.task_kind && data.task_kind !== 'manual')) {
+      manualPending.value = false
+    }
+    prunePosters()
     loadError.value = ''
+    return true
   } catch (e) {
+    if (disposed || !loadGate.isCurrent(token)) return false
     loadError.value = '读取刮削状态失败：' + errorText(e)
+    return false
   } finally {
-    if (!silent) loading.value = false
+    // 较早的非静默刷新可能被后来的静默轮询/动作刷新取代；只允许最新请求
+    // 收尾 loading，避免旧请求提前熄灭进度条，也避免它永久卡住。
+    if (!disposed && loadGate.isCurrent(token)) loading.value = false
   }
+}
+function scheduleLoad(delay) {
+  const timer = setTimeout(() => {
+    loadTimers.delete(timer)
+    if (!disposed) load(true)
+  }, delay)
+  loadTimers.add(timer)
+}
+function clearLoadTimers() {
+  for (const timer of loadTimers) clearTimeout(timer)
+  loadTimers.clear()
 }
 async function post(path, payload = {}) {
   return unwrap(await props.api.post(`${base.value}${path}`, payload))
 }
 async function runNow() {
-  if (action.value) return
+  if (action.value || retrying.value || manualPending.value) return
   action.value = 'run'
   try {
     const res = await post('/run', { limit: status.value?.run_limit })
@@ -215,27 +361,118 @@ async function runNow() {
   }
 }
 async function stopNow() {
-  if (action.value) return
+  if (action.value || retrying.value) return
+  const legacyManualAtRequest = manualStopUnsupported.value
   action.value = 'stop'
   try {
     const res = await post('/stop')
-    notify(res?.message || '已请求停止')
-    setTimeout(() => load(true), 600)
+    // 新后端允许协作取消手动任务；旧后端的 /stop 也会返回 stopped=true，
+    // 但旧手动 worker 不检查停止标志，那种响应不能当成“已成功停止”。
+    const feedback = stopFeedback(res, legacyManualAtRequest || manualStopUnsupported.value)
+    notify(feedback.text, feedback.color)
+    scheduleLoad(600)
   } catch (e) {
-    notify('停止失败：' + errorText(e), 'error')
+    if (legacyManualAtRequest || manualStopUnsupported.value) {
+      const feedback = stopFeedback(null, true)
+      notify(feedback.text, feedback.color)
+      scheduleLoad(600)
+    } else {
+      notify('停止失败：' + errorText(e), 'error')
+    }
   } finally {
     action.value = ''
   }
 }
+async function retryRows(keys) {
+  if (retrying.value || action.value || deleteSubmitting.value) return
+  const selected = Array.isArray(keys) ? [...new Set(keys.filter(key => typeof key === 'string' && key))] : null
+  if (selected && !selected.length) return
+  retrying.value = selected ? selected[0] : 'all'
+  try {
+    const res = unwrap(await post('/retry', selected ? { keys: selected } : {}))
+    const changed = Number(res?.changed || 0)
+    if (res?.success === false) {
+      notify(res?.message || '重试提交失败', 'error')
+    } else if (!changed) {
+      notify(res?.message || '没有需要重试的失败或无法识别条目', 'info')
+    } else if (!res?.started) {
+      notify(`已重置 ${changed} 条记录，但未能启动巡检：${res?.message || '未知原因'}`, 'warning')
+    } else {
+      notify(res?.message || `已重置 ${changed} 条记录，正在重试`)
+    }
+    await load(true)
+  } catch (e) {
+    notify('重试失败：' + errorText(e), 'error')
+  } finally {
+    retrying.value = ''
+  }
+}
+function forgetPoster(key) {
+  const state = posterState[key]
+  if (state?.url) {
+    try { URL.revokeObjectURL(state.url) } catch (_) { /* already revoked */ }
+  }
+  delete posterState[key]
+}
+function invalidatePosters(keys) {
+  for (const key of keys) forgetPoster(key)
+}
+function posterVersion(item) {
+  return `${Number(item?.updated_at) || 0}:${Number(item?.cover_refreshed_at) || 0}:${item?.poster || ''}`
+}
+function prunePosters() {
+  const active = new Set(items.value.map(item => item.key))
+  for (const key of Object.keys(posterState)) {
+    if (!active.has(key)) forgetPoster(key)
+  }
+}
+async function loadPoster(item) {
+  const key = item?.key
+  if (!key || item?.status !== 'done') return
+  const version = posterVersion(item)
+  const old = posterState[key]
+  if (old?.version === version) {
+    if (old.loading || old.loaded) return
+    // 临时失败不把封面永久判死；轮询超过退避时间后允许重新获取。
+    if (old.failed && Date.now() - (old.failedAt || 0) < 15000) return
+  }
+  if (old?.url) {
+    try { URL.revokeObjectURL(old.url) } catch (_) { /* already revoked */ }
+  }
+  const requestId = Symbol('poster')
+  posterState[key] = { requestId, version, loading: true, loaded: false, failed: false, url: '' }
+  try {
+    const res = await props.api.get(`${base.value}/poster`, {
+      params: { key, t: Date.now() },
+      responseType: 'blob',
+    })
+    const blob = res?.data !== undefined ? res.data : res
+    if (!(blob instanceof Blob) || !/^image\/(jpeg|png|webp)$/.test(blob.type || '')) {
+      throw new Error('封面响应不是图片')
+    }
+    // A row may have been removed or force-reloaded while this was pending.
+    if (posterState[key]?.requestId !== requestId) return
+    const url = URL.createObjectURL(blob)
+    posterState[key] = { requestId, version, loading: false, loaded: true, failed: false, url }
+  } catch (_) {
+    if (posterState[key]?.requestId === requestId) {
+      posterState[key] = { requestId, version, loading: false, loaded: false, failed: true, failedAt: Date.now(), url: '' }
+    }
+  }
+}
+function loadVisiblePosters() {
+  for (const item of paged.value) loadPoster(item)
+}
 function askDelete(item) {
-  if (!item || action.value || deleteSubmitting.value) return
+  if (!item || action.value || retrying.value || deleteSubmitting.value) return
   deleteTarget.value = item
   deleteSource.value = false
   deleteDestination.value = false
   deleteOpen.value = true
 }
 async function confirmDelete() {
-  if (!deleteTarget.value || deleteSubmitting.value) return
+  if (!deleteTarget.value || deleteSubmitting.value || retrying.value) return
+  const removedKey = deleteTarget.value.key
   deleteSubmitting.value = true
   try {
     const result = unwrap(await props.api.delete(`${base.value}/items`, {
@@ -253,6 +490,7 @@ async function confirmDelete() {
     }
     deleteOpen.value = false
     deleteTarget.value = null
+    invalidatePosters([removedKey])
     notify(result.message || '已删除刮削记录')
     await load(true)
   } catch (e) {
@@ -263,7 +501,7 @@ async function confirmDelete() {
 }
 
 function openMatch(item, tab) {
-  if (!item) return
+  if (!item || retrying.value) return
   // 让上一次弹窗里仍在途的请求失效，避免迟到错误串到新表单。
   searchSeq += 1
   submitSeq += 1
@@ -277,6 +515,9 @@ function openMatch(item, tab) {
   codeError.value = ''
   searchError.value = ''
   searching.value = false
+  // 关闭弹窗后重开时，旧请求已由 submitSeq 作废，不能让它遗留的
+  // matchSubmitting=true 锁住新弹窗。
+  matchSubmitting.value = false
   matchOpen.value = true
   if (tab === 'search') nextTick(() => runSearch())
 }
@@ -317,9 +558,10 @@ async function runSearch() {
   }
 }
 async function submitMatch(extra) {
-  if (matchSubmitting.value || !matchTarget.value) return
+  if (matchSubmitting.value || retrying.value || !matchTarget.value) return
   const tab = matchTab.value === 'search' ? 'search' : 'code'
   const seq = ++submitSeq
+  const targetKey = matchTarget.value.key
   const fail = message => {
     if (tab === 'search') searchError.value = message
     else codeError.value = message
@@ -328,17 +570,28 @@ async function submitMatch(extra) {
   if (tab === 'search') searchError.value = ''
   else codeError.value = ''
   try {
-    const payload = { key: matchTarget.value.key, ...extra }
+    const payload = { key: targetKey, ...extra }
     const res = unwrap(await post('/manual_match', payload))
-    if (seq !== submitSeq || !matchOpen.value) return
-    if (!res?.started) {
+    const started = res?.started === true
+    if (started) {
+      // 即使弹窗已被关闭/重开，只要后端确实启动了手动任务，就要记录它，
+      // 并作废提交前发出的 status 读取，避免旧的 running=false 立即清掉标记。
+      manualPending.value = true
+      loadGate.invalidate()
+      loading.value = false
+      invalidatePosters([targetKey])
+      scheduleLoad(120)
+      scheduleLoad(500)
+      scheduleLoad(1800)
+    }
+    const stillCurrent = seq === submitSeq && matchOpen.value
+    if (!stillCurrent) return
+    if (!started) {
       fail(res?.message || '无法开始这次匹配')
       return
     }
     matchOpen.value = false
     notify(res.message || '已提交手动匹配')
-    setTimeout(() => load(true), 500)
-    setTimeout(() => load(true), 1800)
   } catch (e) {
     if (seq === submitSeq && matchOpen.value) fail('提交失败：' + errorText(e))
   } finally {
@@ -364,20 +617,27 @@ function chooseCandidate(candidate) {
 
 let pollTimer = null
 onMounted(() => {
+  disposed = false
   load()
+  watch(paged, loadVisiblePosters, { immediate: true })
   pollTimer = setInterval(() => {
     if (!document.hidden && !matchOpen.value) load(true)
   }, 3000)
 })
 onBeforeUnmount(() => {
+  disposed = true
+  loadGate.invalidate()
   if (pollTimer) clearInterval(pollTimer)
+  pollTimer = null
+  clearLoadTimers()
+  invalidatePosters(Object.keys(posterState))
 })
 </script>
 
 <template>
-  <section class="ra-page transfer-history-desktop-page" :class="{ 'ra-page--compact': compact }">
-    <header class="transfer-history-desktop-toolbar ra-toolbar">
-      <div class="min-w-0 flex-1">
+  <section class="ra-page" :class="{ 'ra-page--compact': compact }">
+    <header class="ra-toolbar">
+      <div class="ra-heading">
         <h2 class="ms-1 truncate text-2xl font-bold leading-7 text-high-emphasis sm:overflow-visible sm:text-3xl sm:leading-9 md:mb-0">
           <span class="text-moviepilot">浣熊刮削</span>
         </h2>
@@ -385,13 +645,38 @@ onBeforeUnmount(() => {
           <v-chip size="small" variant="tonal" class="ra-count-chip" :title="lastRunText">
             共 {{ items.length }} 条记录<template v-if="status"> · 成功 {{ Number(counts.done || 0) }} · 失败 {{ Number(counts.failed || 0) }} · 无法识别 {{ Number(counts.unsupported || 0) }}</template>
           </v-chip>
-          <span v-if="status" class="ra-run-note">MetaTube 自动巡检 · 每 {{ intervalText }}一次 · 每轮最多 {{ status.run_limit || 5 }} 条</span>
+          <v-btn
+            v-if="retryableCount"
+            size="small"
+            rounded="pill"
+            variant="tonal"
+            color="warning"
+            prepend-icon="mdi-refresh"
+            :loading="Boolean(retrying)"
+            :disabled="running || Boolean(action) || Boolean(retrying) || deleteSubmitting"
+            title="重置失败与无法识别条目的退避，并立即开始重试"
+            @click="retryRows()"
+          >重试失败项 {{ retryableCount }}</v-btn>
+          <v-btn
+            size="default"
+            rounded="pill"
+            variant="flat"
+            class="ra-run-button"
+            :color="runButtonColor"
+            :prepend-icon="runButtonIcon"
+            :loading="runButtonLoading"
+            :disabled="runButtonDisabled"
+            :title="runButtonTitle"
+            :aria-label="runButtonTitle"
+            @click="running ? stopNow() : runNow()"
+          >{{ runButtonLabel }}</v-btn>
+          <span v-if="status" class="ra-run-note" :title="lastRunText">自动巡检 · 每 {{ intervalText }}一次 · 每轮最多 {{ status.run_limit || 5 }} 条</span>
         </div>
       </div>
-      <div class="transfer-history-desktop-tools ra-tools">
+      <div class="ra-tools">
         <v-text-field
           v-model="keyword"
-          class="transfer-history-desktop-search ra-search"
+          class="ra-search"
           placeholder="搜索番号、标题或种子"
           variant="solo"
           flat
@@ -402,51 +687,126 @@ onBeforeUnmount(() => {
           prepend-inner-icon="mdi-magnify"
           aria-label="搜索刮削记录"
         />
+        <v-menu location="bottom end">
+          <template #activator="{ props }">
+            <v-btn
+              v-bind="props"
+              icon
+              class="ra-tool-button"
+              :color="filterButtonColor"
+              :variant="filter === 'all' ? 'text' : 'tonal'"
+              aria-label="状态筛选"
+              title="状态筛选"
+            >
+              <v-icon :icon="currentFilter.icon" />
+            </v-btn>
+          </template>
+          <v-card min-width="200" rounded="lg">
+            <v-list class="px-2 py-1">
+              <v-list-subheader>状态筛选</v-list-subheader>
+              <v-list-item
+                v-for="f in FILTERS"
+                :key="f.value"
+                :active="filter === f.value"
+                @click="onFilter(f.value)"
+              >
+                <template #prepend><v-icon :icon="f.icon" :color="f.color" /></template>
+                <v-list-item-title>{{ f.label }}</v-list-item-title>
+                <template #append>
+                  <span class="ra-menu-count">{{ filterCount(f.value) }}</span>
+                  <v-icon v-if="filter === f.value" icon="mdi-check" color="primary" />
+                </template>
+              </v-list-item>
+            </v-list>
+          </v-card>
+        </v-menu>
+        <v-menu location="bottom end" :close-on-content-click="false">
+          <template #activator="{ props }">
+            <v-btn
+              v-bind="props"
+              icon
+              variant="text"
+              class="ra-tool-button"
+              :color="sortBy ? 'primary' : 'grey'"
+              aria-label="本页排序"
+              title="本页排序"
+            >
+              <v-icon icon="mdi-sort-variant" />
+            </v-btn>
+          </template>
+          <v-card min-width="220" rounded="lg">
+            <v-list class="px-2 py-1">
+              <v-list-subheader>本页排序</v-list-subheader>
+              <v-list-item :active="!sortBy" @click="setSort('')">
+                <v-list-item-title>默认顺序</v-list-item-title>
+                <template #append><v-icon v-if="!sortBy" icon="mdi-check" color="primary" /></template>
+              </v-list-item>
+              <v-list-item
+                v-for="option in SORT_OPTIONS"
+                :key="option.value"
+                :active="sortBy === option.value"
+                @click="setSort(option.value)"
+              >
+                <v-list-item-title>{{ option.title }}</v-list-item-title>
+                <template #append><v-icon v-if="sortBy === option.value" icon="mdi-check" color="primary" /></template>
+              </v-list-item>
+              <v-divider />
+              <v-list-item :disabled="!sortBy" @click="toggleSortOrder">
+                <template #prepend>
+                  <v-icon :icon="sortOrder === 'desc' ? 'mdi-sort-descending' : 'mdi-sort-ascending'" />
+                </template>
+                <v-list-item-title>{{ sortOrder === 'desc' ? '升序' : '降序' }}</v-list-item-title>
+              </v-list-item>
+            </v-list>
+          </v-card>
+        </v-menu>
+        <v-menu location="bottom end">
+          <template #activator="{ props }">
+            <v-btn
+              v-bind="props"
+              icon
+              variant="text"
+              class="ra-tool-button"
+              :color="viewMode === 'group' ? 'primary' : 'grey'"
+              aria-label="显示方式"
+              title="显示方式"
+            >
+              <v-icon :icon="viewMode === 'group' ? 'mdi-format-list-group' : 'mdi-format-list-bulleted'" />
+            </v-btn>
+          </template>
+          <v-card min-width="200" rounded="lg">
+            <v-list class="px-2 py-1">
+              <v-list-item
+                :active="viewMode === 'list'"
+                prepend-icon="mdi-format-list-bulleted"
+                @click="setViewMode('list')"
+              >
+                <v-list-item-title>列表模式</v-list-item-title>
+              </v-list-item>
+              <v-list-item
+                :active="viewMode === 'group'"
+                prepend-icon="mdi-format-list-group"
+                @click="setViewMode('group')"
+              >
+                <v-list-item-title>分组模式</v-list-item-title>
+              </v-list-item>
+            </v-list>
+          </v-card>
+        </v-menu>
         <v-btn
-          v-if="running"
-          icon="mdi-stop"
-          variant="tonal"
-          color="error"
-          :loading="action === 'stop'"
-          :disabled="Boolean(action) && action !== 'stop'"
-          title="停止当前巡检"
-          aria-label="停止当前巡检"
-          @click="stopNow"
-        />
-        <v-btn
-          icon="mdi-play"
-          variant="tonal"
-          color="primary"
-          :loading="action === 'run'"
-          :disabled="running || !enabled || Boolean(action)"
-          title="立即巡检一次"
-          aria-label="立即巡检一次"
-          @click="runNow"
-        />
-        <v-btn
-          icon="mdi-refresh"
-          variant="tonal"
+          icon
+          variant="text"
+          class="ra-tool-button"
           :loading="loading && Boolean(status)"
           :disabled="Boolean(action)"
           title="刷新刮削记录"
           aria-label="刷新刮削记录"
           @click="load()"
-        />
+        >
+          <v-icon icon="mdi-refresh" />
+        </v-btn>
       </div>
     </header>
-
-    <div class="ra-filter-row" role="group" aria-label="按刮削状态筛选">
-      <v-chip
-        v-for="f in FILTERS"
-        :key="f.value"
-        :color="filter === f.value ? (f.value === 'all' ? 'primary' : STATUS[f.value]?.color) : undefined"
-        :variant="filter === f.value ? 'flat' : 'tonal'"
-        :prepend-icon="f.icon"
-        size="small"
-        @click="onFilter(f.value)"
-      >{{ f.label }} {{ filterCount(f.value) }}</v-chip>
-      <span class="ra-filter-hint">{{ running ? '正在巡检，记录会自动刷新…' : lastRunText }}</span>
-    </div>
 
     <v-progress-linear v-if="running" indeterminate color="primary" rounded />
     <v-alert v-if="loadError" type="error" variant="tonal" density="compact" closable @click:close="loadError = ''">{{ loadError }}</v-alert>
@@ -461,101 +821,136 @@ onBeforeUnmount(() => {
     <v-table v-if="!status && loading" class="ra-history-table ra-history-table--loading">
       <div class="ra-loading"><v-progress-circular indeterminate color="primary" size="34" /><span>正在读取刮削记录…</span></div>
     </v-table>
-    <div v-else-if="!filtered.length" class="ra-empty transfer-history-desktop-empty">
+    <div v-else-if="!filtered.length" class="ra-empty">
       <v-icon size="48" icon="mdi-movie-open-outline" />
       <div class="ra-empty-title">{{ items.length ? '没有符合筛选条件的记录' : '还没有刮削记录' }}</div>
       <div class="ra-empty-text">{{ items.length ? '换一个状态或关键词试试。' : '自动巡检开始后，扫描过的种子、成功与失败结果都会显示在这里。' }}</div>
       <v-btn v-if="items.length" variant="tonal" size="small" @click="keyword = ''; onFilter('all')">清除筛选</v-btn>
     </div>
-    <v-table v-else class="ra-history-table transfer-history-desktop-virtual">
+    <v-table v-else class="ra-history-table">
       <tbody>
-        <tr v-for="item in paged" :key="item.key" class="transfer-history-desktop-record-row">
-          <td>
-            <article class="transfer-history-desktop-record ra-record" :class="`ra-record--${item.status || 'pending'}`">
-              <div class="ra-row-state" :title="statusInfo(item).label">
-                <v-icon :icon="statusInfo(item).icon" :color="statusInfo(item).color" size="20" />
+        <template v-for="row in tableRows" :key="row.key">
+          <tr v-if="row.kind === 'group'" class="ra-group-row">
+            <td>
+              <div class="ra-group-head">
+                <span class="ra-group-title">
+                  <v-icon :icon="row.group.info.icon" :color="row.group.info.color" size="18" />
+                  <strong>{{ row.group.info.label }}</strong>
+                </span>
+                <v-chip :color="row.group.info.color" size="x-small" variant="tonal">{{ row.group.items.length }} 条</v-chip>
+                <span class="ra-group-note">按状态分组 · 当前页</span>
               </div>
-              <div class="transfer-history-desktop-media-cell">
-                <div class="transfer-history-desktop-poster-frame rounded-md" aria-hidden="true">
-                  <div class="transfer-history-desktop-poster-placeholder ra-poster-placeholder">
-                    <v-icon icon="mdi-filmstrip-box-multiple" size="22" />
+            </td>
+          </tr>
+          <tr v-else class="ra-record-row">
+            <td>
+              <article class="ra-record" :class="`ra-record--${row.item.status || 'pending'}`">
+                <div class="ra-row-state" :title="statusInfo(row.item).label">
+                  <v-icon :icon="statusInfo(row.item).icon" :color="statusInfo(row.item).color" size="20" />
+                </div>
+                <div class="ra-cell">
+                  <div class="ra-poster-frame rounded-md">
+                    <img
+                      v-if="posterState[row.item.key]?.url"
+                      class="ra-poster-image"
+                      :src="posterState[row.item.key].url"
+                      alt=""
+                      draggable="false"
+                    >
+                    <div v-else class="ra-poster-placeholder" aria-hidden="true">
+                      <v-progress-circular
+                        v-if="posterState[row.item.key]?.loading"
+                        indeterminate
+                        size="16"
+                        width="2"
+                      />
+                      <v-icon icon="mdi-filmstrip-box-multiple" size="22" />
+                    </div>
+                  </div>
+                  <div class="ra-identity">
+                    <strong :title="displayTitle(row.item)">{{ displayTitle(row.item) }}</strong>
+                    <small :title="subtitle(row.item)">{{ subtitle(row.item) }}</small>
                   </div>
                 </div>
-                <div class="transfer-history-desktop-record__identity">
-                  <strong :title="displayTitle(item)">{{ displayTitle(item) }}</strong>
-                  <small :title="subtitle(item)">{{ subtitle(item) }}</small>
-                </div>
-              </div>
-              <div class="transfer-history-desktop-record__paths">
-                <div
-                  class="transfer-history-desktop-record__path transfer-history-path--source"
-                  :class="{ 'transfer-history-path--linked': item.status === 'done' }"
-                  :title="sourcePath(item)"
-                >
-                  <span class="transfer-history-path-node" aria-hidden="true"></span>
-                  <span class="transfer-history-path-storage">{{ item.binding_name || '下载' }}</span>
-                  <span class="transfer-history-desktop-record__path-text ra-path-text">{{ sourcePath(item) }}</span>
-                </div>
-                <div
-                  class="transfer-history-desktop-record__path"
-                  :class="hasError(item) ? 'ra-path-error' : 'transfer-history-path--destination'"
-                  :title="destinationText(item)"
-                >
-                  <span class="transfer-history-path-node" aria-hidden="true"></span>
-                  <span class="transfer-history-path-storage">{{ hasError(item) ? '原因' : '媒体库' }}</span>
-                  <span class="transfer-history-desktop-record__path-text ra-path-text">{{ destinationText(item) }}</span>
-                </div>
-              </div>
-              <div class="transfer-history-desktop-record__facts">
-                <div class="transfer-history-desktop-record__status">
-                  <v-chip :color="statusInfo(item).color" size="small" variant="tonal">{{ statusInfo(item).label }}</v-chip>
-                  <v-btn
-                    icon
-                    variant="text"
-                    color="default"
-                    :disabled="deleteSubmitting"
-                    :aria-label="`${displayTitle(item)} 的更多操作`"
-                    :title="`${displayTitle(item)} 的更多操作`"
+                <div class="ra-paths">
+                  <div
+                    class="ra-path ra-path--source"
+                    :class="{ 'ra-path--linked': row.item.status === 'done' }"
+                    :title="sourcePath(row.item)"
                   >
-                    <v-icon icon="mdi-dots-vertical" />
-                    <v-menu activator="parent" close-on-content-click>
-                      <v-list>
-                        <v-list-item
-                          :disabled="Boolean(action) || deleteSubmitting"
-                          @click="openMatch(item, 'code')"
-                        >
-                          <template #prepend><v-icon icon="mdi-redo-variant" /></template>
-                          <v-list-item-title>重新匹配</v-list-item-title>
-                        </v-list-item>
-                        <v-list-item
-                          base-color="error"
-                          :disabled="Boolean(action) || deleteSubmitting || running"
-                          @click="askDelete(item)"
-                        >
-                          <template #prepend><v-icon icon="mdi-trash-can-outline" /></template>
-                          <v-list-item-title>{{ running ? '正在巡检，完成后再删除' : '删除' }}</v-list-item-title>
-                        </v-list-item>
-                      </v-list>
-                    </v-menu>
-                  </v-btn>
+                    <span class="ra-path-node" aria-hidden="true"></span>
+                    <span class="ra-storage">{{ row.item.binding_name || '下载' }}</span>
+                    <span class="ra-path-text">{{ sourcePath(row.item) }}</span>
+                  </div>
+                  <div
+                    class="ra-path"
+                    :class="hasError(row.item) ? 'ra-path--error' : 'ra-path--destination'"
+                    :title="destinationText(row.item)"
+                  >
+                    <span class="ra-path-node" aria-hidden="true"></span>
+                    <span class="ra-storage">{{ hasError(row.item) ? '原因' : '媒体库' }}</span>
+                    <span class="ra-path-text">{{ destinationText(row.item) }}</span>
+                  </div>
                 </div>
-                <div class="transfer-history-desktop-record__metadata num">
-                  <v-chip v-if="item.stage" size="x-small" variant="tonal">{{ item.stage }}</v-chip>
-                  <span v-if="item.code">{{ item.code }}</span>
-                  <time :datetime="fullTime(item.updated_at)" :title="fullTime(item.updated_at)">{{ formatTime(item.updated_at) }}</time>
+                <div class="ra-facts">
+                  <div class="ra-status">
+                    <v-chip :color="statusInfo(row.item).color" size="small" variant="tonal">{{ statusInfo(row.item).label }}</v-chip>
+                    <v-btn
+                      icon
+                      variant="text"
+                      color="default"
+                      :disabled="deleteSubmitting"
+                      :aria-label="`${displayTitle(row.item)} 的更多操作`"
+                      :title="`${displayTitle(row.item)} 的更多操作`"
+                    >
+                      <v-icon icon="mdi-dots-vertical" />
+                      <v-menu activator="parent" close-on-content-click>
+                        <v-list>
+                          <v-list-item
+                            :disabled="Boolean(action) || Boolean(retrying) || deleteSubmitting || running"
+                            v-if="['failed', 'unsupported'].includes(row.item.status)"
+                            @click="retryRows([row.item.key])"
+                          >
+                            <template #prepend><v-icon icon="mdi-refresh" /></template>
+                            <v-list-item-title>重试此条</v-list-item-title>
+                          </v-list-item>
+                          <v-list-item
+                            :disabled="Boolean(action) || Boolean(retrying) || deleteSubmitting || running"
+                            @click="openMatch(row.item, 'code')"
+                          >
+                            <template #prepend><v-icon icon="mdi-redo-variant" /></template>
+                            <v-list-item-title>重新匹配</v-list-item-title>
+                          </v-list-item>
+                          <v-list-item
+                            base-color="error"
+                            :disabled="Boolean(action) || Boolean(retrying) || deleteSubmitting || running"
+                            @click="askDelete(row.item)"
+                          >
+                            <template #prepend><v-icon icon="mdi-trash-can-outline" /></template>
+                            <v-list-item-title>{{ running ? '正在巡检，完成后再删除' : '删除' }}</v-list-item-title>
+                          </v-list-item>
+                        </v-list>
+                      </v-menu>
+                    </v-btn>
+                  </div>
+                  <div class="ra-metadata num">
+                    <v-chip v-if="row.item.stage" size="x-small" variant="tonal">{{ row.item.stage }}</v-chip>
+                    <span v-if="row.item.code">{{ row.item.code }}</span>
+                    <time :datetime="fullTime(row.item.updated_at)" :title="fullTime(row.item.updated_at)">{{ formatTime(row.item.updated_at) }}</time>
+                  </div>
                 </div>
-              </div>
-            </article>
-          </td>
-        </tr>
+              </article>
+            </td>
+          </tr>
+        </template>
       </tbody>
     </v-table>
 
-    <footer v-if="status && filtered.length" class="ra-pagination transfer-history-desktop-pagination">
+    <footer v-if="status && filtered.length" class="ra-pagination">
       <v-select
         v-model="pageSize"
         :items="pageSizes"
-        class="ra-page-size transfer-history-pagination__size"
+        class="ra-page-size"
         variant="solo"
         flat
         rounded="pill"
@@ -602,7 +997,7 @@ onBeforeUnmount(() => {
                 variant="outlined"
                 prepend-inner-icon="mdi-barcode"
                 placeholder="例如 ABC-123 或 FC2-PPV-1234567"
-                hint="按番号在 MetaTube 中重新获取标题、演员、标签、NFO 和封面"
+                hint="按番号在已启用的刮削源中重新获取标题、演员、标签、NFO 和封面"
                 persistent-hint
                 autofocus
                 @keyup.enter="submitCode"
@@ -735,47 +1130,98 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.ra-page{display:flex;flex-direction:column;gap:12px;min-inline-size:0;min-block-size:0;flex:0 0 auto;overflow:hidden;padding:4px 2px 0;block-size:calc(100vh - 112px);block-size:calc(100dvh - 112px)}
+.ra-page{display:flex;flex-direction:column;gap:.75rem;min-inline-size:0;min-block-size:0;flex:0 0 auto;overflow:hidden;padding:4px 2px 0;block-size:calc(100vh - 112px);block-size:calc(100dvh - 112px)}
 .ra-page--compact{block-size:min(76vh,760px);max-height:76vh;overflow:hidden;padding-inline:2px}
-.ra-toolbar{flex:0 0 auto;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:12px}
-.ra-count-line{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;margin-top:6px;margin-inline-start:4px}
+.ra-toolbar{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.75rem}
+.ra-heading{flex:1 1 20rem;min-inline-size:0}
+.ra-count-line{display:flex;align-items:center;flex-wrap:wrap;gap:8px 10px;margin-top:6px;margin-inline-start:4px}
 .ra-count-chip{font-variant-numeric:tabular-nums}
+.ra-run-button{min-block-size:36px;block-size:36px;padding-inline:1rem;font-size:.88rem;font-weight:700;letter-spacing:0;text-transform:none;box-shadow:0 4px 14px rgba(var(--v-theme-primary),.32)}
+.ra-run-button.v-btn--variant-flat:not(.v-btn--disabled){background:rgb(var(--v-theme-primary))!important;color:rgb(var(--v-theme-on-primary))!important}
+.ra-run-button.v-btn--disabled{box-shadow:none;opacity:.55}
 .ra-run-note{font-size:.8rem;line-height:1.5;color:rgba(var(--v-theme-on-surface),.82)}
-.ra-tools{justify-content:flex-end;gap:6px;min-inline-size:0;flex-wrap:wrap}
-.ra-search{inline-size:clamp(13rem,26vw,22rem);flex:0 1 auto;margin-inline-end:6px}
-.ra-filter-row{flex:0 0 auto;display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding-inline:4px;min-block-size:30px}
-.ra-filter-hint{flex:1 1 14rem;min-inline-size:0;overflow:hidden;margin-inline-start:auto;font-size:.78rem;line-height:1.5;color:rgba(var(--v-theme-on-surface),.78);text-align:end;text-overflow:ellipsis;white-space:nowrap}
-.ra-page .ra-history-table{flex:1 1 auto;min-block-size:140px;overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain;color:rgba(var(--v-theme-on-surface),.92)}
-.ra-history-table--loading{display:flex;align-items:center;justify-content:center;min-block-size:220px;border:var(--app-grouped-list-border);border-radius:var(--app-surface-radius);background:var(--app-grouped-list-background);box-shadow:var(--app-card-rest-shadow);backdrop-filter:var(--app-grouped-list-backdrop-filter);-webkit-backdrop-filter:var(--app-grouped-list-backdrop-filter)}
-[data-theme="glass"] .ra-page .ra-history-table--loading{border:1px solid var(--glass-border)!important;background:var(--glass-v3-card-background)!important;box-shadow:var(--glass-v3-surface-edge,inset 0 1px 0 var(--glass-highlight)),var(--glass-v3-shadow)!important;backdrop-filter:var(--glass-native-surface-backdrop-filter)!important;-webkit-backdrop-filter:var(--glass-native-surface-backdrop-filter)!important}
+.ra-tools{display:flex;align-items:center;justify-content:flex-end;flex-wrap:nowrap;gap:.25rem;min-inline-size:0;flex:0 1 auto}
+.ra-search{inline-size:clamp(12rem,24vw,24rem);flex:0 1 auto;margin-inline-end:.5rem}
+.ra-search :deep(.v-field){border:1px solid var(--mp-reading-border,rgba(var(--v-theme-on-surface),.14))!important;border-radius:9999px;background:var(--mp-reading-surface,rgba(var(--v-theme-surface),.72))!important;box-shadow:none!important;min-block-size:2.625rem}
+[data-theme="glass"] .ra-search :deep(.v-field){-webkit-backdrop-filter:none!important;backdrop-filter:none!important;background-image:none!important}
+.ra-search :deep(.v-field__outline),.ra-search :deep(.v-field__overlay){display:none}
+.ra-search :deep(.v-field__prepend-inner){color:rgba(var(--v-theme-on-surface),.45)}
+[data-theme="glass"] .ra-search :deep(.v-field__prepend-inner),[data-theme="glass"] .ra-search :deep(input::placeholder){color:var(--mp-muted-fg,rgba(var(--v-theme-on-surface),.62))!important;opacity:1}
+.ra-tool-button{flex:0 0 auto}
+[data-theme="glass"] .ra-page .ra-tool-button{border:1px solid var(--mp-reading-border,rgba(var(--v-theme-on-surface),.14));background:var(--mp-reading-surface,rgba(var(--v-theme-surface),.62))!important}
+.ra-menu-count{margin-inline-start:auto;padding-inline-start:1rem;font-size:.78rem;font-variant-numeric:tabular-nums;color:rgba(var(--v-theme-on-surface),.55)}
+.ra-page .ra-history-table{flex:1 1 auto;min-block-size:140px;overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain;color:rgba(var(--v-theme-on-surface),.92);border:var(--app-grouped-list-border,1px solid rgba(var(--v-theme-on-surface),.1));border-radius:var(--app-surface-radius,16px);background:var(--app-grouped-list-background,rgba(var(--v-theme-surface),.62));box-shadow:var(--app-card-rest-shadow,none);backdrop-filter:var(--app-grouped-list-backdrop-filter,none);-webkit-backdrop-filter:var(--app-grouped-list-backdrop-filter,none)}
+[data-theme="glass"] .ra-page .ra-history-table{border:1px solid var(--glass-border)!important;background:var(--glass-v3-card-background)!important;box-shadow:var(--glass-v3-surface-edge,inset 0 1px 0 var(--glass-highlight)),var(--glass-v3-shadow)!important;backdrop-filter:var(--glass-native-surface-backdrop-filter)!important;-webkit-backdrop-filter:var(--glass-native-surface-backdrop-filter)!important}
+.ra-page .ra-history-table :deep(.v-table__wrapper){padding-inline:0;border-radius:inherit}
+.ra-page .ra-history-table :deep(table){table-layout:fixed;inline-size:100%}
+.ra-page .ra-history-table :deep(tbody > tr > td){padding:0!important;border:0!important;block-size:auto!important;background:transparent!important}
+.ra-page .ra-history-table :deep(tbody > tr:hover > td){background:transparent!important}
+.ra-history-table--loading{display:flex;align-items:center;justify-content:center;min-block-size:220px}
 .ra-loading{display:flex;align-items:center;justify-content:center;gap:12px;padding:64px 16px;color:rgba(var(--v-theme-on-surface),var(--v-medium-emphasis-opacity))}
-.ra-empty{flex:1 1 auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;min-block-size:260px;padding:36px 20px;border:var(--app-grouped-list-border);border-radius:var(--app-surface-radius);background:var(--app-grouped-list-background);box-shadow:var(--app-card-rest-shadow);backdrop-filter:var(--app-grouped-list-backdrop-filter);-webkit-backdrop-filter:var(--app-grouped-list-backdrop-filter);color:rgba(var(--v-theme-on-surface),.76);text-align:center}
+.ra-empty{flex:1 1 auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;min-block-size:260px;padding:36px 20px;border:var(--app-grouped-list-border,1px solid rgba(var(--v-theme-on-surface),.1));border-radius:var(--app-surface-radius,16px);background:var(--app-grouped-list-background,rgba(var(--v-theme-surface),.62));box-shadow:var(--app-card-rest-shadow,none);backdrop-filter:var(--app-grouped-list-backdrop-filter,none);-webkit-backdrop-filter:var(--app-grouped-list-backdrop-filter,none);color:rgba(var(--v-theme-on-surface),.76);text-align:center}
 [data-theme="glass"] .ra-page .ra-empty{border:1px solid var(--glass-border)!important;background:var(--glass-v3-card-background)!important;box-shadow:var(--glass-v3-surface-edge,inset 0 1px 0 var(--glass-highlight)),var(--glass-v3-shadow)!important;backdrop-filter:var(--glass-native-surface-backdrop-filter)!important;-webkit-backdrop-filter:var(--glass-native-surface-backdrop-filter)!important}
 .ra-empty-title{font-size:1.05rem;font-weight:600;color:rgba(var(--v-theme-on-surface),.86)}
 .ra-empty-text{font-size:.85rem;max-inline-size:30rem;line-height:1.6}
-.ra-poster-placeholder{display:flex;align-items:center;justify-content:center;color:rgba(var(--v-theme-on-surface),.5);background:linear-gradient(145deg,rgba(var(--v-theme-primary),.24),rgba(var(--v-theme-primary),.05))}
+.ra-group-row{background:transparent}
+.ra-group-head{display:flex;align-items:center;gap:.625rem;min-block-size:2.5rem;padding:.5rem 1rem;border-block-end:1px solid var(--mp-list-row-divider,rgba(var(--v-theme-on-surface),.08));background:var(--mp-list-group-bg,rgba(var(--v-theme-on-surface),.045));font-size:.84rem}
+.ra-group-title{display:inline-flex;align-items:center;gap:.35rem;color:rgba(var(--v-theme-on-surface),.88)}
+.ra-group-title strong{font-weight:650}
+.ra-group-note{margin-inline-start:auto;font-size:.75rem;color:rgba(var(--v-theme-on-surface),.52)}
+.ra-page .ra-record{display:grid;grid-template-columns:36px minmax(16rem,32rem) minmax(0,1fr) minmax(14rem,19rem);align-items:center;gap:.75rem;min-inline-size:0;padding:.625rem 1rem;border:0;border-block-end:1px solid var(--mp-list-row-divider,rgba(var(--v-theme-on-surface),.08));border-radius:0;background:transparent;box-shadow:none;transition:background-color .15s ease}
+.ra-page .ra-record:hover{background:var(--mp-list-row-hover,rgba(var(--v-theme-on-surface),.04))}
 .ra-row-state{display:flex;align-items:center;justify-content:center;min-block-size:36px}
-.ra-path-text{overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow-wrap:anywhere}
-.ra-path-error .transfer-history-path-storage{color:rgb(var(--v-theme-error))}
-.ra-path-error .ra-path-text{color:rgba(var(--v-theme-error),.9)}
-.ra-record--pending .transfer-history-desktop-record__identity strong{font-weight:600}
+.ra-cell{display:flex;align-items:center;gap:.625rem;min-inline-size:0;padding-block:.375rem}
+.ra-poster-frame{overflow:hidden;flex:0 0 2.625rem;inline-size:2.625rem;block-size:3.9375rem;max-inline-size:2.625rem;max-block-size:3.9375rem;min-inline-size:2.625rem;min-block-size:3.9375rem;background:rgba(var(--v-theme-on-surface),.08)}
+.ra-poster-image{display:block;inline-size:100%;block-size:100%;object-fit:cover;object-position:center;user-select:none}
+.ra-poster-placeholder{display:flex;align-items:center;justify-content:center;inline-size:100%;block-size:100%;color:rgba(var(--v-theme-on-surface),.5);background:linear-gradient(145deg,rgba(var(--v-theme-primary),.24),rgba(var(--v-theme-primary),.05))}
+.ra-identity{display:flex;flex-direction:column;gap:.375rem;min-inline-size:0}
+.ra-identity strong,.ra-identity small{overflow:hidden;text-overflow:ellipsis}
+.ra-page .ra-identity strong{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow-wrap:anywhere;white-space:normal;font-size:var(--mp-text-title,1rem);line-height:1.35}
+.ra-identity small{white-space:nowrap;color:rgba(var(--v-theme-on-surface),var(--v-medium-emphasis-opacity))}
+.ra-paths{display:grid;grid-template-columns:.75rem max-content minmax(0,1fr);column-gap:.625rem;row-gap:10px;align-content:center;min-inline-size:0;--ra-node-offset:calc(.675rem - 4.5px);--ra-path-gap:10px}
+.ra-path{display:contents;font-size:var(--mp-text-body,.875rem)}
+.ra-path-node{position:relative;align-self:stretch;justify-self:center;inline-size:.5625rem}
+.ra-path-node::before{position:absolute;box-sizing:border-box;border:1.5px solid rgba(var(--v-theme-on-surface),var(--v-medium-emphasis-opacity));border-radius:50%;block-size:.5625rem;content:'';inline-size:.5625rem;inset-block-start:var(--ra-node-offset);inset-inline-start:0}
+.ra-path--destination .ra-path-node::before{border-color:rgb(var(--v-theme-primary));background:rgb(var(--v-theme-primary))}
+.ra-path--linked .ra-path-node::after{position:absolute;background:rgba(var(--v-theme-on-surface),.2);content:'';inline-size:1px;inset-block:calc(var(--ra-node-offset) + 12px) calc(3px - var(--ra-path-gap) - var(--ra-node-offset));inset-inline-start:4px}
+.ra-storage{align-self:start;margin-block-start:.1rem;padding-block:.1rem;padding-inline:.4rem;border-radius:.25rem;background:var(--mp-muted,rgba(var(--v-theme-on-surface),.08));color:var(--mp-muted-fg,rgba(var(--v-theme-on-surface),.7));font-size:var(--mp-text-caption,.75rem);line-height:1.5;white-space:nowrap}
+.ra-path-text{min-inline-size:0;color:rgba(var(--v-theme-on-surface),var(--v-medium-emphasis-opacity));white-space:normal;overflow-wrap:anywhere;line-height:1.5}
+.ra-path--error .ra-storage{color:rgb(var(--v-theme-error))}
+.ra-path--error .ra-path-text{color:rgba(var(--v-theme-error),.9)}
+.ra-facts{display:flex;flex-direction:column;gap:.5rem;min-inline-size:0}
+.ra-status{display:flex;align-items:center;justify-content:space-between;gap:.5rem}
+.ra-metadata{display:grid;grid-template-columns:max-content max-content minmax(0,1fr);align-items:center;gap:.5rem;min-inline-size:0;font-size:var(--mp-text-subbody,.82rem);color:rgba(var(--v-theme-on-surface),var(--v-medium-emphasis-opacity))}
+.ra-metadata time{grid-column:3;min-inline-size:max-content;text-align:end;white-space:nowrap}
+.ra-record--pending .ra-identity strong{font-weight:600}
 .ra-delete-option{margin-bottom:14px}
 .ra-delete-path{margin:4px 0 0 32px;padding:8px 10px;border-radius:8px;background:rgba(var(--v-theme-on-surface),.05);font-size:.78rem;line-height:1.5;overflow-wrap:anywhere;color:rgba(var(--v-theme-on-surface),.78)}
-.ra-pagination{flex:0 0 auto;display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+.ra-pagination{flex:0 0 auto;display:flex;align-items:center;flex-wrap:wrap;gap:.75rem}
 .ra-page-size{flex:0 0 100px;inline-size:100px}
+.ra-page-size :deep(.v-field){border:0!important;border-radius:9999px;background:rgba(var(--v-theme-surface-variant),.04)!important;box-shadow:none!important;min-block-size:2.625rem}
+.ra-page-size :deep(.v-field__outline),.ra-page-size :deep(.v-field__overlay){display:none}
 .ra-pagination-summary{font-size:.82rem;color:rgba(var(--v-theme-on-surface),.82)}
 .ra-candidates{max-height:320px;overflow:auto}
+@media (max-width:1100px){
+  .ra-page .ra-record{grid-template-columns:32px minmax(12rem,32rem) minmax(0,1fr) minmax(14rem,19rem);gap:.625rem}
+}
 @media (max-width:900px){
   .ra-run-note{display:none}
-  .ra-search{inline-size:min(65vw,20rem)}
-  .ra-filter-hint{display:none}
+  .ra-search{inline-size:min(60vw,20rem)}
   .ra-pagination :deep(.v-pagination){margin-inline-start:0}
 }
-@media (max-width:640px){
-  .ra-toolbar{gap:8px}
-  .ra-tools{inline-size:100%;justify-content:flex-start}
-  .ra-search{flex:1 1 12rem}
-  .ra-record{gap:8px;padding:10px}
-  .ra-row-state{display:none}
+@media (max-width:760px){
+  .ra-tools{inline-size:100%;justify-content:flex-end}
+  .ra-search{flex:1 1 10rem;inline-size:auto}
+  .ra-page .ra-record{grid-template-columns:28px minmax(0,1fr) auto;row-gap:.5rem;padding:.55rem .75rem}
+  .ra-row-state{align-self:start;min-block-size:24px;padding-block-start:.15rem}
+  .ra-cell{grid-column:2;grid-row:1}
+  .ra-facts{grid-column:3;grid-row:1;align-self:start}
+  .ra-paths{grid-column:2 / 4;grid-row:2}
+  .ra-group-note{display:none}
+}
+@media (max-width:520px){
+  .ra-poster-frame{flex-basis:2.25rem;inline-size:2.25rem;block-size:3.375rem;max-inline-size:2.25rem;max-block-size:3.375rem;min-inline-size:2.25rem;min-block-size:3.375rem}
+  .ra-identity strong{font-size:.92rem}
+  .ra-path-text{font-size:.8rem}
 }
 </style>

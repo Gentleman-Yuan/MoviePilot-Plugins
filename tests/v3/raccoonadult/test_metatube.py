@@ -332,6 +332,44 @@ class ClientFailureAndRetryTest(unittest.TestCase):
                 self.assertEqual(len(req.calls), 1)
                 self.assertEqual(sleeps, [])
 
+    def test_access_denied_message_distinguishes_token_from_upstream_403(self):
+        # Whether a token was configured changes the advice, but an upstream
+        # detail-provider 403 is never presented as "token rejected".
+        cases = (
+            (401, True, "拒绝了访问令牌"),
+            (401, False, "要求访问令牌"),
+            (403, True, "MetaTube 或上游来源拒绝访问"),
+            (403, False, "上游来源拒绝访问"),
+        )
+        for status, token, expected in cases:
+            with self.subTest(status=status, token=token):
+                client = mt.MetatubeClient(
+                    "http://metatube.local:8080", QueueRequester(FakeResponse(status=status)),
+                    token="top-secret-token" if token else "", max_retries=0)
+                with self.assertRaises(mt.MetatubeAuthError) as caught:
+                    client.search("FC2-PPV-4331233")
+                error = caught.exception
+                self.assertEqual(error.status_code, status)
+                self.assertEqual(error.had_token, token)
+                self.assertIn(expected, error.user_message())
+                self.assertNotIn("令牌被拒绝", error.user_message())
+                self.assertNotIn("top-secret-token", error.user_message())
+
+    def test_upstream_detail_403_without_token_is_plain_chinese_explanation(self):
+        requester = QueueRequester(
+            FakeResponse(payload={"data": [
+                search_item("fc2hub", "1799903-4331233", "FC2-4331233")]}),
+            FakeResponse(status=403, payload={"error": {"code": 403, "message": "Forbidden"}}),
+        )
+        client = mt.MetatubeClient(
+            "http://metatube.local:8080", requester, token="", max_retries=0)
+        with self.assertRaises(mt.MetatubeAuthError) as caught:
+            client.lookup("FC2-PPV-4331233")
+        message = caught.exception.user_message()
+        self.assertIn("未设置访问令牌", message)
+        self.assertIn("稍后重试", message)
+        self.assertNotIn("被拒绝", message)
+
     def test_transport_exception_is_sanitized(self):
         req = QueueRequester(RuntimeError("leaked http://host?token=top-secret-token"))
         client = make_client(req, max_retries=0)
@@ -940,6 +978,63 @@ class NfoFeatureOutputTest(unittest.TestCase):
         self.assertIn("<rating>4.2</rating>", text)
         self.assertIn('name="javdb" max="5"', text)
         self.assertNotIn("<tagline>", text)
+
+
+class CachedSynopsisLookupTest(unittest.TestCase):
+    def test_exact_candidates_use_lazy_cache_and_merge_richer_summary(self):
+        first = detail_item(summary="")
+        second = detail_item("JAV321", "dass00968",
+                             summary="<p>来自缓存的完整剧情 &amp; 结局</p>"
+                                     "<script>track()</script>")
+        req = QueueRequester(
+            FakeResponse(payload={"data": [
+                search_item("Other", "diff-1", "DASS-9689"),
+                search_item(),
+                search_item("JAV321", "dass00968"),
+                search_item("JAV321", "dass00968"),
+            ]}),
+            FakeResponse(payload={"data": first}),
+            FakeResponse(payload={"data": second}),
+        )
+        result = make_client(req).lookup_cached("dass-968")
+        self.assertTrue(result.found)
+        self.assertEqual(len(req.calls), 3)
+        self.assertEqual(req.calls[0][2]["params"], {"q": "dass-968"})
+        self.assertEqual(req.calls[1][1],
+                         "http://metatube.local:8080/v1/movies/JavBus/DASS-968")
+        self.assertEqual(req.calls[2][1],
+                         "http://metatube.local:8080/v1/movies/JAV321/dass00968")
+        for call in req.calls[1:]:
+            self.assertEqual(call[2]["params"], {"lazy": "true"})
+        # The client preserves the provider's raw summary; the engine's
+        # synopsis preparation stage is responsible for sanitising it.
+        self.assertIn("来自缓存的完整剧情 &amp; 结局", result.metadata["plot"])
+        self.assertEqual(result.metadata["metatube_provider"], "JAV321")
+
+    def test_one_rejected_source_does_not_discard_another_cached_summary(self):
+        req = QueueRequester(
+            FakeResponse(payload={"data": [search_item(), search_item("JAV321", "dass00968")]}),
+            FakeResponse(status=401, payload={"error": "unauthorized"}),
+            FakeResponse(payload={"data": detail_item("JAV321", "dass00968",
+                                                       summary="备用来源简介")}),
+        )
+        result = make_client(req).lookup_cached("DASS-968")
+        self.assertTrue(result.found)
+        self.assertEqual(result.metadata["plot"], "备用来源简介")
+        self.assertEqual(len(req.calls), 3)
+
+    def test_no_exact_candidate_never_requests_cached_details(self):
+        req = QueueRequester(FakeResponse(payload={"data": [
+            search_item("JavBus", "fuzzy", "DASS-9689")]}))
+        result = make_client(req).lookup_cached("DASS-968")
+        self.assertIs(result.kind, mt.MetatubeOutcomeKind.NOT_FOUND)
+        self.assertEqual(len(req.calls), 1)
+
+    def test_empty_query_is_protocol_error_before_network(self):
+        req = QueueRequester()
+        with self.assertRaises(mt.MetatubeProtocolError):
+            make_client(req).lookup_cached("  ")
+        self.assertEqual(req.calls, [])
 
 
 if __name__ == "__main__":

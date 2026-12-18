@@ -1,0 +1,316 @@
+# -*- coding: utf-8 -*-
+"""Offline tests for plugin-side auto persistence of JavDB login tokens."""
+import importlib.util
+import json
+import logging
+import sys
+import threading
+import types
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+PLUGIN_DIR = ROOT / "plugins.v3" / "raccoonadult"
+
+# The plugin entrypoint imports MoviePilot host modules. Provide the minimal
+# host surface it needs so the persistence callback can be tested offline.
+if "raccoonadult" not in sys.modules:
+    pkg = types.ModuleType("raccoonadult")
+    pkg.__path__ = [str(PLUGIN_DIR)]
+    sys.modules["raccoonadult"] = pkg
+app = types.ModuleType("app")
+app.__path__ = []
+schemas = types.ModuleType("app.schemas")
+schemas.__path__ = []
+types_mod = types.ModuleType("app.schemas.types")
+types_mod.SystemConfigKey = types.SimpleNamespace(Directories="Directories")
+sdk = types.ModuleType("app.sdk")
+sdk.__path__ = []
+log_mod = types.ModuleType("app.sdk.logging")
+log_mod.logger = logging.getLogger("raccoonadult-test")
+base_mod = types.ModuleType("app.sdk.plugin")
+base_mod._PluginBase = object
+app.schemas = schemas
+app.sdk = sdk
+schemas.types = types_mod
+sdk.logging = log_mod
+sdk.plugin = base_mod
+sys.modules.update({
+    "app": app, "app.schemas": schemas, "app.schemas.types": types_mod,
+    "app.sdk": sdk, "app.sdk.logging": log_mod, "app.sdk.plugin": base_mod,
+})
+if "starlette" not in sys.modules:
+    starlette = types.ModuleType("starlette")
+    starlette.__path__ = []
+    responses = types.ModuleType("starlette.responses")
+    responses.Response = object
+    sys.modules.update({"starlette": starlette, "starlette.responses": responses})
+
+_spec = importlib.util.spec_from_file_location(
+    "raccoonadult.__init__", PLUGIN_DIR / "__init__.py",
+    submodule_search_locations=[str(PLUGIN_DIR)])
+plugin_mod = importlib.util.module_from_spec(_spec)
+sys.modules["raccoonadult.__init__"] = plugin_mod
+_spec.loader.exec_module(plugin_mod)
+
+from raccoonadult.engine import ScrapeEngine, normalize_config
+
+
+class JavdbTokenPersistenceTest(unittest.TestCase):
+    def _plugin(self, stored):
+        plugin = object.__new__(plugin_mod.RaccoonAdult)
+        plugin._view_config = dict(plugin_mod.DEFAULT_CONFIG)
+        plugin._view_config.update(stored)
+        plugin._view_config.update({"javdb_username": "user", "javdb_password": "pass"})
+        plugin._engine = None
+        plugin._config_write_lock = threading.Lock()
+        plugin.writes = []
+        plugin.get_config = lambda: dict(stored)
+        def update(config):
+            plugin.writes.append(dict(config))
+            stored.clear()
+            stored.update(config)
+            return True
+        plugin.update_config = update
+        return plugin
+
+    def test_generated_token_is_written_without_touching_other_settings(self):
+        stored = dict(plugin_mod.DEFAULT_CONFIG)
+        stored.update({"enabled": True, "javdb_enabled": True,
+                       "javdb_username": "user", "javdb_password": "pass", "run_limit": 9})
+        plugin = self._plugin(stored)
+        plugin._persist_javdb_token(" fresh-token ")
+        self.assertEqual(stored["javdb_token"], "fresh-token")
+        self.assertEqual(stored["javdb_password"], "pass")
+        self.assertEqual(stored["run_limit"], 9)
+        self.assertEqual(plugin._view_config["javdb_token"], "fresh-token")
+        self.assertEqual(len(plugin.writes), 1)
+        # Replaying the same token must not rewrite the host config.
+        plugin._persist_javdb_token("fresh-token")
+        self.assertEqual(len(plugin.writes), 1)
+
+    def test_rejected_token_is_cleared_and_next_token_updates_again(self):
+        stored = dict(plugin_mod.DEFAULT_CONFIG)
+        stored["javdb_token"] = "expired"
+        plugin = self._plugin(stored)
+        plugin._persist_javdb_token(None)
+        self.assertEqual(stored["javdb_token"], "")
+        plugin._persist_javdb_token("new-token")
+        self.assertEqual(stored["javdb_token"], "new-token")
+        self.assertEqual(len(plugin.writes), 2)
+
+    def test_failed_persist_does_not_lie_in_cached_view(self):
+        stored = dict(plugin_mod.DEFAULT_CONFIG)
+        plugin = self._plugin(stored)
+        def fail(_config):
+            raise RuntimeError("host unavailable")
+        plugin.update_config = fail
+        plugin._persist_javdb_token("token")
+        self.assertEqual(stored["javdb_token"], "")
+        self.assertEqual(plugin._view_config["javdb_token"], "")
+
+    def test_engine_wires_callback_into_real_javdb_client(self):
+        seen = []
+        engine = ScrapeEngine(normalize_config({
+            "javdb_enabled": True, "javdb_username": "user", "javdb_password": "pass",
+        }, []), [], "/tmp/raccoon-never-written.json", requester=lambda *a, **k: None,
+            client_factory=lambda u, t: None, javdb_token_callback=seen.append)
+        client = engine._javdb_client()
+        client._notify_token_obtained("auto-token")
+        client._notify_token_obtained(None)
+        self.assertEqual(seen, ["auto-token", None])
+
+
+class PluginActionContractsTest(unittest.TestCase):
+    class StubEngine:
+        def __init__(self, running=False, stop_accepted=True):
+            self.running = running
+            self.stop_accepted = stop_accepted
+            self.retry_calls = []
+            self.stop_calls = []
+
+        def retry_and_start(self, keys):
+            self.retry_calls.append(keys)
+            return {"success": True, "changed": len(keys or []), "started": bool(keys), "message": "ok"}
+
+        def stop(self):
+            self.stop_calls.append(True)
+            return self.stop_accepted
+
+    def _plugin(self, running=False):
+        plugin = object.__new__(plugin_mod.RaccoonAdult)
+        plugin._view_config = dict(plugin_mod.DEFAULT_CONFIG)
+        plugin._engine = self.StubEngine(running)
+        plugin.get_state = lambda: True
+        return plugin
+
+    def test_retry_rejects_malformed_keys_without_resetting_anything(self):
+        plugin = self._plugin()
+        for bad in ("abc", 123, {"a": 1}, [1], [None], [""], ["   "]):
+            result = plugin.api_retry({"keys": bad})
+            self.assertFalse(result["success"], repr(bad))
+            self.assertEqual(result["changed"], 0)
+            self.assertFalse(result["started"])
+        self.assertEqual(plugin._engine.retry_calls, [])
+
+    def test_retry_preserves_none_empty_and_named_selection(self):
+        plugin = self._plugin()
+        plugin.api_retry({})
+        plugin.api_retry({"keys": []})
+        plugin.api_retry({"keys": ["a", "b"]})
+        self.assertEqual(plugin._engine.retry_calls, [None, [], ["a", "b"]])
+
+    def test_stop_reports_idle_and_only_signals_a_running_engine(self):
+        idle = self._plugin(running=False)
+        result = idle.api_stop()
+        self.assertFalse(result["stopped"])
+        self.assertIn("没有正在运行", result["message"])
+        self.assertEqual(idle._engine.stop_calls, [])
+        busy = self._plugin(running=True)
+        result = busy.api_stop()
+        self.assertTrue(result["stopped"])
+        self.assertEqual(busy._engine.stop_calls, [True])
+        missing = object.__new__(plugin_mod.RaccoonAdult)
+        missing._engine = None
+        self.assertFalse(missing.api_stop()["stopped"])
+
+    def test_stop_is_not_reported_as_accepted_during_atomic_publication(self):
+        publishing = self._plugin(running=True)
+        publishing._engine.stop_accepted = False
+        result = publishing.api_stop()
+        self.assertFalse(result["stopped"])
+        self.assertIn("正在写入", result["message"])
+        self.assertNotIn("已请求停止", result["message"])
+        self.assertEqual(publishing._engine.stop_calls, [True])
+
+    def test_settings_view_derives_name_like_runtime_binding(self):
+        plugin = object.__new__(plugin_mod.RaccoonAdult)
+        plugin._view_config = dict(plugin_mod.DEFAULT_CONFIG)
+        plugin._view_config["bindings"] = [
+            {"id": "b1", "name": "", "download_root": "/downloads/Adult/", "library_root": "/library", "enabled": True},
+            {"id": "named", "name": "保留名称", "download_root": "/downloads/Other", "library_root": "/library", "enabled": True},
+        ]
+        view = plugin._settings_view()
+        self.assertEqual([row["name"] for row in view["bindings"]], ["Adult", "保留名称"])
+        self.assertEqual(view["bindings"][0]["id"], "b1")
+        self.assertEqual(view["version"], plugin_mod.RaccoonAdult.plugin_version)
+
+    def test_stop_service_retires_owner_before_requesting_stop(self):
+        plugin = object.__new__(plugin_mod.RaccoonAdult)
+        calls = []
+
+        class Owner:
+            running = False
+            def retire(self):
+                calls.append("retire")
+            def stop(self):
+                calls.append("stop")
+
+        plugin._engine = Owner()
+        self.assertTrue(plugin.stop_service())
+        self.assertEqual(calls, ["retire", "stop"])
+
+    def test_stale_init_cannot_stop_a_newer_generation(self):
+        plugin = object.__new__(plugin_mod.RaccoonAdult)
+        plugin._reload_lock = threading.Lock()
+        plugin._reload_generation = 0
+        plugin._reload_pending = False
+        plugin._mp_directory_entries = lambda: []
+
+        class Owner:
+            def __init__(self, name):
+                self.name, self.running = name, True
+                self.calls = []
+
+            def retire(self):
+                self.calls.append("retire")
+                self.running = False
+
+            def stop(self):
+                self.calls.append("stop")
+                self.running = False
+
+        old, new = Owner("old"), Owner("new")
+        new.running = False  # idle successor, still fully usable
+        plugin._engine = old
+
+        def install(raw, _directories):
+            self.assertEqual(raw["run_limit"], 2)
+            plugin._engine = new
+
+        plugin._install_config = install
+        # Freeze the older init after it captured old, before it stops that
+        # captured owner. The second save then completes fully, including
+        # installation of its successor engine.
+        original_stop = plugin._stop_owned_engine
+        entered, release = threading.Event(), threading.Event()
+        captured = [False]
+
+        def pause_first_owner(engine):
+            if engine is old and not captured[0]:
+                captured[0] = True
+                entered.set()
+                self.assertTrue(release.wait(5))
+            return original_stop(engine)
+
+        plugin._stop_owned_engine = pause_first_owner
+        errors = []
+
+        def older_save():
+            try:
+                plugin.init_plugin({"enabled": True, "run_limit": 1})
+            except BaseException as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=older_save)
+        worker.start()
+        self.assertTrue(entered.wait(5))
+        plugin.init_plugin({"enabled": True, "run_limit": 2})
+        self.assertIs(plugin._engine, new)
+        self.assertEqual(plugin._reload_generation, 2)
+        self.assertFalse(plugin._reload_pending)
+        release.set()
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(errors, [])
+        # The outdated save only touched the engine it captured. The newer
+        # idle owner was not retired or stopped and can accept work.
+        self.assertIs(plugin._engine, new)
+        self.assertEqual(new.calls, [])
+        self.assertFalse(new.running)
+        self.assertEqual(plugin._reload_generation, 2)
+        self.assertFalse(plugin._reload_pending)
+
+
+class PluginIdentityTest(unittest.TestCase):
+    def test_display_name_and_version_are_consistent_across_release_metadata(self):
+        plugin = plugin_mod.RaccoonAdult
+        registry = json.loads(
+            (ROOT / "package.v3.json").read_text(encoding="utf-8"))["RaccoonAdult"]
+        package = json.loads(
+            (PLUGIN_DIR / "package.json").read_text(encoding="utf-8"))
+        lock = json.loads(
+            (PLUGIN_DIR / "package-lock.json").read_text(encoding="utf-8"))
+        panel = (PLUGIN_DIR / "src" / "components" / "SettingsPanel.vue").read_text(
+            encoding="utf-8")
+        plugin_readme = (PLUGIN_DIR / "README.md").read_text(encoding="utf-8")
+        repo_readme = (ROOT / "README.md").read_text(encoding="utf-8")
+
+        self.assertEqual(plugin.plugin_name, "浣熊成人刮削增强版")
+        self.assertEqual(plugin.plugin_version, "0.3.17")
+        self.assertEqual(registry["name"], plugin.plugin_name)
+        self.assertEqual(registry["version"], plugin.plugin_version)
+        self.assertEqual(package["version"], plugin.plugin_version)
+        self.assertEqual(lock["version"], plugin.plugin_version)
+        self.assertEqual(lock["packages"][""]["version"], plugin.plugin_version)
+        self.assertIn(f'<div class="ra-title">{plugin.plugin_name}</div>', panel)
+        self.assertTrue(plugin_readme.startswith(
+            f"# {plugin.plugin_name} RaccoonAdult {plugin.plugin_version}"))
+        self.assertIn(f"[{plugin.plugin_name}](plugins.v3/raccoonadult/README.md) | v{plugin.plugin_version}",
+                      repo_readme)
+        # 只改展示名称与版本，不改变插件身份或已有配置的命名空间。
+        self.assertEqual(plugin.plugin_config_prefix, "raccoonadult_")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,5 +1,13 @@
 <script setup>
 import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import {
+  DEFAULT_FEATURES as featureDefaults,
+  FEATURE_SWITCH_KEYS as featureSwitchKeys,
+  FEATURE_TEXT_KEYS as featureTextKeys,
+  canonicalSignature,
+  metaTubeUrlProblem,
+  normalizeProviderList,
+} from '../utils/settingsCanonical.js'
 // Vuetify 控件由宿主全局注册（MoviePilot-Frontend createVuetify components），
 // 模板直接使用 <v-*> 标签，不再在插件内打包第二份 Vuetify（开发指南 8.2/8.3）。
 
@@ -15,53 +23,6 @@ const emit = defineEmits(['save', 'close', 'saved', 'open-dashboard', 'layout'])
 
 const base = computed(() => `plugin/${props.pluginId || 'RaccoonAdult'}`)
 const version = ref('0.3.0')
-const featureDefaults = {
-  enable_collections: false,
-  enable_directors: true,
-  enable_ratings: true,
-  enable_trailers: false,
-  enable_real_actor_names: false,
-  enable_badges: false,
-  badge_url: 'zimu.png',
-  primary_image_ratio: -1,
-  default_image_quality: 90,
-  enable_movie_provider_filter: false,
-  movie_provider_filter: '',
-  enable_template: false,
-  name_template: '{number} {title}',
-  tagline_template: '配信開始日 {date}',
-  translation_mode: 'disabled',
-  translation_engine: 'baidu',
-  translation_baidu_app_id: '',
-  translation_baidu_app_key: '',
-  translation_google_api_key: '',
-  translation_google_api_url: '',
-  translation_deepl_api_key: '',
-  translation_deepl_api_url: '',
-  translation_openai_api_key: '',
-  translation_openai_api_url: '',
-  translation_openai_model: '',
-  enable_title_substitution: false,
-  title_substitution_table: '',
-  enable_actor_substitution: false,
-  actor_substitution_table: '',
-  enable_genre_substitution: false,
-  genre_substitution_table: '',
-}
-const featureSwitchKeys = [
-  'enable_collections', 'enable_directors', 'enable_ratings', 'enable_trailers',
-  'enable_real_actor_names', 'enable_badges', 'enable_movie_provider_filter',
-  'enable_template', 'enable_title_substitution', 'enable_actor_substitution',
-  'enable_genre_substitution',
-]
-const featureTextKeys = [
-  'movie_provider_filter', 'translation_baidu_app_id', 'translation_baidu_app_key',
-  'translation_google_api_key', 'translation_google_api_url',
-  'translation_deepl_api_key', 'translation_deepl_api_url',
-  'translation_openai_api_key', 'translation_openai_api_url',
-  'translation_openai_model', 'title_substitution_table',
-  'actor_substitution_table', 'genre_substitution_table',
-]
 const form = reactive({
   enabled: false,
   metatube_enabled: true,
@@ -89,6 +50,7 @@ const javdbDialog = ref(false)
 const tpdbDialog = ref(false)
 const notice = ref('')
 const failures = ref([])
+const errorDialog = reactive({ show: false, title: '', lines: [] })
 const checkResult = ref(null)
 const loadedSnapshot = ref('')
 const panelEl = ref(null)
@@ -198,10 +160,11 @@ function collectModel() {
   return model
 }
 function signature() {
-  return JSON.stringify(collectModel())
+  return canonicalSignature(collectModel())
 }
 const dirty = computed(() => loadedSnapshot.value !== '' && signature() !== loadedSnapshot.value)
-const enabledBindings = computed(() => form.bindings.filter(row => row.enabled && row.name.trim() && row.download_root.trim() && row.library_root.trim()).length)
+// 名称可以留空：后端会按下载目录名自动推导，与手填一样用于界面显示。
+const enabledBindings = computed(() => form.bindings.filter(row => row.enabled && row.download_root.trim() && row.library_root.trim()).length)
 const intervalText = computed(() => {
   const n = Number(form.interval)
   if (!Number.isInteger(n) || n < 3 || n > 3600) return `${form.interval || '—'} 秒`
@@ -215,20 +178,20 @@ const activeFeatureCount = computed(() => {
   return count
 })
 const sourceLabels = computed(() => [
-  form.javdb_enabled ? 'JavDB' : '',
   form.metatube_enabled ? 'MetaTube' : '',
+  form.javdb_enabled ? 'JavDB' : '',
   form.tpdb_enabled ? 'ThePornDB' : '',
 ].filter(Boolean))
 const javdbCredentialCount = computed(() => [
   form.javdb_username, form.javdb_password, form.javdb_token,
 ].filter(value => String(value || '').trim()).length)
 const javdbSummary = computed(() => {
-  if (String(form.javdb_token || '').trim()) return '登录令牌已填写'
+  if (String(form.javdb_token || '').trim()) return '登录令牌已自动生成'
   const hasUser = Boolean(String(form.javdb_username || '').trim())
   const hasPassword = Boolean(String(form.javdb_password || '').trim())
-  if (hasUser && hasPassword) return '账号和密码已填写'
+  if (hasUser && hasPassword) return '账号和密码已填写 · 登录后自动生成令牌'
   if (hasUser || hasPassword) return '账号或密码未填完整'
-  return '尚未填写登录凭据'
+  return '尚未填写账号和密码'
 })
 const tpdbSummary = computed(() => String(form.tpdb_token || '').trim()
   ? '访问令牌已填写' : '尚未填写访问令牌')
@@ -260,6 +223,74 @@ function clearFeedback() {
   failures.value = []
   checkResult.value = null
 }
+function showFailure(title, lines) {
+  errorDialog.title = title
+  errorDialog.lines = (Array.isArray(lines) ? lines : [lines]).filter(Boolean)
+  errorDialog.show = true
+}
+function sourceReady(name, model = collectModel()) {
+  if (name === 'metatube') return Boolean(model.metatube_enabled && model.metatube_url && !urlProblem(model.metatube_url))
+  if (name === 'javdb') return Boolean(model.javdb_token || (model.javdb_username && model.javdb_password))
+  if (name === 'tpdb') return Boolean(model.tpdb_token)
+  return false
+}
+function sourceEnableProblem(name, model = collectModel()) {
+  if (name === 'javdb' && !sourceReady('javdb', model)) {
+    return '请先在“配置 JavDB”中填写账号和密码。登录令牌由系统自动生成，不需要手动填写。'
+  }
+  if (name === 'tpdb' && !sourceReady('tpdb', model)) {
+    return '请先在“配置 ThePornDB”中填写访问令牌。'
+  }
+  if (name === 'metatube' && model.metatube_enabled) {
+    if (!model.metatube_url) return '已启用 MetaTube，请先在“配置 MetaTube 功能”中填写服务地址。'
+    const problem = urlProblem(model.metatube_url)
+    if (problem) return 'MetaTube：' + problem
+  }
+  return ''
+}
+function setPluginEnabled(next) {
+  if (next) {
+    const model = collectModel()
+    const names = ['metatube', 'javdb', 'tpdb'].filter(name => model[`${name}_enabled`])
+    if (!names.length) {
+      showFailure('无法启用插件', ['请先启用并配置至少一个刮削源（MetaTube、JavDB 或 ThePornDB）。'])
+      resetRejectedSwitch('enabled')
+      return
+    }
+    if (!names.some(name => sourceReady(name, model))) {
+      const reasons = names.map(name => sourceEnableProblem(name, model)).filter(Boolean)
+      showFailure('无法启用插件', reasons.length ? reasons : ['请先填写所选刮削源的凭据或服务地址。'])
+      resetRejectedSwitch('enabled')
+      return
+    }
+  }
+  form.enabled = Boolean(next)
+  onEdit()
+}
+function resetRejectedSwitch(key) {
+  // A controlled v-switch can keep its optimistic internal state when the
+  // parent rejects an enable without changing the prop. Pass through the
+  // requested state for one render, then restore the authoritative false.
+  form[key] = true
+  nextTick(() => {
+    form[key] = false
+    onEdit()
+  })
+}
+function setSourceEnabled(name, next) {
+  if (next) {
+    const reason = sourceEnableProblem(name)
+    if (reason) {
+      showFailure(`无法启用 ${name === 'javdb' ? 'JavDB' : 'ThePornDB'}`, [reason])
+      resetRejectedSwitch(`${name}_enabled`)
+      return
+    }
+  }
+  form[`${name}_enabled`] = Boolean(next)
+  onEdit()
+}
+// 凭据输入过程中不改变启用开关。用户全选删除旧值准备重输时，开关必须
+// 保持开启；真正未填完整时由保存校验明确提示，而不是静默停用该源。
 function onEdit() {
   clearFeedback()
 }
@@ -273,19 +304,7 @@ function openTpdbConfig() {
   tpdbDialog.value = true
 }
 function urlProblem(raw) {
-  if (!raw) return '请填写 MetaTube 服务地址，例如 http://192.168.5.120:18080。'
-  if (/[\s?#\\]/.test(raw)) return 'MetaTube 地址只填写服务根地址（http/https，可带 /v1），不要包含账号、查询参数或其他路径。'
-  try {
-    const parsed = new URL(raw)
-    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) {
-      return 'MetaTube 地址只填写服务根地址（http/https，可带 /v1），不要包含账号、查询参数或其他路径。'
-    }
-    const path = parsed.pathname.replace(/\/+$/, '')
-    if (path && path !== '/v1') return 'MetaTube 地址只填写服务根地址（可带 /v1），不要包含其他路径。'
-  } catch (_) {
-    return 'MetaTube 地址格式不正确，例如：http://192.168.5.120:18080。'
-  }
-  return ''
+  return metaTubeUrlProblem(raw)
 }
 function isAbsolutePath(value) {
   return value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value)
@@ -312,17 +331,7 @@ const pickBound = computed(() => {
   return form.bindings.some(row => samePath(row.download_root, d.download_path) && samePath(row.library_root, d.library_path))
 })
 function parseProviderList(value) {
-  const seen = new Set()
-  const result = []
-  for (const part of String(value || '').split(',')) {
-    const name = part.trim()
-    if (!name) continue
-    const key = name.toLocaleLowerCase()
-    if (seen.has(key)) continue
-    seen.add(key)
-    result.push(name)
-  }
-  return result
+  return normalizeProviderList(value)
 }
 function hasSubstitutionRule(value) {
   return String(value || '').split(/\r?\n/).some(line => {
@@ -400,7 +409,7 @@ function collectProblems(requireReady) {
   }
   if (model.javdb_enabled && !model.javdb_token
     && !(model.javdb_username && model.javdb_password)) {
-    problems.push('已启用 JavDB，请填写登录令牌，或同时填写账号和密码。')
+    problems.push('已启用 JavDB，请先填写账号和密码；登录令牌由系统自动生成，不需要手动填写。')
   }
   if (model.tpdb_enabled && !model.tpdb_token) {
     problems.push('已启用 ThePornDB，请填写访问令牌。')
@@ -414,7 +423,6 @@ function collectProblems(requireReady) {
   model.bindings.forEach((row, index) => {
     if (!row.enabled) return
     const no = `绑定 ${index + 1}`
-    if (!row.name) problems.push(`${no} 缺少名称。`)
     if (!row.download_root) problems.push(`${no} 缺少下载目录。`)
     else if (!isAbsolutePath(row.download_root)) problems.push(`${no} 的下载目录须为绝对路径。`)
     if (!row.library_root) problems.push(`${no} 缺少媒体库根目录。`)
@@ -507,25 +515,48 @@ async function save() {
   const problems = collectProblems(Boolean(model.enabled))
   if (problems.length) {
     failures.value = problems
+    showFailure('无法保存设置', problems)
     return
   }
   saving.value = true
+  const previousSnapshot = loadedSnapshot.value
+  const wantedSignature = signature()
   try {
     if (!props.directSave) {
       emit('save', model)
       return
     }
-    const res = unwrap(await props.api.put(base.value, model))
-    if (res && res.success === false) throw new Error(res.message || res.detail || 'MoviePilot 拒绝了这次保存')
+    const raw = await props.api.put(base.value, model)
+    // PUT 的成功与拒绝都是顶层 {success, message} envelope。必须先看原始
+    // 响应，不能先 unwrap（拒绝时的 data:null 会把失败伪装成空值）。
+    const res = raw && typeof raw === 'object' && raw.success === undefined
+      && raw.data && typeof raw.data === 'object' && raw.data.success !== undefined
+      ? raw.data : raw
+    if (res && res.success === false) {
+      throw new Error(res.message || res.detail || 'MoviePilot 拒绝了这次保存')
+    }
     const ok = await load(true)
-    if (ok) {
+    if (ok && loadedSnapshot.value === wantedSignature) {
       notice.value = model.enabled
         ? `设置已保存，当前启用 ${sourceLabels.value.join(' → ')}；插件将每 ${intervalText.value}巡检一次。`
         : '设置已保存。插件当前处于停用状态，启用后才会开始巡检。'
       emit('saved', model)
+      emit('close')
+    } else {
+      if (ok) {
+        // 宿主接受请求但回读内容不一致：恢复刚才的草稿并保留 dirty，
+        // 不关闭弹窗，避免把未生效的修改当成保存成功。
+        apply({ ...model, directories: directories.value, version: version.value })
+        loadedSnapshot.value = previousSnapshot
+      }
+      const why = failures.value.length ? failures.value : ['保存后重新读取的配置与提交内容不一致，修改尚未确认保存，请检查后重试。']
+      showFailure('保存结果确认失败', why)
     }
   } catch (e) {
-    failures.value = ['保存失败：' + errText(e)]
+    const reason = errText(e)
+    // 明确拒绝时保留用户正在编辑的表单，不能 load() 用旧配置覆盖草稿。
+    failures.value = ['保存失败：' + reason]
+    showFailure('保存失败', ['原因：' + reason])
   } finally {
     saving.value = false
   }
@@ -581,18 +612,18 @@ onMounted(() => {
           <v-icon icon="mdi-movie-open-cog" size="22" />
         </v-avatar>
         <div class="ra-head-text">
-          <div class="ra-title">浣熊成人刮削</div>
+          <div class="ra-title">浣熊成人刮削增强版</div>
           <div class="ra-subtitle text-caption text-medium-emphasis">JavDB / MetaTube / ThePornDB 多源聚合 · v{{ version }}</div>
         </div>
         <v-spacer />
         <v-switch
-          v-model="form.enabled"
+          :model-value="form.enabled"
           color="primary"
           inset
           hide-details
           label="启用"
           class="ra-enable"
-          @update:model-value="onEdit"
+          @update:model-value="setPluginEnabled"
         />
       </div>
 
@@ -610,11 +641,11 @@ onMounted(() => {
         <v-icon color="primary" size="20" icon="mdi-database-cog-outline" />
         <span>刮削源</span>
       </div>
-      <div class="ra-hint text-body-2 text-medium-emphasis">番号作品按 JavDB → MetaTube → ThePornDB 的顺序查找，未启用或未命中的源自动跳过；欧美无番号作品可由 ThePornDB 按文件名匹配。</div>
+      <div class="ra-hint text-body-2 text-medium-emphasis">启用 MetaTube 时优先使用 MetaTube，JavDB → ThePornDB 仅作备用；MetaTube 未启用、未命中或异常时自动回退到 JavDB → ThePornDB。欧美无番号作品可由 ThePornDB 按文件名匹配。</div>
 
       <div class="ra-source-grid">
         <div class="ra-source-column">
-          <v-card variant="outlined" rounded="lg" class="ra-source-card" :class="{ 'ra-source-on': form.javdb_enabled }">
+          <v-card variant="outlined" rounded="lg" class="ra-source-card ra-source-card--javdb" :class="{ 'ra-source-on': form.javdb_enabled }">
             <div class="ra-source-head">
               <v-avatar color="primary" variant="tonal" rounded="lg" size="36">
                 <v-icon icon="mdi-database-search-outline" size="20" />
@@ -625,13 +656,13 @@ onMounted(() => {
               </div>
               <v-spacer />
               <v-switch
-                v-model="form.javdb_enabled"
+                :model-value="form.javdb_enabled"
                 color="primary"
                 inset
                 hide-details
                 label="启用"
                 class="ra-source-switch"
-                @update:model-value="onEdit"
+                @update:model-value="setSourceEnabled('javdb', $event)"
               />
             </div>
             <div class="ra-source-body">
@@ -650,11 +681,11 @@ onMounted(() => {
                 配置 JavDB
                 <v-chip v-if="javdbCredentialCount" size="x-small" class="ms-2" color="primary">{{ javdbCredentialCount }} 项</v-chip>
               </v-btn>
-              <div class="ra-source-note text-caption text-medium-emphasis">账号、密码与登录令牌在弹窗中配置，不在主设置页平铺。</div>
+              <div class="ra-source-note text-caption text-medium-emphasis">只需填写账号和密码；登录令牌由系统自动生成并保存，无需手动填写。</div>
             </div>
           </v-card>
 
-          <v-card variant="outlined" rounded="lg" class="ra-source-card" :class="{ 'ra-source-on': form.tpdb_enabled }">
+          <v-card variant="outlined" rounded="lg" class="ra-source-card ra-source-card--tpdb" :class="{ 'ra-source-on': form.tpdb_enabled }">
             <div class="ra-source-head">
               <v-avatar color="primary" variant="tonal" rounded="lg" size="36">
                 <v-icon icon="mdi-filmstrip-box-multiple" size="20" />
@@ -665,13 +696,13 @@ onMounted(() => {
               </div>
               <v-spacer />
               <v-switch
-                v-model="form.tpdb_enabled"
+                :model-value="form.tpdb_enabled"
                 color="primary"
                 inset
                 hide-details
                 label="启用"
                 class="ra-source-switch"
-                @update:model-value="onEdit"
+                @update:model-value="setSourceEnabled('tpdb', $event)"
               />
             </div>
             <div class="ra-source-body">
@@ -695,7 +726,7 @@ onMounted(() => {
           </v-card>
         </div>
 
-        <v-card variant="outlined" rounded="lg" class="ra-source-card" :class="{ 'ra-source-on': form.metatube_enabled }">
+        <v-card variant="outlined" rounded="lg" class="ra-source-card ra-source-card--metatube" :class="{ 'ra-source-on': form.metatube_enabled }">
           <div class="ra-source-head">
             <v-avatar color="primary" variant="tonal" rounded="lg" size="36">
               <v-icon icon="mdi-cube-scan" size="20" />
@@ -1227,7 +1258,7 @@ onMounted(() => {
           </v-avatar>
           <div class="ra-modal-heading">
             <div class="ra-modal-title">JavDB 配置</div>
-            <div class="ra-modal-sub text-caption text-medium-emphasis">在弹窗内修改后点击“完成”，再保存设置页。登录令牌优先；没有令牌时使用账号和密码登录。</div>
+              <div class="ra-modal-sub text-caption text-medium-emphasis">填写账号和密码并保存；首次登录时由系统自动获取并保存登录令牌，无需手动填写。</div>
           </div>
           <v-spacer />
           <v-btn icon variant="text" aria-label="关闭 JavDB 配置" @click="javdbDialog = false">
@@ -1242,7 +1273,7 @@ onMounted(() => {
             <div class="ra-stack-field ra-stack-field-tight">
               <v-text-field
                 v-model="form.javdb_username"
-                label="账号（可选）"
+                label="账号"
                 variant="outlined"
                 color="primary"
                 prepend-inner-icon="mdi-account-outline"
@@ -1253,7 +1284,7 @@ onMounted(() => {
               />
               <v-text-field
                 v-model="form.javdb_password"
-                label="密码（可选）"
+                label="密码"
                 variant="outlined"
                 color="primary"
                 prepend-inner-icon="mdi-lock-outline"
@@ -1266,8 +1297,9 @@ onMounted(() => {
                 @update:model-value="onEdit"
               />
               <v-text-field
-                v-model="form.javdb_token"
-                label="登录令牌（可选）"
+                :model-value="form.javdb_token"
+                label="登录令牌（系统自动生成）"
+                placeholder="无需填写，使用账号和密码首次登录后自动生成"
                 variant="outlined"
                 color="primary"
                 prepend-inner-icon="mdi-key-outline"
@@ -1275,12 +1307,13 @@ onMounted(() => {
                 :append-inner-icon="reveal.javdb_token ? 'mdi-eye-off-outline' : 'mdi-eye-outline'"
                 autocomplete="new-password"
                 spellcheck="false"
+                readonly
+                persistent-placeholder
                 hide-details
                 @click:append-inner="reveal.javdb_token = !reveal.javdb_token"
-                @update:model-value="onEdit"
               />
             </div>
-            <div class="ra-source-note text-caption text-medium-emphasis">填写登录令牌后优先直接使用；未填写令牌时使用账号和密码登录。</div>
+            <div class="ra-source-note text-caption text-medium-emphasis">只需填写账号和密码。登录令牌会在首次登录时自动生成并保存，无需手动填写；已有令牌会自动复用，失效后自动重新登录更新。</div>
           </div>
         </v-card-text>
         <v-divider />
@@ -1337,6 +1370,24 @@ onMounted(() => {
         </v-card-actions>
       </v-card>
     </v-dialog>
+
+    <v-dialog v-model="errorDialog.show" max-width="560">
+      <v-card rounded="xl" role="alertdialog" aria-modal="true">
+        <v-card-title class="d-flex align-center ga-2">
+          <v-icon color="error" icon="mdi-alert-circle-outline" />
+          <span>{{ errorDialog.title }}</span>
+        </v-card-title>
+        <v-card-text>
+          <ul v-if="errorDialog.lines.length > 1" class="ps-5">
+            <li v-for="(item, i) in errorDialog.lines" :key="i" class="mb-1">{{ item }}</li>
+          </ul>
+          <div v-else>{{ errorDialog.lines[0] }}</div>
+        </v-card-text>
+        <v-card-actions class="justify-end">
+          <v-btn color="primary" variant="flat" @click="errorDialog.show = false">知道了</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
   </div>
 </template>
 
@@ -1350,8 +1401,11 @@ onMounted(() => {
 .ra-section-title { display: flex; align-items: center; gap: 8px; font-size: 16px; font-weight: 600; line-height: 24px; margin-bottom: 6px; }
 .ra-hint { line-height: 20px; margin-bottom: 14px; }
 .ra-hint-tight { margin-bottom: 0; }
-.ra-source-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-bottom: 24px; align-items: start; }
-.ra-source-column { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.ra-source-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-areas: "javdb tpdb" "metatube tpdb"; gap: 16px; margin-bottom: 24px; align-items: start; }
+.ra-source-column { display: contents; }
+.ra-source-card--javdb { grid-area: javdb; }
+.ra-source-card--metatube { grid-area: metatube; }
+.ra-source-card--tpdb { grid-area: tpdb; align-self: start; }
 .ra-source-card { padding: 14px; border-color: rgba(128, 128, 128, .28); }
 .ra-source-on { border-color: rgba(25, 118, 210, .55); }
 .ra-source-wide { grid-column: 1 / -1; }
@@ -1398,6 +1452,7 @@ onMounted(() => {
 @media (max-width: 720px) {
   .ra-sheet { padding: 20px 16px 16px; }
   .ra-two-col, .ra-three-col, .ra-bind-fields, .ra-feature-grid, .ra-source-grid { grid-template-columns: 1fr; }
+  .ra-source-grid { grid-template-areas: "javdb" "metatube" "tpdb"; }
   .ra-modal-body { padding: 16px 16px 4px; }
   .ra-modal-head { padding: 16px 16px 12px; }
 }

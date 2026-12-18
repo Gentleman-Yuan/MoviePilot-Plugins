@@ -189,7 +189,7 @@ class PrepareMetaTest(unittest.TestCase):
         class Translator:
             def translate(self, text, **kwargs):
                 calls.append((text, kwargs))
-                return "译:" + text
+                return {"Original": "原创标题", "Plot text": "中文剧情简介"}[text]
         engine = self._engine(
             enable_ratings=True, enable_badges=True,
             enable_template=True,
@@ -203,9 +203,9 @@ class PrepareMetaTest(unittest.TestCase):
         out = engine._prepare_meta(meta, entry, "DASS-968")
         self.assertEqual([c[0] for c in calls], ["Original", "Plot text"])
         self.assertEqual(calls[0][1]["target"], "zh-CN")
-        self.assertEqual(out["title"], "DASS-968 译:Original")
+        self.assertEqual(out["title"], "DASS-968 原创标题")
         self.assertEqual(out["original_title"], "Original")
-        self.assertEqual(out["plot"], "译:Plot text")
+        self.assertEqual(out["plot"], "中文剧情简介")
         self.assertEqual(out["tagline"], "配信開始日 2026-05-21")
         self.assertEqual(out["metatube_rating"], 8.4)
         self.assertIn("中文字幕", out["tags"])

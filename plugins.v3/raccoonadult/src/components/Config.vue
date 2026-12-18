@@ -1,6 +1,6 @@
 <script setup>
-// 插件列表齿轮 / 菜单「设置」加载 ./Config：保存由 MoviePilot 宿主完成；
-// 与卡片入口复用同一个紧凑的配置面板。
+// 插件列表齿轮 / 菜单「设置」加载 ./Config。两个宿主入口都走面板自己的
+// 直接保存：成功由面板通知宿主关闭弹窗，失败保留弹窗并展示具体原因。
 import { computed } from 'vue'
 import SettingsPanel from './SettingsPanel.vue'
 
@@ -10,14 +10,21 @@ const props = defineProps({
   sourcePluginId: { type: String, default: '' },
   initialConfig: { type: Object, default: () => ({}) },
 })
-const emit = defineEmits(['save', 'close', 'layout'])
+const emit = defineEmits(['close', 'layout'])
 const effectivePluginId = computed(() => props.pluginId || props.sourcePluginId || 'RaccoonAdult')
-function forwardSave(model) { emit('save', model) }
 </script>
 
 <template>
   <div class="ra-gear-settings">
-    <SettingsPanel :api="api" :plugin-id="effectivePluginId" :initial-config="initialConfig" surface="dialog" @layout="emit('layout', $event)" @save="forwardSave" />
+    <SettingsPanel
+      :api="api"
+      :plugin-id="effectivePluginId"
+      :initial-config="initialConfig"
+      surface="dialog"
+      direct-save
+      @layout="emit('layout', $event)"
+      @close="emit('close')"
+    />
   </div>
 </template>
 

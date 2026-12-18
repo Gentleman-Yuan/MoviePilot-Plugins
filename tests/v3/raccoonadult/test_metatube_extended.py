@@ -176,12 +176,32 @@ class ExtendedPrepareMetaTest(unittest.TestCase):
         self.assertEqual(engine._real_actor_names(meta), [])
         self.assertEqual(client.calls, [("abc123", "AVBASE")])
 
-    def test_non_metatube_sources_are_not_modified_by_metatube_options(self):
-        meta = {"title": "Original", "plot": "Plot", "source": "javdb", "director": "导演"}
-        out = self._engine(enable_template=True, translation_mode="both",
-                           enable_directors=False)._prepare_meta(
+    def test_non_metatube_sources_keep_fields_but_receive_universal_synopsis_hygiene(self):
+        # Title templates, actor remapping and MetaTube feature switches stay
+        # provider-specific.  Cleaning and configured synopsis translation are
+        # universal, including rows scraped before those options were enabled.
+        class Translator:
+            def translate(self, text, **kwargs):
+                return "翻译后的中文简介。"
+
+        engine = self._engine(enable_template=True, translation_mode="both",
+                              translation_engine="googlefree",
+                              enable_directors=False)
+        engine._client = Translator()
+        meta = {"title": "Original", "source": "javdb", "director": "导演",
+                "plot": "<p>日本語の紹介です。</p><script>junk()</script>"}
+        out = engine._prepare_meta(
             meta, types.SimpleNamespace(files=("/dl/ABC-123.mp4",)), "ABC-123")
-        self.assertEqual(out, meta)
+        self.assertEqual(out["title"], "Original")
+        self.assertEqual(out["source"], "javdb")
+        self.assertEqual(out["director"], "导演")
+        self.assertEqual(out["plot"], "翻译后的中文简介。")
+        self.assertNotIn("<p>", out["plot"])
+        # With translation disabled the same source is still cleaned in place.
+        cleaned = self._engine(enable_template=True)._prepare_meta(
+            meta, types.SimpleNamespace(files=("/dl/ABC-123.mp4",)), "ABC-123")
+        self.assertEqual(cleaned["plot"], "日本語の紹介です。")
+        self.assertEqual(cleaned["title"], "Original")
 
 
 class _FakeMeta:
@@ -235,27 +255,31 @@ class SourceRoutingTest(unittest.TestCase):
                 "javdb_token": "jtoken", "tpdb_enabled": True, "tpdb_token": "ttoken",
                 "enable_movie_provider_filter": True, "movie_provider_filter": "JavBus,FC2"}
 
-    def test_javdb_primary_and_source_marker(self):
+    def test_metatube_primary_and_source_marker(self):
         jav = _FakeJav(answer=JavDBOutcome(JavDBOutcomeKind.FOUND, {"title": "Jav 标题"}))
-        meta = _FakeMeta(MetatubeOutcome(MetatubeOutcomeKind.NOT_FOUND))
-        tp = _FakeTp(TpdbOutcome(TpdbOutcomeKind.NOT_FOUND))
-        result = self._engine(self._all(), jav, meta, tp)._lookup_code("ABC-123")
-        self.assertEqual(result[1], "javdb")
-        self.assertEqual(result[0]["title"], "Jav 标题")
-        self.assertEqual(result[0]["source"], "javdb")
-        self.assertEqual(result[0]["javdb_id"], "ABC-123")
-        self.assertEqual(jav.calls, ["ABC-123"])
-        self.assertEqual(meta.calls, [])
-
-    def test_fallbacks_and_provider_filter(self):
-        jav = _FakeJav(answer=JavDBOutcome(JavDBOutcomeKind.NOT_FOUND))
         seen = []
         meta = _FakeMeta(MetatubeOutcome(MetatubeOutcomeKind.FOUND, {"title": "M"}), seen)
         tp = _FakeTp(TpdbOutcome(TpdbOutcomeKind.FOUND, {"title": "T", "source": "theporndb"}))
+        engine = self._engine(self._all(), jav, meta, tp)
+        result = engine._lookup_code("ABC-123")
+        self.assertEqual(result[1], "metatube")
+        self.assertEqual(result[0]["title"], "M")
+        self.assertEqual(result[0]["source"], "metatube")
+        self.assertEqual(meta.calls, [("ABC-123", {"providers": ["JavBus", "FC2"]})])
+        self.assertEqual(seen, ["JavBus", "FC2"])
+        self.assertEqual(jav.calls, [])
+        self.assertEqual(tp.calls, [])
+        self.assertEqual(engine._code_sources(), ["metatube", "javdb", "tpdb"])
+
+    def test_javdb_then_tpdb_are_backups_when_metatube_misses_or_fails(self):
+        jav = _FakeJav(answer=JavDBOutcome(JavDBOutcomeKind.FOUND, {"title": "Jav 标题"}))
+        meta = _FakeMeta(MetatubeOutcome(MetatubeOutcomeKind.NOT_FOUND))
+        tp = _FakeTp(TpdbOutcome(TpdbOutcomeKind.FOUND, {"title": "T", "source": "theporndb"}))
         result = self._engine(self._all(), jav, meta, tp)._lookup_code("ABC-123")
         self.assertEqual((result[1], result[0]["title"], result[0]["source"]),
-                         ("metatube", "M", "metatube"))
-        self.assertEqual(seen, ["JavBus", "FC2"])
+                         ("javdb", "Jav 标题", "javdb"))
+        self.assertEqual(meta.calls, [("ABC-123", {"providers": ["JavBus", "FC2"]})])
+        self.assertEqual(jav.calls, ["ABC-123"])
         self.assertEqual(tp.calls, [])
 
         jav = _FakeJav(answer=JavDBOutcome(JavDBOutcomeKind.NOT_FOUND))
@@ -275,6 +299,42 @@ class SourceRoutingTest(unittest.TestCase):
         self.assertIsNone(meta)
         self.assertEqual(source, "")
         self.assertIn("未启用可用的刮削源", problem)
+
+    def test_javdb_primary_only_when_metatube_is_disabled(self):
+        cfg = self._all()
+        cfg["metatube_enabled"] = False
+        jav = _FakeJav(answer=JavDBOutcome(JavDBOutcomeKind.FOUND, {"title": "Jav 标题"}))
+        meta = _FakeMeta(MetatubeOutcome(MetatubeOutcomeKind.FOUND, {"title": "M"}))
+        tp = _FakeTp(TpdbOutcome(TpdbOutcomeKind.FOUND, {"title": "T", "source": "theporndb"}))
+        engine = self._engine(cfg, jav, meta, tp)
+        result = engine._lookup_code("ABC-123")
+        self.assertEqual((result[1], result[0]["source"]), ("javdb", "javdb"))
+        self.assertEqual(engine._code_sources(), ["javdb", "tpdb"])
+        self.assertEqual(meta.calls, [])
+        self.assertEqual(tp.calls, [])
+
+    def test_missing_credentials_cannot_enable_javdb_or_tpdb(self):
+        cfg = normalize_config({"enabled": True, "metatube_enabled": False,
+                                "javdb_enabled": True, "tpdb_enabled": True}, [])
+        self.assertFalse(cfg["javdb_enabled"])
+        self.assertFalse(cfg["tpdb_enabled"])
+        self.assertIn("未启用可用的刮削源", self._engine(cfg)._lookup_code("ABC-123")[2])
+
+        partial = normalize_config({"enabled": True, "metatube_enabled": False,
+                                    "javdb_enabled": True, "javdb_username": "user",
+                                    "tpdb_enabled": True, "tpdb_token": "   "}, [])
+        self.assertFalse(partial["javdb_enabled"])
+        self.assertFalse(partial["tpdb_enabled"])
+
+        account = normalize_config({"javdb_enabled": True, "javdb_username": "user",
+                                    "javdb_password": "pass"}, [])
+        self.assertTrue(account["javdb_enabled"])
+        self.assertEqual(account["javdb_token"], "")
+
+        legacy = normalize_config({"javdb_enabled": True, "javdb_token": "saved-token",
+                                   "tpdb_enabled": True, "tpdb_token": "tpdb-token"}, [])
+        self.assertTrue(legacy["javdb_enabled"])
+        self.assertTrue(legacy["tpdb_enabled"])
 
     def test_legacy_config_without_switch_keeps_metatube_enabled(self):
         cfg = normalize_config({"metatube_url": "http://mt.local:8080"}, [])

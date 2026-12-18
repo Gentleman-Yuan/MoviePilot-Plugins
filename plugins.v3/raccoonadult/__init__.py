@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
-"""浣熊成人刮削 0.3 —— JavDB / MetaTube / ThePornDB 多源刮削与硬链接入库。"""
+"""浣熊成人刮削增强版 0.3 —— JavDB / MetaTube / ThePornDB 多源刮削与硬链接入库。"""
 import os
+import threading
 from typing import Any, Dict, List, Optional
 
 from app.schemas.types import SystemConfigKey
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
+from starlette.responses import Response
 
 from .bindings import effective_specs, legacy_binding_spec, raw_specs
 from .engine import ScrapeEngine, normalize_config
@@ -32,10 +34,10 @@ DEFAULT_CONFIG = {
 
 
 class RaccoonAdult(_PluginBase):
-    plugin_name = "浣熊成人刮削"
+    plugin_name = "浣熊成人刮削增强版"
     plugin_desc = "JavDB / MetaTube / ThePornDB 多源刮削，多下载/媒体库目录绑定，硬链接入库"
     plugin_icon = "raccoonadult.png"
-    plugin_version = "0.3.1"
+    plugin_version = "0.3.17"
     plugin_author = "feng & Muse"
     author_url = "https://github.com/amufeng/MoviePilot-Plugins"
     plugin_config_prefix = "raccoonadult_"
@@ -47,6 +49,10 @@ class RaccoonAdult(_PluginBase):
         self._enabled = False
         self._engine: Optional[ScrapeEngine] = None
         self._view_config: Dict[str, Any] = dict(DEFAULT_CONFIG)
+        self._config_write_lock = threading.Lock()
+        self._reload_lock = threading.RLock()
+        self._reload_generation = 0
+        self._reload_pending = False
 
     # ------------------------- host configuration -------------------------
     def _mp_directory_entries(self) -> List[Dict[str, Any]]:
@@ -90,10 +96,58 @@ class RaccoonAdult(_PluginBase):
         return os.path.join(directory, "state-v2.json")
 
     def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
-        # Host calls init_plugin again after every save: stop the old worker first.
-        self.stop_service()
         raw = dict(config) if isinstance(config, dict) else {}
         directories = self._mp_directory_entries()
+        with self._reload_lock:
+            self._reload_generation = int(getattr(self, "_reload_generation", 0)) + 1
+            generation = self._reload_generation
+            old_engine = getattr(self, "_engine", None)
+        # Host calls init_plugin again after every save.  A slow scrape may
+        # outlive the short join in stop(); never replace its StateStore with
+        # a second engine while that work is still alive.  Remember only the
+        # latest saved configuration and install it once the old owner exits.
+        # Only the owner captured above may be stopped here.  A newer save
+        # may already have replaced it with an active engine; the public
+        # ``stop_service`` acts on *current* state and would retire that
+        # unrelated successor when this older call resumes.
+        self._stop_owned_engine(old_engine)
+        if old_engine is not None and bool(getattr(old_engine, "running", False)):
+            self._schedule_reload(generation, old_engine, raw, directories)
+            return
+        with self._reload_lock:
+            if generation != self._reload_generation:
+                return
+            self._install_config(raw, directories)
+            self._reload_pending = False
+
+    def _schedule_reload(self, generation: int, old_engine: Any,
+                         raw: Dict[str, Any], directories: List[Dict[str, Any]]) -> None:
+        with self._reload_lock:
+            if generation != self._reload_generation:
+                return
+            self._reload_pending = True
+
+        def finish_when_idle() -> None:
+            while bool(getattr(old_engine, "running", False)):
+                threading.Event().wait(0.05)
+            with self._reload_lock:
+                if generation != self._reload_generation:
+                    return
+                # The old worker has released its active lock.  Its final
+                # state save is on disk, so the replacement loads fresh state.
+                try:
+                    self._install_config(raw, directories)
+                finally:
+                    # A stale waiter never owns the newest pending flag.
+                    if generation == self._reload_generation:
+                        self._reload_pending = False
+                logger.info("浣熊：旧任务已结束，新保存的配置已生效")
+
+        threading.Thread(target=finish_when_idle, name="RaccoonAdultReload",
+                         daemon=True).start()
+
+    def _install_config(self, raw: Dict[str, Any],
+                        directories: List[Dict[str, Any]]) -> None:
         normalized = normalize_config(raw, directories)
         # Upgrade the 0.1.x single directory pick on the first read.  No old
         # account, token, cookie or scraper credential is copied.
@@ -101,7 +155,7 @@ class RaccoonAdult(_PluginBase):
             legacy = legacy_binding_spec(raw, directories)
             if legacy:
                 normalized["bindings"] = [legacy]
-        self._enabled = bool(raw.get("enabled"))
+        enabled = bool(raw.get("enabled"))
         view = {key: normalized.get(key, default)
                 for key, default in DEFAULT_CONFIG.items()}
         # Keep an invalid URL visible so the user can correct it in the form.
@@ -110,15 +164,51 @@ class RaccoonAdult(_PluginBase):
                                        or raw.get("adult_metatube_url") or ""))
         view["bindings"] = effective_specs(
             {"bindings": normalized.get("bindings") or []}, directories)
-        view["enabled"] = self._enabled
-        self._view_config = view
+        view["enabled"] = enabled
         try:
-            self._engine = ScrapeEngine(raw, directories, self._data_file(),
-                                        requester=self._request, logger=logger,
-                                        version=self.plugin_version)
+            engine = ScrapeEngine(raw, directories, self._data_file(),
+                                  requester=self._request, logger=logger,
+                                  version=self.plugin_version,
+                                  javdb_token_callback=self._persist_javdb_token)
         except Exception as exc:
             logger.error(f"浣熊 {self.plugin_version} 初始化失败：{type(exc).__name__}: {exc}")
-            self._engine = None
+            engine = None
+        self._enabled = enabled
+        self._view_config = view
+        self._engine = engine
+
+    def _persist_javdb_token(self, token: Optional[str]) -> None:
+        """Persist a JavDB token generated (or invalidated) by the client.
+
+        The settings UI only collects the account/password.  JavDBClient logs
+        in through its captcha flow and hands the fresh token (or ``None``
+        after the API rejects an old token) to this callback.  Writing it to
+        the host config keeps the field current across plugin reloads without
+        asking the user to copy a token by hand.
+        """
+        new = token.strip() if isinstance(token, str) else ""
+        current = str(self._view_config.get("javdb_token") or "").strip()
+        if new == current:
+            return
+        with self._config_write_lock:
+            current = str(self._view_config.get("javdb_token") or "").strip()
+            if new == current:
+                return
+            try:
+                stored = self.get_config()
+                config = dict(stored) if isinstance(stored, dict) else dict(self._view_config)
+                config["javdb_token"] = new
+                written = self.update_config(config)
+                if written is False:
+                    raise RuntimeError("宿主未接受配置写入")
+            except Exception as exc:
+                logger.warning(f"浣熊 保存 JavDB 自动登录令牌失败：{type(exc).__name__}: {exc}")
+                return
+            self._view_config["javdb_token"] = new
+            if self._engine is not None:
+                self._engine.config["javdb_token"] = new
+            logger.info("浣熊 JavDB 登录令牌已自动更新并保存" if new
+                        else "浣熊 JavDB 旧登录令牌已失效并清除，将尝试重新自动登录")
 
     # ------------------------- Vue Federation contract -------------------------
     @staticmethod
@@ -165,13 +255,23 @@ class RaccoonAdult(_PluginBase):
     def get_state(self) -> bool:
         return bool(self._enabled)
 
-    def stop_service(self) -> None:
-        engine = getattr(self, "_engine", None)
-        if engine is not None:
-            try:
-                engine.stop()
-            except Exception:
-                pass
+    def stop_service(self) -> bool:
+        return self._stop_owned_engine(getattr(self, "_engine", None))
+
+    def _stop_owned_engine(self, engine: Any) -> bool:
+        """Retire exactly the given owner, never whichever engine is current."""
+        if engine is None:
+            return True
+        # Fence first: a save can be waiting for this owner's final save to
+        # finish, and no API or scheduled scan may start it again meanwhile.
+        retire = getattr(engine, "retire", None)
+        if callable(retire):
+            retire()
+        try:
+            engine.stop()
+        except Exception:
+            pass
+        return not bool(getattr(engine, "running", False))
 
     # ------------------------- authenticated host API -------------------------
     def get_api(self) -> List[Dict[str, Any]]:
@@ -195,7 +295,78 @@ class RaccoonAdult(_PluginBase):
              "auth": "bear", "summary": "读取前端配置初值"},
             {"path": "/self_check", "endpoint": self.api_self_check, "methods": ["GET"],
              "auth": "bear", "summary": "部署自检"},
+            {"path": "/poster", "endpoint": self.api_poster, "methods": ["GET"],
+             "auth": "bear", "summary": "读取已入库条目的封面缩略图",
+             "response_model": None, "response_class": Response,
+             "responses": {200: {"content": {"image/jpeg": {"schema": {"type": "string", "format": "binary"}}}}}},
+            {"path": "/covers/refresh", "endpoint": self.api_refresh_covers, "methods": ["POST"],
+             "auth": "bear", "summary": "重新获取已入库条目的 MetaTube 官方海报与背景图"},
+            {"path": "/summaries/refresh", "endpoint": self.api_refresh_summaries, "methods": ["POST"],
+             "auth": "bear", "summary": "清洗并翻译已入库条目的 MetaTube 简介，写回 NFO"},
         ]
+
+    def api_poster(self, key: str = "") -> Response:
+        """Serve a recorded work's local poster as a native image response."""
+        if self._engine is None or not self.get_state():
+            return Response(status_code=404)
+        path = self._engine.poster_path(key)
+        if path is None:
+            return Response(status_code=404)
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read(24 * 1024 * 1024 + 1)
+        except OSError:
+            return Response(status_code=404)
+        if not data or len(data) > 24 * 1024 * 1024:
+            return Response(status_code=404)
+        if data[:3] == b"\xff\xd8\xff":
+            media_type = "image/jpeg"
+        elif data[:8] == b"\x89PNG\r\n\x1a\n":
+            media_type = "image/png"
+        elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            media_type = "image/webp"
+        else:
+            return Response(status_code=404)
+        return Response(content=data, media_type=media_type, headers={
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        })
+
+    def api_refresh_covers(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        if self._engine is None:
+            return {"success": False, "message": "引擎尚未初始化", "data": None}
+        if not self.get_state():
+            return {"success": False, "message": "插件未启用", "data": None}
+        body = payload if isinstance(payload, dict) else {}
+        keys = body.get("keys")
+        if keys is not None and (
+                not isinstance(keys, list)
+                or not all(isinstance(key, str) and key for key in keys)):
+            return {"success": False, "message": "keys 必须是记录键列表", "data": None}
+        result = self._engine.refresh_covers(
+            keys, body.get("limit", 200))
+        return {"success": bool(result.get("success")),
+                "message": str(result.get("message") or ""), "data": result}
+
+    def api_refresh_summaries(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Backfill readable synopses for existing works (explicit, not a scan)."""
+        if self._engine is None:
+            return {"success": False, "message": "引擎尚未初始化", "data": None}
+        if not self.get_state():
+            return {"success": False, "message": "插件未启用", "data": None}
+        body = payload if isinstance(payload, dict) else {}
+        keys = body.get("keys")
+        if keys is not None and (
+                not isinstance(keys, list)
+                or not all(isinstance(key, str) and key for key in keys)):
+            return {"success": False, "message": "keys 必须是记录键列表", "data": None}
+        force = body.get("force", False)
+        if not isinstance(force, bool):
+            return {"success": False, "message": "force 必须是布尔值", "data": None}
+        result = self._engine.refresh_summaries(
+            keys, body.get("limit", 200), force)
+        return {"success": bool(result.get("success")),
+                "message": str(result.get("message") or ""), "data": result}
 
     def api_status(self, summary: int = 0) -> Dict[str, Any]:
         if self._engine is None:
@@ -224,22 +395,28 @@ class RaccoonAdult(_PluginBase):
     def api_stop(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if self._engine is None:
             return {"stopped": False, "message": "引擎尚未初始化"}
-        self._engine.stop()
+        if not self._engine.running:
+            return {"stopped": False, "message": "当前没有正在运行的任务"}
+        accepted = self._engine.stop()
+        if accepted is False:
+            return {"stopped": False,
+                    "message": "当前任务正在写入或执行同步操作，暂不能中止，请等待本轮结束"}
         return {"stopped": True, "message": "已请求停止；进行中的网络请求结束后生效"}
 
     def api_retry(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if self._engine is None:
             return {"success": False, "message": "引擎尚未初始化"}
         if not self.get_state():
-            return {"success": False, "message": "插件未启用"}
+            return {"success": False, "changed": 0, "started": False, "message": "插件未启用"}
         body = payload if isinstance(payload, dict) else {}
         keys = body.get("keys")
-        if not isinstance(keys, list) or not all(isinstance(key, str) for key in keys):
-            keys = None
-        result = self._engine.retry(keys)
-        started = self._engine.start_run()
-        result.update({"started": bool(started.get("started")), "message": started.get("message", "")})
-        return result
+        # 省略 keys 才表示全部；显式传入的列表必须严格合法，空列表不重置任何项。
+        if keys is not None and (
+                not isinstance(keys, list)
+                or not all(isinstance(key, str) and key.strip() for key in keys)):
+            return {"success": False, "changed": 0, "started": False,
+                    "message": "keys 必须是由非空字符串组成的记录键列表"}
+        return self._engine.retry_and_start(keys)
 
     def api_delete(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         def fail(message: str) -> Dict[str, Any]:
@@ -289,8 +466,15 @@ class RaccoonAdult(_PluginBase):
         view = dict(self._view_config)
         bindings = []
         for row in raw_specs(view):
-            bindings.append({key: row.get(key) for key in
-                             ("id", "name", "download_root", "library_root", "media_profile", "enabled")})
+            item = {key: row.get(key) for key in
+                    ("id", "name", "download_root", "library_root", "media_profile", "enabled")}
+            # 名称可留空；回读时与运行期 Binding 使用同一推导规则，避免用户
+            # 通过目录添加或 API 保存的空名绑定在下次保存时被前端误拦。
+            if not item["name"]:
+                download = item.get("download_root") or ""
+                item["name"] = (os.path.basename(download.rstrip("/\\"))
+                                or item.get("id") or "")
+            bindings.append(item)
         view["bindings"] = bindings
         view["directories"] = self._mp_directory_entries()
         view["version"] = self.plugin_version

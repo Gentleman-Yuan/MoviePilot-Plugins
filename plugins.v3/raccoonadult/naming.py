@@ -26,13 +26,26 @@ IGNORED_EXTS = frozenset({".part", ".tmp", ".!qB", ".crdownload", ".aria2"})
 _STOP_CODES = frozenset({
     "H264", "H265", "X264", "X265", "HEVC", "AVC", "AAC", "DTS",
     "WEB", "BLURAY", "DDP", "MP4", "MKV",
+    # Resolution/part tags are not catalogue ids, including their common
+    # glued forms (HD1080, UHD2160, PART001, DISC002, CD001, VOL003).
+    "HD", "FHD", "UHD", "PART", "DISC", "CD", "VOL",
+})
+# Release source + resolution combinations are labels, not catalogue ids.
+# They can look like ``BD-1080`` / ``DL-1080`` (from WEB-DL-1080P) after the
+# standard code pattern runs, so stop prefixes alone are not sufficient.
+_RELEASE_SOURCES = frozenset({
+    "BD", "BR", "BDRIP", "BRRIP", "BLU", "BLURAY", "REMUX", "DVD", "DVDRIP",
+    "WEB", "WEBDL", "WEBRIP", "DL", "HDTV", "HDRIP", "HD", "FHD", "UHD",
+})
+_RESOLUTION_NUMBERS = frozenset({
+    "480", "576", "720", "1080", "1440", "2160", "4320",
 })
 _ASCII_BRACKET_RE = re.compile(r"\[[^\]]*\]")
 _EPISODE_STEM_RE = re.compile(
     r"^(?P<base>.+?) S(?P<season>\d{1,2})E(?P<episode>\d{1,3})$")
 _CD_STEM_RE = re.compile(r"^(?P<base>.+?)-CD(?P<index>\d{1,3})$", re.I)
 _SPECIAL_WORD_RE = re.compile(
-    r"(?:^|[ ._\-])(sp|special|bonus|extra)(?:[ ._\-]?(\d{1,2}))?(?=$|[ ._\-])",
+    r"(?:^|[ ._\-])(sp|special|bonus|extra|gift)(?:[ ._\-]?(\d{1,2}))?(?=$|[ ._\-])",
     re.I)
 _PART_NUM_RE = re.compile(r"(?:cd|disc|part|vol)[ ._\-]*(\d{1,3})$", re.I)
 _TAIL_NUM_RE = re.compile(r"[ ._\-](\d{1,3})$")
@@ -89,15 +102,28 @@ def _code_match(value):
     if match:
         return (f"{match.group(1)}_{match.group(2)}",
                 match.start(), match.end(), "numeric")
-    match = re.search(r"(?<![A-Z0-9])([A-Z]{2,6})[-_](\d{2,5})(?![0-9])", value)
-    if match and match.group(1) not in _STOP_CODES:
-        return f"{match.group(1)}-{match.group(2)}", match.start(), match.end(), "standard"
-    match = re.search(r"(?<![A-Z0-9])(\d{2,3})([A-Z]{3,5})[-_](\d{2,5})(?![0-9])", value)
-    if match and match.group(2) not in _STOP_CODES:
-        return f"{match.group(1)}{match.group(2)}-{match.group(3)}", match.start(), match.end(), "hybrid"
-    match = re.search(r"(?<![A-Z0-9])([A-Z]{2,6})(\d{3,5})(?![0-9])(?!\.COM)", value)
-    if match and match.group(1) not in _STOP_CODES:
-        return f"{match.group(1)}-{match.group(2)}", match.start(), match.end(), "glued"
+    # A leading technical token such as ``CD-01`` must not mask a real code
+    # later in the same title.  Keep scanning within each rule, preserving
+    # the rule priority (standard before hybrid before glued).
+    for match in re.finditer(
+            r"(?<![A-Z0-9])([A-Z]{2,6})[-_](\d{2,5})(?![0-9])", value):
+        tag, number = match.group(1), match.group(2)
+        if tag not in _STOP_CODES and not (
+                tag in _RELEASE_SOURCES and number in _RESOLUTION_NUMBERS):
+            return (f"{match.group(1)}-{match.group(2)}",
+                    match.start(), match.end(), "standard")
+    for match in re.finditer(
+            r"(?<![A-Z0-9])(\d{2,3})([A-Z]{3,5})[-_](\d{2,5})(?![0-9])", value):
+        if match.group(2) not in _STOP_CODES:
+            return (f"{match.group(1)}{match.group(2)}-{match.group(3)}",
+                    match.start(), match.end(), "hybrid")
+    for match in re.finditer(
+            r"(?<![A-Z0-9])([A-Z]{2,6})(\d{3,5})(?![0-9])(?!\.COM)", value):
+        tag, number = match.group(1), match.group(2)
+        if tag not in _STOP_CODES and not (
+                tag in _RELEASE_SOURCES and number in _RESOLUTION_NUMBERS):
+            return (f"{match.group(1)}-{match.group(2)}",
+                    match.start(), match.end(), "glued")
     return None
 
 
@@ -127,11 +153,19 @@ def adult_code_conflict(text):
         value = rescued
         if hit is None:
             return None
-    for found in re.finditer(r"(?<![A-Z0-9])[A-Z]{2,6}[-_]\d{2,5}(?![0-9])", value):
-        second = _code_match(found.group(0))
-        if second and second[0] != hit[0]:
-            return second[0]
-    return None
+    first_code = hit[0]
+    masked = value
+    while True:
+        found = _code_match(masked)
+        if found is None:
+            return None
+        code, start, end, _rule = found
+        if code != first_code:
+            return code
+        # Blank the whole matched span (keeping offsets stable) so the next
+        # pass can discover another code of any type supported by _code_match:
+        # FC2, numeric/1Pondo, standard, hybrid and glued.
+        masked = masked[:start] + " " * (end - start) + masked[end:]
 
 
 def entry_code(name):
@@ -152,11 +186,98 @@ def episode_stem_name(base, season, episode):
     return f"{base} S{int(season):02d}E{int(episode):02d}"
 
 
+# Subtitle consumers locate the language and flags from the *trailing* dot
+# segments.  Inserting a collision number after those segments would turn
+# ``film.chs.srt`` into ``film.chs (2).srt`` and hide the language, so
+# deduplication inserts the number before the whole sidecar tail.
+_SIDECAR_LANGUAGES = frozenset({
+    "ar", "ara", "arabic", "ch", "chi", "chinese", "chs", "cht", "cn",
+    "cs", "cze", "ces", "da", "dan", "de", "deu", "ger", "german", "dut",
+    "el", "ell", "gre", "en", "eng", "english", "es", "spa", "spanish",
+    "fi", "fin", "fr", "fra", "fre", "french", "he", "heb", "hi", "hin",
+    "hu", "hun", "id", "ind", "it", "ita", "italian", "ja", "jap", "jpn",
+    "japanese", "ko", "kor", "korean", "ms", "may", "nl", "nld", "no",
+    "nor", "pl", "pol", "pt", "por", "portuguese", "ro", "rum", "ru",
+    "rus", "russian", "sc", "sv", "swe", "tc", "th", "tha", "tr", "tur",
+    "uk", "ukr", "vi", "vie", "zh", "zh-cn", "zh-hans", "zh-hant",
+    "zh-hk", "zh-tw", "zho", "zh_cn", "zh_hans", "zh_hant", "zh_hk",
+    "zh_tw",
+})
+_SIDECAR_MARKERS = frozenset({
+    "cc", "captions", "commentary", "default", "dubtitle", "foreign",
+    "forced", "full", "sdh", "signs", "songs",
+})
+
+
+def _is_sidecar_tail_tag(token):
+    value = token.casefold()
+    if value in _SIDECAR_MARKERS:
+        return True
+    if value in _SIDECAR_LANGUAGES:
+        return True
+    # Combined language selections such as ``chs&eng`` or ``zh+en``.
+    parts = re.split(r"[&+,]", value)
+    return len(parts) > 1 and all(part in _SIDECAR_LANGUAGES for part in parts)
+
+
+def numbered_sidecar_name(name, index):
+    """Add a collision number before trailing subtitle language/flag tags."""
+    folder, filename = os.path.split(name)
+    stem, ext = os.path.splitext(filename)
+    parts = stem.split(".")
+    tail = []
+    while len(parts) > 1 and _is_sidecar_tail_tag(parts[-1]):
+        tail.insert(0, parts.pop())
+    numbered = "%s (%s)" % (".".join(parts), int(index))
+    if tail:
+        numbered += "." + ".".join(tail)
+    result = numbered + ext
+    return os.path.join(folder, result) if folder else result
+
+
 def parse_episode_stem(stem):
     match = _EPISODE_STEM_RE.match(str(stem or ""))
     if not match:
         return None
     return match.group("base"), int(match.group("season")), int(match.group("episode"))
+
+
+# Emby exposes at most eight video versions in one movie group.  A multi-part
+# download saved with SxxExx is a TV series to Emby, so its episodes never
+# appear as switchable versions of the same film.  These helpers describe the
+# movie-folder form documented in Emby's Movie Naming guide:
+#   <code> - 版本1.mp4, <code> - 版本2.mp4, ...
+MAX_EMBY_VERSIONS = 8
+
+
+def version_stem_name(base, label):
+    """Movie-folder stem for one Emby version (``code - 版本1``)."""
+    return f"{base} - {label}"
+
+
+def version_labels(names):
+    """Parallel list of stable Chinese labels for a multi-video work.
+
+    Main parts are numbered first (版本1, 版本2, ...), followed by specials
+    (特典1, 特典2, ...).  The input order is retained in the returned list;
+    the labels themselves describe each part's position within its group.
+    """
+    classified = [classify_part_name(name) for name in names]
+
+    def order_key(item):
+        index, (_kind, num) = item
+        return (num is None, num or 0, index)
+
+    result = [None] * len(names)
+    mains = [(i, classified[i]) for i in range(len(names))
+             if classified[i][0] == "main"]
+    specials = [(i, classified[i]) for i in range(len(names))
+                if classified[i][0] == "special"]
+    for number, (index, _c) in enumerate(sorted(mains, key=order_key), 1):
+        result[index] = f"版本{number}"
+    for number, (index, _c) in enumerate(sorted(specials, key=order_key), 1):
+        result[index] = f"特典{number}"
+    return result
 
 
 def classify_part_name(stem):
@@ -244,18 +365,24 @@ def serialize_nfo(meta, code, actor_thumbs=None):
     return _serialize_nfo_doc(meta, code, actor_thumbs, "movie")
 
 
-def serialize_tvshow_nfo(meta, code, actor_thumbs=None):
-    return _serialize_nfo_doc(meta, code, actor_thumbs, "tvshow")
+def serialize_tvshow_nfo(meta, code, actor_thumbs=None, *,
+                         ownership_marker=True):
+    return _serialize_nfo_doc(meta, code, actor_thumbs, "tvshow",
+                              ownership_marker=ownership_marker)
 
 
 def serialize_episode_nfo(meta, code, season, episode, actor_thumbs=None):
     return _serialize_nfo_doc(meta, code, actor_thumbs, "episodedetails", (season, episode))
 
 
-def _serialize_nfo_doc(meta, code, actor_thumbs, root, episode=None):
+def _serialize_nfo_doc(meta, code, actor_thumbs, root, episode=None,
+                       ownership_marker=False):
     meta = meta or {}
     title = _xml_safe(meta.get("title") or code)
-    parts = ['<?xml version="1.0" encoding="UTF-8"?>', f"<{root}>", f"<title>{title}</title>"]
+    parts = ['<?xml version="1.0" encoding="UTF-8"?>', f"<{root}>"]
+    if ownership_marker:
+        parts.append("<!-- raccoonadult:tvshow:v1 -->")
+    parts.append(f"<title>{title}</title>")
     original = str(meta.get("original_title") or "").strip()
     if original and original != str(meta.get("title") or ""):
         parts.append(f"<originaltitle>{_xml_safe(original)}</originaltitle>")

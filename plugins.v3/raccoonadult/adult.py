@@ -886,13 +886,15 @@ def serialize_nfo(meta, code, actor_thumbs=None):
     return _serialize_nfo_doc(meta, code, actor_thumbs, "movie")
 
 
-def serialize_tvshow_nfo(meta, code, actor_thumbs=None):
+def serialize_tvshow_nfo(meta, code, actor_thumbs=None, *,
+                         ownership_marker=True):
     """The series-level NFO for a multi-part work shipped in TV
     form (RT36): the same field set the movie NFO carries — the
     work's title, plot, date, studio, rating, actors and the
     concluding source's uniqueid — under a ``<tvshow>`` root, so
     the media server builds ONE series item for the folder."""
-    return _serialize_nfo_doc(meta, code, actor_thumbs, "tvshow")
+    return _serialize_nfo_doc(meta, code, actor_thumbs, "tvshow",
+                              ownership_marker=ownership_marker)
 
 
 def serialize_episode_nfo(meta, code, season, episode,
@@ -907,11 +909,19 @@ def serialize_episode_nfo(meta, code, season, episode,
                               "episodedetails", (season, episode))
 
 
-def _serialize_nfo_doc(meta, code, actor_thumbs, root, episode=None):
+def _serialize_nfo_doc(meta, code, actor_thumbs, root, episode=None,
+                       ownership_marker=False):
     meta = meta or {}
     title_zh = str(meta.get("title_zh") or "").strip()
     title = _xml_safe(title_zh or meta.get("title") or code)
     parts = ['<?xml version="1.0" encoding="UTF-8"?>', f"<{root}>"]
+    if ownership_marker:
+        # A normal TV library can legitimately contain a MetaTube id too;
+        # a provider id alone does not prove this plugin owns the folder.
+        # This harmless XML comment is the explicit ownership marker used
+        # by legacy-folder recovery.  Serialization for old-document
+        # verification can omit it to reproduce pre-marker output.
+        parts.append("<!-- raccoonadult:tvshow:v1 -->")
     parts.append(f"<title>{title}</title>")
     original = str(meta.get("original_title") or "").strip()
     if not original and title_zh and meta.get("title"):

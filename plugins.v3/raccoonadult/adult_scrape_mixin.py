@@ -542,12 +542,10 @@ class AdultScrapeMixin:
             return None
         try:
             outcome = client.lookup(code)
-        except MetatubeAuthError:
+        except MetatubeAuthError as exc:
             if self._adult_metatube_only_mode():
                 raise
-            logger.warning(
-                "浣熊 MetaTube 令牌被拒绝，聚合源按未启用处理"
-                "（请检查设置页的 MetaTube 令牌）")
+            logger.warning(f"浣熊 {exc.user_message()}，聚合源按未启用处理")
             return None
         if outcome.kind is MetatubeOutcomeKind.FOUND:
             return outcome.metadata

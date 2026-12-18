@@ -22,6 +22,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 
 from .metatube_features import TRANSLATION_API_NAMES
 from .metadata import COVER_DOMAINS
+from .summary import clean_plot
 
 
 class MetatubeError(Exception):
@@ -29,10 +30,31 @@ class MetatubeError(Exception):
 
 
 class MetatubeAuthError(MetatubeError):
-    """The server rejected the configured bearer token."""
+    """MetaTube or one of its upstream providers refused the request.
 
-    def __init__(self) -> None:
-        super().__init__("MetaTube authentication failed")
+    HTTP 403 is not proof that the user's own access token is wrong: a
+    provider detail endpoint can return 403 even when the MetaTube gateway
+    itself needs no token.  Keep the response status and whether we sent a
+    token so the workbench can explain the failure without blaming a token
+    the user never configured.
+    """
+
+    def __init__(self, status_code: int = 0, *, had_token: bool = False) -> None:
+        self.status_code = int(status_code or 0)
+        self.had_token = bool(had_token)
+        super().__init__("MetaTube access denied")
+
+    def user_message(self) -> str:
+        """Plain-Chinese, actionable message safe to show and persist."""
+        if self.status_code == 401 and self.had_token:
+            return "MetaTube 服务拒绝了访问令牌：请到设置页核对访问令牌是否与服务端一致"
+        if self.status_code == 401:
+            return "MetaTube 服务要求访问令牌：请到设置页填写与服务端一致的访问令牌"
+        if self.status_code == 403 and not self.had_token:
+            return "MetaTube 上游来源拒绝访问（HTTP 403）：未设置访问令牌时通常无需改令牌，请稍后重试或在 MetaTube 中换一个刮削来源"
+        if self.status_code == 403:
+            return "MetaTube 或上游来源拒绝访问（HTTP 403）：请先核对访问令牌，仍失败请稍后重试或在 MetaTube 中换一个刮削来源"
+        return "MetaTube 服务或上游来源拒绝访问：请稍后重试或在 MetaTube 中换一个刮削来源"
 
 
 class MetatubeRateLimitError(MetatubeError):
@@ -284,6 +306,21 @@ def _normalize_movie(item: Any, fallback_provider: str = "",
         cover = cover_url(item.get(field))
         if cover:
             break
+    # Keep ``cover`` as the legacy display/backdrop candidate, but remember
+    # what the official MetaTube SDK actually selects for each image kind:
+    # primary = big_thumb_url -> cover_url, backdrop = big_cover_url ->
+    # cover_url.  The processed /images/primary endpoint is preferred by the
+    # engine; these URLs are only its raw fallback.
+    primary_url = ""
+    for field in ("big_thumb_url", "cover_url"):
+        primary_url = cover_url(item.get(field))
+        if primary_url:
+            break
+    backdrop_url = ""
+    for field in ("big_cover_url", "cover_url"):
+        backdrop_url = cover_url(item.get(field))
+        if backdrop_url:
+            break
     raw_score = item.get("score")
     score = 0.0
     if not isinstance(raw_score, bool) and raw_score not in (None, ""):
@@ -303,6 +340,8 @@ def _normalize_movie(item: Any, fallback_provider: str = "",
         "director": _text(item.get("director")),
         "label": _text(item.get("label")),
         "cover": cover,
+        "metatube_primary_url": primary_url or backdrop_url,
+        "metatube_backdrop_url": backdrop_url or primary_url,
         "previews": _preview_urls(item.get("preview_images")),
         "trailer": (_trailer_url(item.get("preview_video_url"))
                     or _trailer_url(item.get("preview_video_hls_url"))),
@@ -330,7 +369,9 @@ def _completeness(record: Mapping[str, Any]) -> int:
         score += 4
     if record.get("cover"):
         score += 4
-    if record.get("plot"):
+    # Markup-only storefront output is not a readable synopsis and must not
+    # outrank a real (even brief) plot from another exact candidate.
+    if clean_plot(record.get("plot") or ""):
         score += 3
     if record.get("tags"):
         score += 2
@@ -352,6 +393,12 @@ def _merge_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     merged = dict(records[best_index])
     for record in records:
         for key in _FILL_FIELDS:
+            if key == "plot":
+                if clean_plot(merged.get("plot") or ""):
+                    continue
+                if record.get("plot") and clean_plot(record.get("plot") or ""):
+                    merged["plot"] = record["plot"]
+                continue
             if not merged.get(key) and record.get(key):
                 value = record[key]
                 merged[key] = list(value) if isinstance(value, list) else value
@@ -482,7 +529,7 @@ class MetatubeClient:
         except (AttributeError, TypeError, ValueError):
             raise MetatubeProtocolError() from None
         if status in (401, 403):
-            raise MetatubeAuthError()
+            raise MetatubeAuthError(status, had_token=bool(self.token))
         if status == 404:
             raise _MetatubeNotFoundError()
         if status == 429:
@@ -552,7 +599,7 @@ class MetatubeClient:
         except (AttributeError, TypeError, ValueError):
             raise MetatubeProtocolError() from None
         if status in (401, 403):
-            raise MetatubeAuthError()
+            raise MetatubeAuthError(status, had_token=bool(self.token))
         if status == 404:
             raise _MetatubeNotFoundError()
         if status == 429:
@@ -667,6 +714,27 @@ class MetatubeClient:
             + quote(id_text, safe="")
         return self._get_binary(path, params)
 
+    def fetch_backdrop_image(self, provider: str, movie_id: str, *,
+                             quality: int = 90) -> bytes:
+        """Fetch the official backdrop (not cropped by the server).
+
+        This is a separate endpoint from the processed primary image: the
+        later image must never be reused as the backdrop.
+        """
+        provider_text = _identifier(provider)
+        id_text = _identifier(movie_id)
+        if not provider_text or not id_text or len(provider_text) > 128 \
+                or len(id_text) > 255 or any(
+                    ord(ch) < 32 for ch in provider_text + id_text):
+            raise MetatubeProtocolError()
+        try:
+            quality_value = max(0, min(int(quality), 100))
+        except (TypeError, ValueError):
+            raise MetatubeProtocolError() from None
+        path = "/v1/images/backdrop/" + quote(provider_text, safe="") + "/" \
+            + quote(id_text, safe="")
+        return self._get_binary(path, {"quality": str(quality_value)})
+
     def lookup(self, code: str, *, providers: Optional[List[str]] = None) -> MetatubeOutcome:
         """Search all configured providers, verify the code, then fetch details.
 
@@ -717,6 +785,11 @@ class MetatubeClient:
                 # and other providers return usable metadata.  Do not let one
                 # unavailable provider abort the whole lookup.
                 errors.append(exc)
+            except MetatubeRateLimitError as exc:
+                # The search endpoint already succeeded; one throttled detail
+                # provider must not discard details another exact candidate
+                # can still supply.  Re-raised below if every candidate fails.
+                errors.append(exc)
             except MetatubeProtocolError as exc:
                 errors.append(exc)
             except MetatubeNetworkError as exc:
@@ -727,6 +800,71 @@ class MetatubeClient:
             return MetatubeOutcome(MetatubeOutcomeKind.NOT_FOUND)
         return MetatubeOutcome(MetatubeOutcomeKind.FOUND,
                                _merge_records(records))
+
+    def lookup_cached(self, code: str, *,
+                      providers: Optional[List[str]] = None) -> MetatubeOutcome:
+        """Resolve exact candidates using MetaTube's cache before live fetch.
+
+        This is the enrichment path for an existing or freshly delivered
+        synopsis, not a replacement for ``lookup``'s forced refresh.  Passing
+        ``lazy=true`` lets the server return already-cached detail and only
+        call the provider when necessary.  All verified candidates (up to six)
+        participate so a sparse primary provider can borrow a plot from a
+        richer secondary provider already returned by the same search.
+        """
+        if not isinstance(code, str) or not code.strip():
+            raise MetatubeProtocolError()
+        query = code.strip()
+        try:
+            data = self._get("/v1/movies/search", {"q": query}, list)
+        except _MetatubeNotFoundError:
+            return MetatubeOutcome(MetatubeOutcomeKind.NOT_FOUND)
+        candidates: List[Tuple[str, str]] = []
+        seen = set()
+        for item in data:
+            if not isinstance(item, dict):
+                raise MetatubeProtocolError()
+            if not _code_matches(item, query):
+                continue
+            provider = _identifier(item.get("provider"))
+            movie_id = _identifier(item.get("id"))
+            if not provider or not movie_id or len(provider) > 128 \
+                    or len(movie_id) > 255:
+                continue
+            identity = (provider, movie_id)
+            if identity not in seen:
+                seen.add(identity)
+                candidates.append(identity)
+        candidates = _filter_provider_order(candidates, providers)
+        if not candidates:
+            return MetatubeOutcome(MetatubeOutcomeKind.NOT_FOUND)
+        records: List[Dict[str, Any]] = []
+        errors: List[MetatubeError] = []
+        for provider, movie_id in candidates[:6]:
+            path = "/v1/movies/" + quote(provider, safe="") + "/" \
+                + quote(movie_id, safe="")
+            try:
+                item = self._get(path, {"lazy": "true"}, dict)
+                records.append(_normalize_movie(item, provider, movie_id))
+            except _MetatubeNotFoundError:
+                continue
+            except (MetatubeAuthError, MetatubeRateLimitError,
+                    MetatubeProtocolError, MetatubeNetworkError) as exc:
+                # One rejected/unreachable provider must not discard a cached
+                # synopsis from another exact candidate.
+                errors.append(exc)
+        if not records:
+            if errors:
+                raise errors[-1]
+            return MetatubeOutcome(MetatubeOutcomeKind.NOT_FOUND)
+        merged = _merge_records(records)
+        # A cached candidate can contain only storefront markup while a
+        # sibling fails transiently.  Absence is not established: surface the
+        # failure so maintenance retries instead of taking the longer
+        # no-source cooldown.
+        if errors and not clean_plot(merged.get("plot") or ""):
+            raise errors[-1]
+        return MetatubeOutcome(MetatubeOutcomeKind.FOUND, merged)
 
     def search(self, query: str, limit: int = 12, *,
                providers: Optional[List[str]] = None) -> List[Dict[str, Any]]:

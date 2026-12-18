@@ -15,10 +15,13 @@ import re
 import stat
 import threading
 import time
+import uuid
+import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-from . import artwork
+from . import adult, artwork, naming
 from .adult import adult_category_of, western_parse_name
 from .bindings import (Binding, BindingSet, compile_bindings, effective_specs,
                        raw_specs)
@@ -36,13 +39,16 @@ from .metatube_features import (has_chinese_subtitles, normalize_features,
                                 template_values, title_similarity,
                                 translation_engine_options,
                                 DEFAULT_NAME_TEMPLATE, DEFAULT_TAGLINE_TEMPLATE)
-from .naming import (IGNORED_EXTS, SUBTITLE_EXTS, VIDEO_EXTS, adult_code_conflict,
-                     adult_code_of, episode_assignments, episode_stem_name,
-                     entry_code)
+from .naming import (IGNORED_EXTS, MAX_EMBY_VERSIONS, SUBTITLE_EXTS, VIDEO_EXTS,
+                     adult_code_conflict, adult_code_of, episode_assignments,
+                     episode_stem_name, entry_code, parse_episode_stem,
+                     version_labels, version_stem_name)
 from .safety import (SafetyError, is_within, remove_path,
                      validate_directory_pair, validate_path,
                      verify_written_file)
 from .store import StateStore
+from .summary import (clean_plot, is_chinese_plot, needs_translation,
+                      split_for_translation)
 from .theporndb import (TpdbAuthError, TpdbClient, TpdbError,
                         TpdbNetworkError, TpdbOutcomeKind, TpdbProtocolError,
                         TpdbRateLimitError)
@@ -116,6 +122,38 @@ def _metatube_image_identity(meta: Dict[str, Any]) -> Tuple[str, str]:
     return provider, movie_id
 
 
+def _row_library_stems(row: Dict[str, Any], lib_dir: str, root: str) -> List[str]:
+    """Derive library-relative media stems for one recorded work.
+
+    State snapshots are local data, but a stale/corrupt row must never turn
+    a cover lookup or replacement into a write outside its own work folder.
+    """
+    if not isinstance(lib_dir, str) or not os.path.isabs(lib_dir):
+        return []
+    base = os.path.abspath(lib_dir)
+    if os.path.dirname(base).rstrip(os.sep) != os.path.abspath(root).rstrip(os.sep):
+        return []
+    validate_path(base, root, include_root=False)
+    files = row.get("files")
+    values: Iterable[Any] = (
+        files.values() if isinstance(files, dict)
+        else files if isinstance(files, (list, tuple)) else ())
+    stems = set()
+    for relative in values:
+        if not isinstance(relative, str) or not relative.strip() or "\x00" in relative:
+            continue
+        normalized = os.path.normpath(relative)
+        if os.path.isabs(normalized) or normalized == os.pardir \
+                or normalized.startswith(os.pardir + os.sep):
+            continue
+        path = os.path.join(base, normalized)
+        if not is_within(path, base, include_root=False):
+            continue
+        if os.path.splitext(path)[1].lower() in VIDEO_EXTS:
+            stems.add(os.path.splitext(path)[0])
+    return sorted(stems)
+
+
 def normalize_config(config: Any, directories: Iterable[Dict[str, Any]] = ()) -> Dict[str, Any]:
     cfg = config if isinstance(config, dict) else {}
     dirs = []
@@ -167,6 +205,12 @@ def normalize_config(config: Any, directories: Iterable[Dict[str, Any]] = ()) ->
         batch = int(5 if raw_batch in (None, "") else raw_batch)
     except (TypeError, ValueError):
         batch = 5
+    javdb_ready = bool(javdb_token or (javdb_user and javdb_password))
+    tpdb_ready = bool(tpdb_token)
+    javdb_requested = (flag("javdb_enabled") if "javdb_enabled" in cfg
+                       else javdb_ready)
+    tpdb_requested = (flag("tpdb_enabled") if "tpdb_enabled" in cfg
+                      else tpdb_ready)
     result = {
         "enabled": flag("enabled"),
         # MetaTube used to be the only source.  Preserve it for older
@@ -176,13 +220,15 @@ def normalize_config(config: Any, directories: Iterable[Dict[str, Any]] = ()) ->
         "metatube_url": url,
         "metatube_token": str(migrated(
             "metatube_token", "adult_metatube_token") or "").strip(),
-        "javdb_enabled": (flag("javdb_enabled") if "javdb_enabled" in cfg
-                          else bool(javdb_token or (javdb_user and javdb_password))),
+        # A source cannot be switched on without its required credentials.
+        # Keep the requested flag only as effective state; a legacy config
+        # carrying a token is still allowed, while a newly enabled source
+        # without a token/account is normalized to disabled.
+        "javdb_enabled": javdb_requested and javdb_ready,
         "javdb_username": javdb_user,
         "javdb_password": javdb_password,
         "javdb_token": javdb_token,
-        "tpdb_enabled": (flag("tpdb_enabled") if "tpdb_enabled" in cfg
-                         else bool(tpdb_token)),
+        "tpdb_enabled": tpdb_requested and tpdb_ready,
         "tpdb_token": tpdb_token,
         "url_error": url_error,
         "bindings": effective_specs(cfg, dirs),
@@ -340,6 +386,25 @@ def plan_destination(binding: Binding, entry: DownloadEntry, code: str) -> Desti
     if len(ordered_videos) == 1:
         new_stems[ordered_videos[0]] = code
         stems = (code,)
+    elif binding.media_profile == "emby":
+        # Emby groups multiple versions only inside a Movie folder whose
+        # every video starts with the folder name followed by " - ".  Keep
+        # Feiniu's established TV-form behaviour untouched.  Anything past
+        # Emby's eight-version limit goes to Extras so no downloaded video
+        # is dropped or promoted to an unrelated separate movie.
+        names = [os.path.splitext(os.path.basename(p))[0] for p in ordered_videos]
+        labels = version_labels(names)
+        version_stems: List[str] = []
+        for index, (path, label) in enumerate(zip(ordered_videos, labels)):
+            stem = version_stem_name(code, label)
+            if index < MAX_EMBY_VERSIONS:
+                version_stems.append(stem)
+            else:
+                new_stems[path] = os.path.join("extras", stem)
+                continue
+            new_stems[path] = stem
+        stems = tuple(version_stems)
+        episode_map = None
     else:
         names = [os.path.splitext(os.path.basename(p))[0] for p in ordered_videos]
         assignments = episode_assignments(names)
@@ -390,7 +455,21 @@ def plan_destination(binding: Binding, entry: DownloadEntry, code: str) -> Desti
             continue
         candidate = dest_rels[source]
         if candidate in taken:
-            candidate = src_rel(source)
+            candidate = os.path.normpath(src_rel(source))
+        if candidate in taken:
+            # A derived name (for example a renamed subtitle) may already
+            # occupy the original sidecar's name as well.  Never map two
+            # different source files to one path: delivery would either fail
+            # halfway or silently replace the first file with the second.
+            base, ext = os.path.splitext(candidate)
+            index = 2
+            while candidate in taken:
+                if ext.lower() in naming.SUBTITLE_EXTS:
+                    candidate = naming.numbered_sidecar_name(
+                        f"{base}{ext}", index)
+                else:
+                    candidate = f"{base} ({index}){ext}"
+                index += 1
         dest_rels[source] = candidate
         taken.add(candidate)
     return DestinationPlan(lib_dir=lib_dir, dest_rels=dest_rels, stems=stems,
@@ -406,9 +485,10 @@ class ScrapeEngine:
                  sleeper: Callable[[float], None] = time.sleep,
                  tool_runner: Optional[Callable[..., Any]] = None,
                  client_factory: Optional[Callable[..., Any]] = None,
-                 version: str = "0.3.1",
+                 version: str = "0.3.17",
                  javdb_factory: Optional[Callable[..., Any]] = None,
-                 tpdb_factory: Optional[Callable[..., Any]] = None) -> None:
+                 tpdb_factory: Optional[Callable[..., Any]] = None,
+                 javdb_token_callback: Optional[Callable[[Optional[str]], None]] = None) -> None:
         self.config = normalize_config(config, directories)
         self.version = version
         self.store = StateStore(state_path)
@@ -421,23 +501,230 @@ class ScrapeEngine:
             url, self.requester, token, clock=self.clock, sleeper=self.sleeper))
         self._javdb_factory = javdb_factory
         self._tpdb_factory = tpdb_factory
+        self._javdb_token_callback = javdb_token_callback
         self._clients: Dict[str, Any] = {}
         self._active = threading.Lock()
         self._start_lock = threading.Lock()
+        self._run_state_lock = threading.Lock()
         self._stop = threading.Event()
+        self._current_cancel: Optional[threading.Event] = None
+        self._task_kind = ""
+        self._commit_depth = 0
+        self._retired = False
         self._worker: Optional[threading.Thread] = None
         self._client = None
+        self._reconcile_legacy_records()
+
+    def _reconcile_legacy_records(self) -> None:
+        """Fold old ``legacy-*`` history into the live binding's records.
+
+        Older releases could keep both a legacy completed row and a rebuilt
+        binding's row for the same work folder.  A legacy completion was
+        also sometimes left beside a newer failed row (for example after a
+        renewed token), making a healthy library file look like a failure.
+        A lone legacy row is left untouched: it is still a valid, refreshable
+        mapping for older releases that intentionally kept that id.
+        This is a metadata-only reconciliation: source and library files
+        are never renamed or removed here.
+        """
+        compiled, _errors = self._binding_view()
+        active = {binding.id: binding for binding in compiled.bindings}
+        if not active:
+            return
+        now = int(self.clock())
+
+        def norm(path):
+            return os.path.normcase(os.path.normpath(path))
+
+        def mutate(state):
+            items = state.get("items") or {}
+            changes = {"deduplicated": 0, "adopted": 0}
+            done_dirs: Dict[str, set] = {}
+            pending: Dict[Tuple[str, str], List[str]] = {}
+            roots = {
+                binding.id: norm(binding.library_root) for binding in active.values()
+            }
+            for key, row in list(items.items()):
+                if not isinstance(row, dict):
+                    continue
+                binding = active.get(row.get("binding_id"))
+                if binding is None:
+                    continue
+                if row.get("status") == "done":
+                    lib_dir = row.get("lib_dir")
+                    if isinstance(lib_dir, str) and lib_dir:
+                        done_dirs.setdefault(norm(lib_dir), set()).add(key)
+                elif row.get("status") not in ("archived",):
+                    code = str(row.get("code") or "").strip().upper()
+                    if code:
+                        pending.setdefault((binding.id, code), []).append(key)
+            # Do not let a new row adopt a legacy directory unless it is the
+            # direct, catalogued child of that binding's own library root.
+            for key in list(items):
+                row = items.get(key)
+                if not isinstance(row, dict) or row.get("status") != "done":
+                    continue
+                if row.get("binding_id") in active:
+                    continue
+                lib_dir = row.get("lib_dir")
+                if not isinstance(lib_dir, str) or not os.path.isabs(lib_dir):
+                    continue
+                location = norm(lib_dir)
+                binding = next(
+                    (binding for binding in active.values()
+                     if roots[binding.id] == norm(os.path.dirname(location))),
+                    None)
+                if binding is None:
+                    continue
+                code = str(row.get("code") or "").strip().upper()
+                same_dir = {
+                    other for other in done_dirs.get(location, set())
+                    if other != key and isinstance(items.get(other), dict)
+                    and items[other].get("status") == "done"
+                }
+                if same_dir:
+                    items.pop(key, None)
+                    changes["deduplicated"] += 1
+                    continue
+                candidates = [
+                    other for other in pending.get((binding.id, code), [])
+                    if isinstance(items.get(other), dict)
+                    and items[other].get("status") not in ("done", "archived")
+                    and (not items[other].get("lib_dir")
+                         or norm(items[other]["lib_dir"]) == location)
+                ]
+                if code and os.path.basename(location) == code and len(candidates) == 1:
+                    pending_key = candidates[0]
+                    target = items[pending_key]
+                    adopted = copy.deepcopy(row)
+                    adopted.update({
+                        "binding_id": target.get("binding_id", binding.id),
+                        "binding_name": target.get("binding_name", binding.name),
+                        "name": target.get("name", adopted.get("name", "")),
+                        "status": "done", "stage": "完成", "reason": "",
+                        "attempts": 0, "next_retry": 0, "updated_at": now,
+                        "manifest": target.get("manifest", ""),
+                        "retry_manifest": "",
+                    })
+                    items[pending_key] = adopted
+                    items.pop(key, None)
+                    done_dirs.setdefault(location, set()).add(pending_key)
+                    changes["adopted"] += 1
+                    continue
+            return changes
+
+        changes = self.store.mutate(mutate, save=False)
+        if any(changes.values()):
+            self.store.save()
 
     # ---------------------------- lifecycle ----------------------------
     @property
     def running(self) -> bool:
         return self._active.locked()
 
-    def stop(self) -> None:
-        self._stop.set()
+    @property
+    def task_kind(self) -> str:
+        """Kind of the currently owned task (``scan`` or ``manual``)."""
+        with self._run_state_lock:
+            return self._task_kind
+
+    @property
+    def retired(self) -> bool:
+        with self._run_state_lock:
+            return self._retired
+
+    def retire(self) -> None:
+        """Permanently fence this owner off from accepting new work.
+
+        The plugin keeps its task cancellation token separate from ownership.
+        Retirement is installed before the asynchronous reload starts, so
+        even the gap in which the old worker has exited but the replacement
+        is not installed yet cannot be used to launch work on this owner.
+        Already-publishing work is allowed to finish; its commit cannot be
+        rolled back by a stop or a reload.
+        """
+        with self._run_state_lock:
+            self._retired = True
+            token = self._current_cancel
+            if token is not None and not self._commit_depth:
+                token.set()
+                self._stop = token
+
+    def _acquire_sync(self) -> bool:
+        """Acquire the single-flight lock for a synchronous writer."""
+        with self._run_state_lock:
+            if self._retired or not self._active.acquire(blocking=False):
+                return False
+            return True
+
+    def _begin_task(self, kind: str) -> Optional[threading.Event]:
+        """Acquire the single-flight lock and install a fresh cancel token."""
+        with self._run_state_lock:
+            if self._retired or not self._active.acquire(blocking=False):
+                return None
+            token = threading.Event()
+            self._current_cancel = token
+            # ``_stop`` is kept as the loop-visible name for existing callers.
+            self._stop = token
+            self._task_kind = kind
+            self._commit_depth = 0
+            return token
+
+    def _end_task(self) -> None:
+        with self._run_state_lock:
+            if self._active.locked():
+                self._active.release()
+            self._current_cancel = None
+            self._task_kind = ""
+            self._commit_depth = 0
+            self._stop = threading.Event()
+
+    @contextmanager
+    def _delivery_commit(self, *, ignore_stop=False):
+        """Atomically close the cancel window before publishing library files.
+
+        Linking videos, writing NFO/art and recording ``done`` are one
+        non-cancellable commit.  ``stop`` and this transition share the state
+        lock: either stop wins and no delivery starts, or the commit wins and
+        stop reports that it cannot interrupt the write.  Merely testing the
+        Event and then writing would leave a race in which ``/stop`` says it
+        was accepted while the work still completes.
+        """
+        with self._run_state_lock:
+            entered = bool((ignore_stop or not self._stop.is_set())
+                           and not self._commit_depth)
+            if entered:
+                self._commit_depth += 1
+        try:
+            yield entered
+        finally:
+            if entered:
+                with self._run_state_lock:
+                    self._commit_depth -= 1
+                    if self._retired and not self._commit_depth:
+                        token = self._current_cancel
+                        if token is not None:
+                            token.set()
+                            self._stop = token
+
+    def stop(self) -> bool:
+        """Request cancellation of the currently owned task.
+
+        Returns False when the active work has no cooperative token (for
+        example an explicitly-invoked synchronous maintenance call or a test
+        holding the active lock directly).  A new task always gets a new
+        Event; an earlier stop request can therefore never poison it.
+        """
+        with self._run_state_lock:
+            token = self._current_cancel
+            if token is None or self._commit_depth:
+                return False
+            token.set()
+            self._stop = token
         worker = self._worker
         if worker is not None and worker.is_alive() and worker is not threading.current_thread():
             worker.join(timeout=2.0)
+        return True
 
     def start_run(self, force: bool = False, limit: Optional[int] = None) -> Dict[str, Any]:
         if not self.config.get("enabled"):
@@ -448,14 +735,21 @@ class ScrapeEngine:
         with self._start_lock:
             if self.running:
                 return {"started": False, "message": "已有整理任务正在进行"}
-            self._stop.clear()
+            if self.retired:
+                return {"started": False, "message": "插件配置正在重新加载，请稍后重试"}
+            token = self._begin_task("scan")
+            if token is None:
+                return {"started": False, "message": "已有整理任务正在进行"}
             worker = threading.Thread(target=self._worker_main, args=(bool(force), limit),
                                       name="RaccoonAdultWorker", daemon=True)
             self._worker = worker
-            # Mark active before returning so back-to-back POSTs cannot double start.
-            if not self._active.acquire(blocking=False):
-                return {"started": False, "message": "已有整理任务正在进行"}
-            worker.start()
+            try:
+                worker.start()
+            except Exception as exc:
+                self._worker = None
+                self._end_task()
+                self._log(f"整理任务启动失败：{type(exc).__name__}: {_one_line(exc)}", "error")
+                return {"started": False, "message": "后台任务启动失败，请稍后重试"}
         return {"started": True, "message": "整理任务已启动"}
 
     def _worker_main(self, force: bool, limit: Optional[int]) -> None:
@@ -467,7 +761,11 @@ class ScrapeEngine:
                 self.store.save()
             except Exception:
                 pass
-            self._active.release()
+        finally:
+            # ``running`` stays true until the last fallback save finishes.
+            # A reload waits on this ownership boundary, never merely on the
+            # scan result having been computed.
+            self._end_task()
 
     def search_meta(self, query: str, limit: int = 12) -> Dict[str, Any]:
         """Search MetaTube for manual matching without changing any files."""
@@ -487,8 +785,8 @@ class ScrapeEngine:
             client = self._client_for_config()
             items = (client.search(text, limit=limit, providers=providers)
                      if providers else client.search(text, limit=limit))
-        except MetatubeAuthError:
-            message = "MetaTube 令牌被拒绝"
+        except MetatubeAuthError as exc:
+            message = exc.user_message()
         except MetatubeRateLimitError:
             message = "MetaTube 限流，请稍后再试"
         except MetatubeNetworkError:
@@ -537,15 +835,23 @@ class ScrapeEngine:
         with self._start_lock:
             if self.running:
                 return {"started": False, "message": "已有任务正在进行，请稍后再试"}
-            self._stop.clear()
+            if self.retired:
+                return {"started": False, "message": "插件配置正在重新加载，请稍后重试"}
+            token = self._begin_task("manual")
+            if token is None:
+                return {"started": False, "message": "已有任务正在进行，请稍后再试"}
             worker = threading.Thread(
                 target=self._manual_worker_main,
                 args=(key, normalized, provider_text, movie_text),
                 name="RaccoonAdultManual", daemon=True)
             self._worker = worker
-            if not self._active.acquire(blocking=False):
-                return {"started": False, "message": "已有任务正在进行，请稍后再试"}
-            worker.start()
+            try:
+                worker.start()
+            except Exception as exc:
+                self._worker = None
+                self._end_task()
+                self._log(f"手动匹配启动失败：{type(exc).__name__}: {_one_line(exc)}", "error")
+                return {"started": False, "message": "后台任务启动失败，原记录未修改"}
         return {"started": True, "message": f"正在手动匹配 {normalized}，完成后会自动刷新状态"}
 
     def _manual_worker_main(self, key: str, code: str, provider: str,
@@ -559,7 +865,7 @@ class ScrapeEngine:
             except Exception:
                 pass
         finally:
-            self._active.release()
+            self._end_task()
 
     def _manual_row_failure(self, key: str, stage: str, reason: str, code: str) -> None:
         now = self.clock()
@@ -580,6 +886,9 @@ class ScrapeEngine:
         row = self.store.snapshot().get("items", {}).get(key)
         if not isinstance(row, dict):
             self._log("手动匹配的条目已不存在", "warning")
+            return
+        if self._stop.is_set():
+            self._log("手动匹配已停止，原记录保持不变")
             return
         compiled = compile_bindings(self.config.get("bindings") or [])
         binding = next((item for item in compiled.bindings
@@ -609,7 +918,7 @@ class ScrapeEngine:
             try:
                 outcome = self._client_for_config().lookup_identity(provider, movie_id)
             except (MetatubeAuthError, MetatubeRateLimitError) as exc:
-                reason = ("MetaTube 令牌被拒绝" if isinstance(exc, MetatubeAuthError)
+                reason = (exc.user_message() if isinstance(exc, MetatubeAuthError)
                           else "MetaTube 限流，稍后重试")
                 self._fail(entry, "查询 MetaTube", reason, attempts, code=code,
                            manifest=manifest)
@@ -633,7 +942,7 @@ class ScrapeEngine:
             try:
                 meta, source, lookup_error = self._lookup_code(code)
             except (MetatubeAuthError, MetatubeRateLimitError) as exc:
-                reason = ("MetaTube 令牌被拒绝" if isinstance(exc, MetatubeAuthError)
+                reason = (exc.user_message() if isinstance(exc, MetatubeAuthError)
                           else "MetaTube 限流，稍后重试")
                 self._fail(entry, "查询 MetaTube", reason, attempts, code=code,
                            manifest=manifest)
@@ -648,59 +957,192 @@ class ScrapeEngine:
                 self._fail(entry, "手动匹配", lookup_error, attempts, code=code,
                            manifest=manifest)
                 return
+        if self._stop.is_set():
+            self._log("手动匹配已停止，原记录保持不变")
+            return
         if not isinstance(meta, dict) or not meta.get("title"):
             self._fail(entry, "手动匹配", "MetaTube 返回结果缺少标题", attempts,
                        code=code, manifest=manifest)
             return
+        plan = None
+        summary_diagnostics: Dict[str, str] = {}
         try:
-            meta = self._prepare_meta(meta, entry, code)
+            meta = self._prepare_meta(meta, entry, code,
+                                      diagnostics=summary_diagnostics)
+            if self._stop.is_set():
+                self._log("手动匹配已停止，原记录保持不变")
+                return
             plan = plan_destination(binding, entry, code)
             if manifest_of(entry) != manifest:
                 raise EngineError("匹配期间下载内容发生变化，已放弃本次整理")
-            poster = self._deliver(entry, plan, code, meta, attempts, manifest)
         except Exception as exc:
             self._fail(entry, "整理入库",
                        str(exc) if isinstance(exc, EngineError)
                        else f"{type(exc).__name__}: {_one_line(exc)}",
-                       attempts, code=code, manifest=manifest, meta=meta)
+                       attempts, code=code, manifest=manifest, meta=meta,
+                       lib_dir=plan.lib_dir if plan is not None else "")
             return
-        rel_files = {os.path.relpath(src, entry.path if entry.is_dir
-                                     else os.path.dirname(entry.path)): rel
-                     for src, rel in plan.dest_rels.items()}
-        self._record(entry, status="done", stage="手动匹配完成", code=code,
-                     meta=meta, manifest=manifest, lib_dir=plan.lib_dir,
-                     poster=poster or "", attempts=0, files=rel_files)
-        self._log(f"{entry.label} → {code}：手动匹配入库，标题《"
-                  f"{_one_line(meta.get('title'), 80)}》"
-                  + (f"，海报 {poster}" if poster else ""))
+        with self._delivery_commit() as commit:
+            if not commit:
+                self._log("手动匹配已停止，原记录保持不变")
+                return
+            try:
+                poster = self._deliver(entry, plan, code, meta, attempts,
+                                       manifest, owned_rels=row.get("files") or {})
+            except Exception as exc:
+                self._fail(entry, "整理入库",
+                           str(exc) if isinstance(exc, EngineError)
+                           else f"{type(exc).__name__}: {_one_line(exc)}",
+                           attempts, code=code, manifest=manifest, meta=meta,
+                           lib_dir=plan.lib_dir)
+                return
+            rel_files = {os.path.relpath(src, entry.path if entry.is_dir
+                                         else os.path.dirname(entry.path)): rel
+                         for src, rel in plan.dest_rels.items()}
+            self._record(entry, status="done", stage="手动匹配完成", code=code,
+                         meta=meta, manifest=manifest, lib_dir=plan.lib_dir,
+                         poster=poster or "", attempts=0, files=rel_files,
+                         summary_cache_error=summary_diagnostics.get(
+                             "summary_cache_error", ""))
+            self._log(f"{entry.label} → {code}：手动匹配入库，标题《"
+                      f"{_one_line(meta.get('title'), 80)}》"
+                      + (f"，海报 {poster}" if poster else ""))
 
     def _translate_text(self, text: str) -> str:
         features = normalize_features(self.config)
+        translated_parts = []
+        for part in split_for_translation(text):
+            last_error: Optional[Exception] = None
+            for attempt in range(2):
+                try:
+                    translated = self._client_for_config().translate(
+                        part, engine=features["translation_engine"],
+                        options=translation_engine_options(self.config),
+                        source="auto", target="zh-CN")
+                    translated = translated.strip() if isinstance(translated, str) else ""
+                    if not translated:
+                        raise MetatubeProtocolError("MetaTube 翻译返回空文本")
+                    translated_parts.append(translated)
+                    last_error = None
+                    break
+                except MetatubeAuthError as exc:
+                    # A rejected key cannot recover on a retry.
+                    raise EngineError("MetaTube 翻译认证失败，请检查翻译引擎凭据") from exc
+                except (MetatubeRateLimitError, MetatubeNetworkError,
+                        MetatubeProtocolError) as exc:
+                    # The client retries transport failures too; one additional
+                    # delayed attempt makes long synopses resilient to a single
+                    # transient public translation gateway failure.
+                    last_error = exc
+                    if attempt == 0:
+                        self.sleeper(1.0)
+                        continue
+                except Exception as exc:
+                    raise EngineError(f"MetaTube 翻译失败（{type(exc).__name__}）") from exc
+            if last_error is not None:
+                if isinstance(last_error, MetatubeRateLimitError):
+                    raise EngineError("MetaTube 翻译被限流，请稍后重试") from last_error
+                if isinstance(last_error, MetatubeNetworkError):
+                    raise EngineError("MetaTube 翻译网络或服务异常") from last_error
+                raise EngineError("MetaTube 翻译返回了无法识别的数据") from last_error
+        return "\n".join(translated_parts)
+
+    def _fill_plot_from_cache(self, out: Dict[str, Any], code: str,
+                              diagnostics: Optional[Dict[str, str]] = None) -> bool:
+        """Recover a missing synopsis from MetaTube's already-cached providers.
+
+        Some providers only return metadata after a detail request populates
+        their cache.  The normal lookup keeps its forced-refresh behaviour;
+        this read-only fallback runs only when the delivered plot is empty.
+        """
+        if not self._source_ready("metatube"):
+            return False
+        client = self._client_for_config()
+        fetch = getattr(client, "lookup_cached", None)
+        if not callable(fetch):
+            return False
         try:
-            return self._client_for_config().translate(
-                text, engine=features["translation_engine"],
-                options=translation_engine_options(self.config),
-                source="auto", target="zh-CN")
-        except MetatubeAuthError as exc:
-            raise EngineError("MetaTube 翻译认证失败，请检查翻译引擎凭据") from exc
-        except MetatubeRateLimitError as exc:
-            raise EngineError("MetaTube 翻译被限流，请稍后重试") from exc
-        except MetatubeNetworkError as exc:
-            raise EngineError("MetaTube 翻译网络或服务异常") from exc
-        except MetatubeProtocolError as exc:
-            raise EngineError("MetaTube 翻译返回了无法识别的数据") from exc
+            providers = provider_filter(self.config)
+            kwargs = {"providers": providers} if providers else {}
+            outcome = fetch(code, **kwargs)
+            if outcome.kind is not MetatubeOutcomeKind.FOUND \
+                    or not isinstance(outcome.metadata, dict):
+                return False
+            plot = clean_plot(outcome.metadata.get("plot") or "")
+            if not plot:
+                return False
+            out["plot"] = plot
+            return True
         except Exception as exc:
-            raise EngineError(f"MetaTube 翻译失败（{type(exc).__name__}）") from exc
+            label = (self._source_error("metatube", exc)
+                     if isinstance(exc, MetatubeError) else type(exc).__name__)
+            if diagnostics is not None:
+                diagnostics["summary_cache_error"] = label
+            self._log(f"{code}：MetaTube 缓存来源未补齐简介，保留现有元数据（{label}）",
+                      "warning")
+            return False
+
+    def _prepare_plot(self, out: Dict[str, Any], code: str) -> bool:
+        """Clean and optionally translate ``out['plot']`` in place.
+
+        Returns False when a non-Chinese plot was sent to translation but the
+        request failed (the original cleaned text is retained).  Otherwise
+        returns True, including when no plot was available.
+        """
+        features = normalize_features(self.config)
+        plot = clean_plot(out.get("plot") or "")
+        if plot:
+            out["plot"] = plot
+        else:
+            out.pop("plot", None)
+            return True
+        mode = features["translation_mode"]
+        if mode not in ("summary", "both") or not needs_translation(plot):
+            return True
+        try:
+            translated = self._translate_text(plot).strip()
+        except EngineError as exc:
+            self._log(f"{code}：简介翻译失败，保留原文（{exc}）", "warning")
+            return False
+        # A translator can report HTTP success while returning markup that
+        # cleans to nothing, the foreign draft unchanged, or another
+        # non-Chinese string.  Validate in a temporary value and only then
+        # replace the cleaned source.  On failure the caller keeps the original
+        # plot (including its already-sanitised metadata) and retries later.
+        cleaned_translation = clean_plot(translated)
+        if cleaned_translation and is_chinese_plot(cleaned_translation):
+            out["plot"] = cleaned_translation
+            return True
+        return False
 
     def _prepare_meta(self, meta: Dict[str, Any], entry: DownloadEntry,
-                      code: str) -> Dict[str, Any]:
-        """Apply optional MetaTube capabilities before NFO/artwork delivery."""
+                      code: str, *,
+                      diagnostics: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+        """Prepare catalogue metadata before NFO/artwork delivery.
+
+        Synopsis hygiene and configured translation are provider-independent:
+        every source uses them for newly scraped works and later maintenance.
+        Title/template/actor and other feature switches remain MetaTube-only.
+        """
         out = copy.deepcopy(dict(meta or {}))
+        cache_state: Optional[Dict[str, str]] = {} if diagnostics is not None else None
         features = normalize_features(self.config)
-        # These switches belong to the MetaTube provider.  JavDB and TPDB
-        # keep the metadata as returned by their own scrapers rather than
-        # being translated, retitled or purged by MetaTube-only options.
-        if str(out.get("source") or "") != "metatube":
+        source = str(out.get("source") or "").strip().lower()
+        # Sanitise before deciding whether a synopsis is missing: a provider
+        # can return markup, a storefront card, or whitespace that cleans to
+        # nothing.  Only then reuse MetaTube's already-cached exact candidates,
+        # without changing the record's source or any of its other fields.
+        cleaned = clean_plot(out.get("plot") or "")
+        if cleaned:
+            out["plot"] = cleaned
+        else:
+            out.pop("plot", None)
+            self._fill_plot_from_cache(out, code, cache_state)
+        if diagnostics is not None:
+            diagnostics["summary_cache_error"] = str(
+                (cache_state or {}).get("summary_cache_error") or "")
+        if source != "metatube":
+            self._prepare_plot(out, code)
             return out
         original_title = str(out.get("original_title") or "").strip()
         raw_title = str(out.get("title") or "").strip()
@@ -742,7 +1184,7 @@ class ScrapeEngine:
         mode = features["translation_mode"]
         if mode in ("title", "both"):
             current = str(out.get("title") or "").strip()
-            if current:
+            if current and needs_translation(current):
                 try:
                     translated = self._translate_text(current).strip()
                 except EngineError as exc:
@@ -758,16 +1200,7 @@ class ScrapeEngine:
                     # A retired bilingual field must not shadow the new title.
                     out.pop("title_zh", None)
 
-        if mode in ("summary", "both"):
-            plot = str(out.get("plot") or "").strip()
-            if plot:
-                try:
-                    translated = self._translate_text(plot).strip()
-                except EngineError as exc:
-                    self._log(f"{code}：简介翻译失败，保留原文（{exc}）", "warning")
-                    translated = ""
-                if translated:
-                    out["plot"] = translated
+        self._prepare_plot(out, code)
 
         # Mirror the official MetaTube provider: templates are always
         # rendered; EnableTemplate selects custom templates versus the
@@ -901,6 +1334,34 @@ class ScrapeEngine:
             problems.append(f"{who}：{err.reason}")
         return compiled, problems
 
+    @staticmethod
+    def _binding_for_row(compiled: BindingSet,
+                         row: Dict[str, Any]) -> Optional[Any]:
+        """Resolve the live, verified root for a historical work row.
+
+        Binding ids can change when a configuration is migrated (for example,
+        the 0.1.x ``legacy-*`` id or a rebuilt binding).  Keep using the exact
+        binding when it still exists.  Otherwise, an old work folder may use a
+        *currently configured* binding whose library root contains that
+        folder and whose recorded video files validate inside it.  This is
+        only a lookup fallback: the old id is not rewritten, and no root from
+        the row itself is trusted.
+        """
+        wanted = row.get("binding_id")
+        for binding in compiled.bindings:
+            if binding.id == wanted:
+                return binding
+        lib_dir = row.get("lib_dir")
+        if not isinstance(lib_dir, str) or not lib_dir:
+            return None
+        for binding in compiled.bindings:
+            try:
+                if _row_library_stems(row, lib_dir, binding.library_root):
+                    return binding
+            except (OSError, SafetyError, ValueError):
+                continue
+        return None
+
     def status(self, include_items: bool = True) -> Dict[str, Any]:
         snapshot = self.store.snapshot()
         compiled, binding_errors = self._binding_view()
@@ -923,6 +1384,7 @@ class ScrapeEngine:
                     "updated_at": row.get("updated_at") or 0,
                     "lib_dir": row.get("lib_dir", ""),
                     "poster": row.get("poster", ""),
+                    "cover_refreshed_at": row.get("cover_refreshed_at") or 0,
                     "providers": row.get("providers", []),
                     "actors": row.get("actors", []),
                     "tags": row.get("tags", []),
@@ -931,7 +1393,9 @@ class ScrapeEngine:
         problems = self._config_problems() + list(binding_errors)
         return {
             "version": self.version, "enabled": bool(self.config.get("enabled")),
-            "running": self.running, "stop_requested": self._stop.is_set(),
+            "running": self.running,
+            "stop_requested": bool(self.running and self._stop.is_set()),
+            "task_kind": self.task_kind,
             "configured": bool(compiled.bindings) and not self._config_problems(),
             "metatube_enabled": bool(self.config.get("metatube_enabled")),
             "javdb_enabled": bool(self.config.get("javdb_enabled")),
@@ -951,9 +1415,559 @@ class ScrapeEngine:
             "logs": snapshot.get("logs", [])[-80:],
         }
 
+    # ---------------------------- artwork ----------------------------
+    def poster_path(self, key: str) -> Optional[str]:
+        """Return a verified local cover path for one done history row.
+
+        This is a read-only lookup for the plugin UI.  It never accepts a
+        caller-supplied path and never follows links outside the binding.
+        """
+        if not isinstance(key, str) or not key:
+            return None
+        snapshot = self.store.snapshot()
+        row = (snapshot.get("items") or {}).get(key)
+        if not isinstance(row, dict) or row.get("status") != "done":
+            return None
+        compiled, _errors = self._binding_view()
+        binding = self._binding_for_row(compiled, row)
+        lib_dir = row.get("lib_dir")
+        if binding is None:
+            return self._historical_poster_path(row, lib_dir)
+        if not isinstance(lib_dir, str) or not lib_dir:
+            return None
+        try:
+            stems = _row_library_stems(row, lib_dir, binding.library_root)
+            candidates = []
+            for stem in stems:
+                candidates.extend([stem + "-poster.jpg", stem + ".jpg"])
+            candidates.extend([
+                os.path.join(lib_dir, "poster.jpg"),
+                os.path.join(lib_dir, "folder.jpg"),
+            ])
+            for candidate in candidates:
+                try:
+                    validate_path(candidate, binding.library_root,
+                                  include_root=False)
+                except SafetyError:
+                    continue
+                if os.path.isfile(candidate):
+                    return candidate
+        except (OSError, SafetyError, ValueError):
+            return None
+        return None
+
+    @staticmethod
+    def _historical_poster_path(row: Dict[str, Any],
+                                 lib_dir: Any) -> Optional[str]:
+        """Read a completed old work's cover when its binding was removed.
+
+        An explicit refresh still requires a current binding, so this never
+        authorizes writes to an old root.  For display only, require a real
+        recorded video inside the recorded folder and return an existing
+        cover whose resolved target stays inside that same folder.
+        """
+        if not isinstance(lib_dir, str) or not os.path.isabs(lib_dir):
+            return None
+        try:
+            base = os.path.realpath(lib_dir)
+            if not os.path.isdir(base):
+                return None
+            files = row.get("files")
+            values: Iterable[Any] = (
+                files.values() if isinstance(files, dict)
+                else files if isinstance(files, (list, tuple)) else ())
+            stems = set()
+            for relative in values:
+                if not isinstance(relative, str) or not relative.strip() \
+                        or "\x00" in relative:
+                    continue
+                normalized = os.path.normpath(relative)
+                if os.path.isabs(normalized) or normalized == os.pardir \
+                        or normalized.startswith(os.pardir + os.sep):
+                    continue
+                video = os.path.join(base, normalized)
+                if os.path.splitext(video)[1].lower() not in VIDEO_EXTS:
+                    continue
+                real_video = os.path.realpath(video)
+                if is_within(real_video, base, include_root=False) \
+                        and os.path.isfile(real_video):
+                    stems.add(os.path.splitext(video)[0])
+            if not stems:
+                return None
+            candidates = []
+            for stem in sorted(stems):
+                candidates.extend([stem + "-poster.jpg", stem + ".jpg"])
+            candidates.extend([
+                os.path.join(base, "poster.jpg"),
+                os.path.join(base, "folder.jpg"),
+            ])
+            for candidate in candidates:
+                try:
+                    real_cover = os.path.realpath(candidate)
+                    if is_within(real_cover, base, include_root=False) \
+                            and os.path.isfile(real_cover):
+                        return candidate
+                except (OSError, ValueError):
+                    continue
+        except (OSError, ValueError):
+            return None
+        return None
+
+    @staticmethod
+    def _image_payload(value: Any) -> bytes:
+        if not isinstance(value, (bytes, bytearray)):
+            return b""
+        data = bytes(value)
+        if len(data) >= 12 and (
+                data[:3] == b"\xff\xd8\xff"
+                or data[:8] == b"\x89PNG\r\n\x1a\n"
+                or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")):
+            return data
+        return b""
+
+    def refresh_covers(self, keys: Optional[List[str]] = None,
+                       limit: int = 200) -> Dict[str, Any]:
+        """Repair artwork previously delivered by this plugin.
+
+        For MetaTube rows this asks the official primary/backdrop endpoints
+        for the finished artwork instead of re-cropping a raw cover.  Only
+        recorded library folders under their current binding are touched;
+        every replacement is checked again by the artwork/safety layer.
+        """
+        if not self._acquire_sync():
+            return {"success": False, "busy": True,
+                    "message": "正在整理或刷新，请稍后再试"}
+        try:
+            snapshot = self.store.snapshot()
+            compiled, _errors = self._binding_view()
+            bindings = {item.id: item for item in compiled.bindings}
+            features = normalize_features(self.config)
+            requested = ({key for key in keys if isinstance(key, str) and key}
+                         if isinstance(keys, list) else None)
+            try:
+                max_rows = max(1, min(int(limit), 500))
+            except (TypeError, ValueError):
+                max_rows = 200
+            results: List[Dict[str, Any]] = []
+            updated = failed = skipped = 0
+            attempted = 0
+            client = None
+            for key, row in (snapshot.get("items") or {}).items():
+                if requested is not None and key not in requested:
+                    continue
+                if not isinstance(row, dict) or row.get("status") != "done":
+                    continue
+                if attempted >= max_rows:
+                    break
+                name = str(row.get("name") or row.get("code") or key)
+                try:
+                    meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+                    if str(meta.get("source") or "").lower() != "metatube":
+                        skipped += 1
+                        results.append({"key": key, "success": False,
+                                        "skipped": True, "message": "非 MetaTube 条目，保持原封面"})
+                        continue
+                    binding = self._binding_for_row(compiled, row)
+                    lib_dir = row.get("lib_dir")
+                    if binding is None or not isinstance(lib_dir, str) or not lib_dir:
+                        raise EngineError("当前配置中没有可验证该历史记录目录的绑定")
+                    stems = _row_library_stems(row, lib_dir, binding.library_root)
+                    if not stems:
+                        raise EngineError("记录中缺少可验证的视频文件名")
+                    provider, movie_id = _metatube_image_identity(meta)
+                    if not provider or not movie_id:
+                        raise EngineError("记录缺少 MetaTube 图像来源标识")
+                    if client is None:
+                        client = self._client_for_config()
+                    if not hasattr(client, "fetch_primary_image"):
+                        raise EngineError("当前 MetaTube 客户端不支持官方封面")
+                    files = row.get("files")
+                    labels = (list(files.values()) if isinstance(files, dict)
+                              else list(files) if isinstance(files, list) else [])
+                    add_badge = bool(features["enable_badges"]
+                                     and has_chinese_subtitles(labels))
+                    options: Dict[str, Any] = {
+                        "quality": features["default_image_quality"],
+                    }
+                    if add_badge:
+                        options["badge"] = features["badge_url"]
+                    if features["primary_image_ratio"] != -1.0:
+                        options["ratio"] = features["primary_image_ratio"]
+                    # Only an actual provider request consumes the quota.
+                    # Non-MetaTube rows and locally rejected rows are skipped
+                    # or failed without starving later eligible rows.
+                    if attempted >= max_rows:
+                        break
+                    attempted += 1
+                    primary = self._image_payload(client.fetch_primary_image(
+                        provider, movie_id, **options))
+                    if not primary:
+                        raise EngineError("官方主图返回的不是有效图片")
+                    backdrop = b""
+                    if hasattr(client, "fetch_backdrop_image"):
+                        try:
+                            backdrop = self._image_payload(
+                                client.fetch_backdrop_image(
+                                    provider, movie_id,
+                                    quality=features["default_image_quality"]))
+                        except Exception:
+                            backdrop = b""
+                    if not backdrop:
+                        raw_backdrop = meta.get("metatube_backdrop_url") or meta.get("cover")
+                        if isinstance(raw_backdrop, str) and raw_backdrop.strip():
+                            try:
+                                backdrop = self._image_payload(artwork.fetch_cover(
+                                    raw_backdrop.strip(), self.requester))
+                            except Exception:
+                                backdrop = b""
+                    poster = artwork.place_metatube_cover(
+                        self.requester, lib_dir, stems, binding.library_root,
+                        binding.media_profile, cover_url=meta.get("cover") or None,
+                        code=row.get("code") or None, name=meta.get("title"),
+                        cover_override=primary, backdrop_override=backdrop or None,
+                        refresh_existing=True)
+                    if poster is None:
+                        raise EngineError("封面未写入")
+                    now = int(self.clock())
+
+                    def commit(state, _key=key, _poster=poster, _now=now):
+                        current = (state.get("items") or {}).get(_key)
+                        if not isinstance(current, dict):
+                            return False
+                        current["poster"] = _poster
+                        current["cover_refreshed_at"] = _now
+                        return True
+
+                    if not self.store.mutate(commit):
+                        raise EngineError("刮削记录在刷新期间已删除")
+                    updated += 1
+                    results.append({"key": key, "success": True, "poster": poster,
+                                    "backdrop": bool(backdrop), "message": "已更新"})
+                except Exception as exc:
+                    failed += 1
+                    reason = _one_line(
+                        str(exc) if isinstance(exc, EngineError)
+                        else f"{type(exc).__name__}: {exc}", 180)
+                    results.append({"key": key, "success": False, "message": reason})
+                    self.logger.warning("[浣熊] 更新封面失败 %s：%s", name, reason)
+            message = f"封面更新完成：成功 {updated}，跳过 {skipped}，失败 {failed}"
+            self._log(message, "info" if failed == 0 else "warning")
+            return {"success": failed == 0, "message": message,
+                    "updated": updated, "skipped": skipped,
+                    "failed": failed, "attempted": attempted,
+                    "total": len(results), "results": results}
+        finally:
+            self._active.release()
+
+    def refresh_summaries(self, keys: Optional[List[str]] = None,
+                          limit: int = 200, force: bool = False, *,
+                          _acquired: bool = False,
+                          _automatic: bool = False) -> Dict[str, Any]:
+        """Backfill clean, translated synopses for every catalogue source.
+
+        Existing NFO files are rewritten in place; videos, artwork and the
+        history's display order are untouched.  A per-row timestamp keeps
+        normal scans from retrying providers that genuinely have no plot.
+        ``force`` bypasses that cooldown and re-checks rows including ones
+        whose legacy synopsis may contain translated storefront junk.
+
+        The scan loop calls this while already holding ``_active``, with one
+        row per pass.  Only rows that actually need provider work consume the
+        limit; already-Chinese rows and cooling failures do not starve it.
+        """
+        if not _acquired and not self._acquire_sync():
+            return {"success": False, "busy": True,
+                    "message": "正在整理或刷新，请稍后再试"}
+        try:
+            features = normalize_features(self.config)
+            if features["translation_mode"] not in ("summary", "both"):
+                return {"success": False, "updated": 0, "failed": 0,
+                        "skipped": 0, "attempted": 0, "results": [],
+                        "message": "当前翻译模式未包含简介翻译"}
+            snapshot = self.store.snapshot()
+            compiled, _errors = self._binding_view()
+            requested = ({key for key in keys if isinstance(key, str) and key}
+                         if isinstance(keys, list) else None)
+            try:
+                max_rows = max(1, min(int(limit), 500))
+            except (TypeError, ValueError):
+                max_rows = 200
+            now = int(self.clock())
+            results: List[Dict[str, Any]] = []
+            updated = failed = skipped = attempted = 0
+            stopped = bool(_automatic and self._stop.is_set())
+
+            def record_attempt(attempt_key, attempt_stamp, attempt_status, reason=""):
+                """Stamp a no-result/failure under the delivery stop gate.
+
+                A successful stop must not be followed by a late cooldown or
+                error stamp.  Manual refreshes have no worker token, so the
+                gate is always granted for them.
+                """
+                if _automatic:
+                    with self._delivery_commit(ignore_stop=not _automatic) as accepted:
+                        if not accepted:
+                            return False
+                        self._mark_summary_attempt(
+                            attempt_key, attempt_stamp, attempt_status, reason)
+                        return True
+                self._mark_summary_attempt(
+                    attempt_key, attempt_stamp, attempt_status, reason)
+                return True
+
+            for key, row in (snapshot.get("items") or {}).items():
+                if requested is not None and key not in requested:
+                    continue
+                if not isinstance(row, dict) or row.get("status") != "done":
+                    continue
+                if _automatic and self._stop.is_set():
+                    stopped = True
+                    break
+                old_meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+                old_source = str(old_meta.get("source") or "").strip().lower()
+                name = str(row.get("name") or row.get("code") or key)
+                old_plot = clean_plot(old_meta.get("plot") or "")
+                old_is_chinese = bool(old_plot) and is_chinese_plot(old_plot)
+                # Avoid a forced/misclassified refresh touching a plot that
+                # is positively Chinese.  Force still re-checks it, but its
+                # existing Chinese text is protected below if translation
+                # fails or the translator merely echoes a foreign draft.
+                if not force and old_plot and (
+                        not needs_translation(old_plot) or old_is_chinese):
+                    skipped += 1
+                    results.append({"key": key, "name": name, "success": False,
+                                    "skipped": True, "status": "already_chinese",
+                                    "message": "简介已是中文，保留原文"})
+                    continue
+                checked_at = int(row.get("summary_enriched_at") or 0)
+                if not force and checked_at:
+                    bad = row.get("summary_enrich_status") in (
+                        "translation_failed", "error")
+                    if now - checked_at < (6 * 3600 if bad else 7 * 86400):
+                        skipped += 1
+                        results.append({"key": key, "name": name, "success": False,
+                                        "skipped": True, "status": "cooldown",
+                                        "message": "仍在重试冷却期，保留当前简介"})
+                        continue
+                if _automatic and self._stop.is_set():
+                    stopped = True
+                    break
+                if attempted >= max_rows:
+                    break
+                attempted += 1
+                code = str(row.get("code") or "").strip()
+                try:
+                    binding = self._binding_for_row(compiled, row)
+                    lib_dir = row.get("lib_dir")
+                    if not code:
+                        raise EngineError("记录缺少番号")
+                    if binding is None or not isinstance(lib_dir, str) or not lib_dir:
+                        raise EngineError("当前配置中没有可验证该历史记录目录的绑定")
+                    stems = _row_library_stems(row, lib_dir, binding.library_root)
+                    if not stems:
+                        raise EngineError("记录中缺少可验证的视频文件名")
+                    raw = ""
+                    cache_note = ""
+                    cache_error: Optional[Exception] = None
+                    fetch = None
+                    # MetaTube rows still re-check the cache when forced (to
+                    # pick up a newly cached provider).  Other sources keep
+                    # their own synopsis; MetaTube's cache is only a source of
+                    # missing text, never a replacement for their own plot.
+                    if (old_source == "metatube" or not old_plot) \
+                            and self._source_ready("metatube"):
+                        client = self._client_for_config()
+                        fetch = getattr(client, "lookup_cached", None)
+                    if callable(fetch):
+                        providers = provider_filter(self.config)
+                        kwargs = {"providers": providers} if providers else {}
+                        try:
+                            outcome = fetch(code, **kwargs)
+                            if outcome.kind is MetatubeOutcomeKind.FOUND \
+                                    and isinstance(outcome.metadata, dict):
+                                raw = clean_plot(outcome.metadata.get("plot") or "")
+                            if not raw:
+                                cache_note = "缓存来源均无简介"
+                        except MetatubeError as exc:
+                            cache_error = exc
+                            cache_note = self._source_error("metatube", exc)
+                    elif not old_plot and old_source != "metatube":
+                        cache_note = "MetaTube 未配置或未启用，无法补全空简介"
+                    if _automatic and self._stop.is_set():
+                        stopped = True
+                        break
+                    if not raw:
+                        raw = old_plot
+                    if not raw:
+                        stamp = int(self.clock())
+                        if cache_error is not None:
+                            # A transient MetaTube failure (rate limit,
+                            # network, auth, malformed response) is not
+                            # evidence that the catalogue has no synopsis.
+                            # Record it as an error so it retries in 6h, not
+                            # as no_source with a 7-day cooldown.
+                            failed += 1
+                            reason = cache_note or "MetaTube 缓存读取失败"
+                            if not record_attempt(key, stamp, "error", reason):
+                                failed -= 1
+                                stopped = True
+                                break
+                            results.append({
+                                "key": key, "name": name, "success": False,
+                                "status": "error", "message": reason})
+                            continue
+                        if not record_attempt(key, stamp, "no_source",
+                                              cache_note or "来源无简介"):
+                            stopped = True
+                            break
+                        skipped += 1
+                        results.append({"key": key, "name": name,
+                                        "success": False, "skipped": True,
+                                        "status": "no_source",
+                                    "message": cache_note or "各来源均无简介"})
+                        continue
+                    # Prepare a temporary candidate first.  The stored record
+                    # and its NFO must not change until the candidate is
+                    # known to be usable (Chinese or properly translated).
+                    candidate = copy.deepcopy(old_meta)
+                    candidate["plot"] = raw
+                    candidate_ok = self._prepare_plot(candidate, code)
+                    candidate_plot = clean_plot(candidate.get("plot") or "")
+                    if not candidate_plot:
+                        raise EngineError("清洗后简介为空")
+                    if _automatic and self._stop.is_set():
+                        stopped = True
+                        break
+                    if not candidate_ok and old_plot:
+                        # Existing synopsis: a failed translation or an
+                        # invalid/echoed foreign draft must leave both the
+                        # stored plot and the existing NFO untouched.  This
+                        # protects Chinese legacy text and also avoids
+                        # replacing one foreign draft with another merely
+                        # because the second one was returned by the source.
+                        # A genuinely fresh delivery has no old_plot and still
+                        # falls through to the sanitised original fallback.
+                        reason = ("简介翻译失败，已保留原有中文简介"
+                                  if old_is_chinese else
+                                  "简介翻译失败，已保留原有简介")
+                        if not record_attempt(
+                                key, int(self.clock()), "translation_failed", reason):
+                            stopped = True
+                            break
+                        failed += 1
+                        results.append({
+                            "key": key, "name": name, "success": False,
+                            "status": "translation_failed", "message": reason})
+                        continue
+                    meta = candidate
+                    translated_ok = candidate_ok
+                    final_plot = candidate_plot
+                    root = binding.library_root
+                    profile = binding.media_profile
+                    episode_map = None
+                    if profile != "emby" and len(stems) > 1:
+                        parsed_map: Dict[str, Tuple[int, int]] = {}
+                        for stem in stems:
+                            parsed = parse_episode_stem(os.path.basename(stem))
+                            if parsed is not None and parsed[0] == code:
+                                parsed_map[stem] = (parsed[1], parsed[2])
+                        if len(parsed_map) == len(stems):
+                            episode_map = parsed_map
+                    # Download outside the gate, publish avatar bytes inside
+                    # it.  A successful stop during this HTTP wait must not
+                    # leave a newly written shared-pool file behind.
+                    thumbs, pending_actor_thumbs = artwork.prepare_actor_thumbs(
+                        self.requester, meta, lib_dir, root)
+                    if _automatic and self._stop.is_set():
+                        stopped = True
+                        break
+                    # Translation is cooperatively cancellable.  Publishing
+                    # the prepared synopsis is not: stop either wins before
+                    # both writes, or refuses and lets this pair complete.
+                    with self._delivery_commit(ignore_stop=not _automatic) as accepted:
+                        if not accepted:
+                            stopped = True
+                            break
+                        artwork.commit_actor_thumbs(
+                            root, thumbs, pending_actor_thumbs)
+                        artwork.write_metadata_files(
+                            lib_dir, stems, meta, code, thumbs, root=root,
+                            profile=profile, episode_map=episode_map)
+                        status = ("translation_failed" if not translated_ok
+                                  and needs_translation(final_plot) else "translated")
+                        stamp = int(self.clock())
+
+                        def commit(state, _key=key, _meta=meta, _stamp=stamp,
+                                   _status=status):
+                            current = (state.get("items") or {}).get(_key)
+                            if not isinstance(current, dict):
+                                return False
+                            current["meta"] = copy.deepcopy(_meta)
+                            current["summary_enriched_at"] = _stamp
+                            current["summary_enrich_status"] = _status
+                            current.pop("summary_enrich_error", None)
+                            return True
+
+                        if not self.store.mutate(commit):
+                            raise EngineError("刮削记录在补全期间已删除")
+                    if status == "translation_failed":
+                        failed += 1
+                        results.append({"key": key, "name": name,
+                                        "success": False, "status": status,
+                                        "message": "简介翻译失败，已保留清洗后的原文"})
+                    else:
+                        updated += 1
+                        results.append({"key": key, "name": name,
+                                        "success": True, "status": status,
+                                        "message": "简介已补全并重写 NFO"})
+                except Exception as exc:
+                    reason = _one_line(
+                        str(exc) if isinstance(exc, EngineError)
+                        else f"{type(exc).__name__}: {exc}", 180)
+                    if not record_attempt(key, int(self.clock()), "error", reason):
+                        stopped = True
+                        break
+                    failed += 1
+                    results.append({"key": key, "name": name,
+                                    "success": False, "status": "error",
+                                    "message": reason})
+                    self.logger.warning("[浣熊] 补全简介失败 %s：%s", name, reason)
+            message = (f"简介更新完成：成功 {updated}，跳过 {skipped}，"
+                       f"失败 {failed}")
+            # Automatic maintenance runs on every scan.  Do not append a log
+            # line when the pass only inspected already-Chinese/cooling rows.
+            if not _automatic or attempted:
+                self._log(message, "info" if failed == 0 else "warning")
+            return {"success": failed == 0, "message": message,
+                    "updated": updated, "failed": failed, "skipped": skipped,
+                    "attempted": attempted, "total": len(results),
+                    "aborted": stopped, "results": results}
+        finally:
+            if not _acquired:
+                self._active.release()
+
+    def _mark_summary_attempt(self, key: str, stamp: int,
+                              status: str, reason: str = "") -> None:
+        """Remember a no-result/failed backfill without touching plot data."""
+        def commit(state):
+            current = (state.get("items") or {}).get(key)
+            if not isinstance(current, dict):
+                return False
+            current["summary_enriched_at"] = int(stamp)
+            current["summary_enrich_status"] = status
+            if reason:
+                current["summary_enrich_error"] = _one_line(reason, 180)
+            return True
+
+        try:
+            self.store.mutate(commit)
+        except Exception as exc:
+            self.logger.warning("[浣熊] 记录简介补全状态失败：%s", type(exc).__name__)
+
     # ---------------------------- actions ----------------------------
     def retry(self, keys: Optional[Iterable[str]] = None) -> Dict[str, Any]:
-        wanted = set(keys) if keys else None
+        # None means every retryable row; an explicit empty collection means none.
+        wanted = set(keys) if keys is not None else None
         changed = 0
 
         def mutate(state):
@@ -973,6 +1987,72 @@ class ScrapeEngine:
         self.store.mutate(mutate)
         return {"success": True, "changed": changed}
 
+    def retry_and_start(self, keys: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+        """Reset the requested retryable rows and start a round atomically.
+
+        The active lock is taken before touching history, so a running scan or
+        manual match cannot cause either a false "started" response or a reset
+        of backoff without a worker to consume it.  A valid selection with no
+        matching rows is a successful no-op and does not start an empty round.
+        """
+        if not self.config.get("enabled"):
+            return {"success": False, "changed": 0, "started": False, "message": "插件未启用"}
+        problem = self._config_problem()
+        if problem:
+            return {"success": False, "changed": 0, "started": False, "message": problem}
+        with self._start_lock:
+            if self.running:
+                return {"success": False, "changed": 0, "started": False,
+                        "message": "已有任务正在进行，未重置任何条目，请稍后再试"}
+            if self.retired:
+                return {"success": False, "changed": 0, "started": False,
+                        "message": "插件配置正在重新加载，请稍后重试"}
+            token = self._begin_task("scan")
+            if token is None:
+                return {"success": False, "changed": 0, "started": False,
+                        "message": "已有任务正在进行，未重置任何条目，请稍后再试"}
+            wanted = set(keys) if keys is not None else None
+            previous = {
+                key: copy.deepcopy(row)
+                for key, row in self.store.snapshot().get("items", {}).items()
+                if isinstance(row, dict) and row.get("status") in ("failed", "unsupported")
+                and (wanted is None or key in wanted)
+            }
+            try:
+                result = self.retry(keys)
+                changed = int(result.get("changed") or 0)
+                if not changed:
+                    self._end_task()
+                    return {"success": True, "changed": 0, "started": False,
+                            "message": "没有需要重试的失败或无法识别条目"}
+                worker = threading.Thread(target=self._worker_main, args=(False, None),
+                                          name="RaccoonAdultRetry", daemon=True)
+                self._worker = worker
+                worker.start()
+            except Exception as exc:
+                restored = False
+                if previous:
+                    def restore(state):
+                        items = state.setdefault("items", {})
+                        for key, row in previous.items():
+                            items[key] = row
+                    try:
+                        self.store.mutate(restore)
+                        restored = True
+                    except Exception as restore_exc:
+                        self._log(f"重试启动失败后恢复条目失败：{type(restore_exc).__name__}",
+                                  "error")
+                self._worker = None
+                self._end_task()
+                self._log(f"重试启动失败：{type(exc).__name__}: {_one_line(exc)}", "error")
+                return {
+                    "success": False, "changed": 0, "started": False,
+                    "message": ("后台任务启动失败，已恢复条目状态" if restored or not previous
+                                else "后台任务启动失败，条目状态未能恢复，请刷新后重试"),
+                }
+        return {"success": True, "changed": changed, "started": True,
+                "message": f"已重置 {changed} 条记录，正在重试"}
+
     def delete(self, key: str, *, delete_source: bool = False,
                delete_destination: bool = False) -> Dict[str, Any]:
         """Delete one history row and optionally its source/library files.
@@ -991,7 +2071,7 @@ class ScrapeEngine:
         if not isinstance(key, str) or not key:
             result["message"] = "缺少要删除的刮削记录"
             return result
-        if not self._active.acquire(blocking=False):
+        if not self._acquire_sync():
             result["message"] = "正在整理或匹配，请稍后再删除"
             return result
         try:
@@ -1090,7 +2170,8 @@ class ScrapeEngine:
     def _record(self, entry: DownloadEntry, *, status: str, stage: str = "",
                 reason: str = "", code: str = "", meta: Optional[Dict[str, Any]] = None,
                 manifest: str = "", lib_dir: str = "", poster: str = "",
-                attempts: int = 0, next_retry: float = 0, files: Optional[Dict[str, str]] = None) -> None:
+                attempts: int = 0, next_retry: float = 0, files: Optional[Dict[str, str]] = None,
+                summary_cache_error: str = "") -> None:
         now = self.clock()
 
         def mutate(state):
@@ -1113,12 +2194,47 @@ class ScrapeEngine:
                     "tags": list(meta.get("tags") or []),
                     "meta": copy.deepcopy(meta),
                 })
+                # This scrape already cleaned and (when configured) attempted
+                # to translate the synopsis for *any* catalogue source.  Stamp
+                # it so the incremental scan maintenance neither ignores a
+                # failed attempt nor repeats a translated/Chinese one.  With
+                # translation disabled no stamp is written; enabling it later
+                # lets the next ordinary scan pick the row up.
+                features = normalize_features(self.config)
+                if status == "done" and features["translation_mode"] in (
+                        "summary", "both"):
+                    plot = clean_plot(meta.get("plot") or "")
+                    row["summary_enriched_at"] = int(now)
+                    if not plot:
+                        if summary_cache_error:
+                            row["summary_enrich_status"] = "error"
+                            row["summary_enrich_error"] = _one_line(
+                                summary_cache_error, 180)
+                        else:
+                            row["summary_enrich_status"] = "no_source"
+                    elif needs_translation(plot):
+                        row["summary_enrich_status"] = "translation_failed"
+                    else:
+                        row["summary_enrich_status"] = "translated"
+                    if plot or not summary_cache_error:
+                        row.pop("summary_enrich_error", None)
             elif old.get("meta") is not None:
                 for field in ("title", "providers", "actors", "tags", "meta"):
                     if field in old:
                         row[field] = old[field]
             if files is not None:
                 row["files"] = files
+            elif isinstance(old.get("files"), dict):
+                row["files"] = copy.deepcopy(old["files"])
+            # A retry must not erase maintenance state belonging to the same
+            # completed delivery.  These fields are not derivable from the
+            # download manifest, so preserve them until a successful scrape
+            # or cover refresh explicitly replaces them.
+            for field in ("library_layout", "cover_refreshed_at", "cover_source",
+                          "summary_enriched_at", "summary_enrich_status",
+                          "summary_enrich_error"):
+                if field in old and field not in row:
+                    row[field] = copy.deepcopy(old[field])
             items[entry.key] = row
 
         self.store.mutate(mutate)
@@ -1149,7 +2265,8 @@ class ScrapeEngine:
                 self._clients["javdb"] = JavDBClient(
                     self.config["javdb_username"], self.config["javdb_password"],
                     self.requester, clock=self.clock, sleeper=self.sleeper,
-                    manual_token=self.config.get("javdb_token") or None)
+                    manual_token=self.config.get("javdb_token") or None,
+                    on_token_obtained=self._javdb_token_callback)
         return self._clients["javdb"]
 
     def _tpdb_client(self):
@@ -1178,15 +2295,18 @@ class ScrapeEngine:
         return False
 
     def _code_sources(self) -> List[str]:
-        # JavDB is the primary catalogue source when credentials are present;
-        # MetaTube enriches/falls back; ThePornDB is the last catalogue check.
-        return [name for name in ("javdb", "metatube", "tpdb")
+        # MetaTube is primary whenever it is enabled and ready. JavDB and
+        # ThePornDB are backup catalogue checks only when MetaTube misses,
+        # fails, or is disabled. ThePornDB also owns western filename lookup.
+        return [name for name in ("metatube", "javdb", "tpdb")
                 if self._source_ready(name)]
 
     @staticmethod
     def _source_error(source: str, exc: Exception) -> str:
         label = {"javdb": "JavDB", "metatube": "MetaTube",
                  "tpdb": "ThePornDB"}.get(source, source)
+        if isinstance(exc, MetatubeAuthError):
+            return exc.user_message()
         auth = isinstance(exc, (JavDBAuthError, TpdbAuthError, MetatubeAuthError))
         rate = isinstance(exc, (JavDBRateLimitError, TpdbRateLimitError,
                                 MetatubeRateLimitError))
@@ -1267,13 +2387,17 @@ class ScrapeEngine:
     def run_once(self, force: bool = False, limit: Optional[int] = None,
                  _acquired: bool = False) -> Dict[str, Any]:
         if not _acquired:
-            if not self._active.acquire(blocking=False):
+            if self._begin_task("scan") is None:
                 return {"busy": True, "message": "已有整理任务正在进行"}
-        started = self.clock()
         try:
+            started = self.clock()
             return self._run_locked(force=force, limit=limit, started=started)
         finally:
-            self._active.release()
+            # A threaded scan owns its lock until _worker_main has logged the
+            # exception and finished its final state save.  Synchronous
+            # callers (including maintenance's _acquired reuse) end here.
+            if not _acquired:
+                self._end_task()
 
     def _run_locked(self, *, force: bool, limit: Optional[int], started: float) -> Dict[str, Any]:
         if not self.config.get("enabled"):
@@ -1286,6 +2410,23 @@ class ScrapeEngine:
         compiled = compile_bindings(self.config.get("bindings") or [])
         for err in compiled.errors:
             self._log(f"绑定「{err.name or err.binding_id or err.index + 1}」未启用：{err.reason}", "warning")
+        try:
+            migrated_versions = self._migrate_emby_versions(compiled)
+        except Exception as exc:
+            migrated_versions = 0
+            self._log(f"旧多集目录升级中止（{type(exc).__name__}），下次扫描将继续",
+                      "warning")
+        try:
+            migrated_versions += self._migrate_orphan_emby_versions(compiled)
+        except Exception as exc:
+            self._log(f"无记录旧多集目录升级中止（{type(exc).__name__}），下次扫描将继续",
+                      "warning")
+        try:
+            repaired_artwork = self._repair_emby_folder_artwork(compiled)
+        except Exception as exc:
+            repaired_artwork = 0
+            self._log(f"多版本封面别名修复中止（{type(exc).__name__}），下次扫描将继续",
+                      "warning")
         entries: List[DownloadEntry] = []
         for binding in compiled.bindings:
             found, problems = discover_downloads(binding)
@@ -1315,7 +2456,9 @@ class ScrapeEngine:
         max_items = self.config["run_limit"] if limit is None else max(1, min(int(limit), 50))
         batch = todo[:max_items]
         summary = {"processed": 0, "done": 0, "failed": 0, "unsupported": 0,
-                   "not_found": 0, "scanned": len(entries), "busy": False}
+                   "not_found": 0, "scanned": len(entries), "busy": False,
+                   "migrated_versions": migrated_versions,
+                   "repaired_artwork": repaired_artwork}
         lookup_cache: Dict[str, Any] = {}
         abort = False
         for entry, manifest, old in batch:
@@ -1389,7 +2532,7 @@ class ScrapeEngine:
                         cached = self._lookup_code(code)
                     except (MetatubeAuthError, MetatubeRateLimitError) as exc:
                         summary["failed"] += 1
-                        reason = ("MetaTube 令牌被拒绝" if isinstance(exc, MetatubeAuthError)
+                        reason = (exc.user_message() if isinstance(exc, MetatubeAuthError)
                                   else "MetaTube 限流，稍后自动重试")
                         self._fail(entry, "查询 MetaTube", reason, attempts,
                                    code=code, manifest=manifest)
@@ -1421,32 +2564,68 @@ class ScrapeEngine:
                            code=code, manifest=manifest)
                 continue
             # Validate batch ordering and target before writing anything.
+            plan = None
+            summary_diagnostics = {}
             try:
-                meta = self._prepare_meta(meta, entry, code)
+                meta = self._prepare_meta(meta, entry, code,
+                                          diagnostics=summary_diagnostics)
                 plan = plan_destination(entry.binding, entry, code)
                 if manifest_of(entry) != manifest:
                     raise EngineError("刮削期间下载内容发生变化，已放弃本次整理")
-                poster = self._deliver(entry, plan, code, meta, attempts, manifest)
             except Exception as exc:
                 summary["failed"] += 1
                 self._fail(entry, "整理入库", str(exc) if isinstance(exc, EngineError) else
                            f"{type(exc).__name__}: {_one_line(exc)}", attempts,
-                           code=code, manifest=manifest, meta=meta)
+                           code=code, manifest=manifest, meta=meta,
+                           lib_dir=plan.lib_dir if plan is not None else "")
                 continue
-            summary["done"] += 1
-            rel_files = {os.path.relpath(src, entry.path if entry.is_dir else os.path.dirname(entry.path)):
-                         rel for src, rel in plan.dest_rels.items()}
-            self._record(entry, status="done", stage="完成", code=code, meta=meta, manifest=manifest,
-                         lib_dir=plan.lib_dir, poster=poster or "", attempts=0, files=rel_files)
-            self._log(f"{entry.label} → {code}：已入库，标题《{_one_line(meta.get('title'), 80)}》"
-                      + (f"，海报 {poster}" if poster else ""))
+            with self._delivery_commit() as commit:
+                if not commit:
+                    break
+                try:
+                    poster = self._deliver(entry, plan, code, meta, attempts,
+                                           manifest, owned_rels=old.get("files") or {})
+                except Exception as exc:
+                    summary["failed"] += 1
+                    self._fail(entry, "整理入库", str(exc) if isinstance(exc, EngineError) else
+                               f"{type(exc).__name__}: {_one_line(exc)}", attempts,
+                               code=code, manifest=manifest, meta=meta,
+                               lib_dir=plan.lib_dir)
+                    continue
+                summary["done"] += 1
+                rel_files = {os.path.relpath(src, entry.path if entry.is_dir else os.path.dirname(entry.path)):
+                             rel for src, rel in plan.dest_rels.items()}
+                self._record(entry, status="done", stage="完成", code=code, meta=meta, manifest=manifest,
+                             lib_dir=plan.lib_dir, poster=poster or "", attempts=0,
+                             files=rel_files, summary_cache_error=summary_diagnostics.get(
+                                 "summary_cache_error", ""))
+                self._log(f"{entry.label} → {code}：已入库，标题《{_one_line(meta.get('title'), 80)}》"
+                          + (f"，海报 {poster}" if poster else ""))
+
+        # Complete synopsis maintenance is part of the normal scheduled scan,
+        # not a separate manual operation.  We still hold ``_active`` here;
+        # refresh_summaries reuses it and processes at most one row which
+        # actually needs provider work.  A translation failure is recorded on
+        # the row and cooled down, and must never roll back a completed link.
+        maintained = {"attempted": 0, "updated": 0, "failed": 0, "skipped": 0}
+        if not self._stop.is_set() and not abort:
+            try:
+                maintained = self.refresh_summaries(
+                    limit=1, _acquired=True, _automatic=True)
+            except Exception as exc:
+                self._log(f"自动补全简介中止（{type(exc).__name__}），下次扫描将继续",
+                          "warning")
 
         finished = self.clock()
 
         def commit(state):
             run = {"started_at": int(started), "finished_at": int(finished),
                    "force": bool(force), **summary, "todo": len(todo),
-                   "aborted": bool(self._stop.is_set() or abort)}
+                   "aborted": bool(self._stop.is_set() or abort),
+                   "summary_attempted": int(maintained.get("attempted") or 0),
+                   "summary_updated": int(maintained.get("updated") or 0),
+                   "summary_failed": int(maintained.get("failed") or 0),
+                   "summary_skipped": int(maintained.get("skipped") or 0)}
             state["last_run"] = run
             stats = state.setdefault("stats", {"runs": 0, "linked": 0, "failed": 0})
             stats["runs"] = int(stats.get("runs") or 0) + 1
@@ -1466,13 +2645,692 @@ class ScrapeEngine:
         run = self.store.mutate(commit)
         return run
 
+    def _migrate_emby_versions(self, compiled) -> int:
+        """Upgrade completed SKU/multi-disc works from old SxxExx to versions.
+
+        Earlier builds wrote every multi-video download as an Emby TV show.
+        That makes the discs/episodes appear in a separate series instead of
+        as versions of one movie.  This in-place migration only renames
+        files inside catalogued, currently configured Emby work folders,
+        rebuilds the NFOs as movie metadata, rebinds folder artwork to the
+        first real version, and finally commits the new ``files`` mapping.
+
+        It is idempotent and crash-resumable: a later scan recomputes the
+        same mapping; files already renamed to their target or still
+        present as hard links are accepted.  A conflicting file aborts that
+        work before any rename, leaving its library files and state intact.
+        """
+        compiled_bindings = {
+            binding.id: binding for binding in compiled.bindings
+            if binding.media_profile == "emby"
+        }
+        if not compiled_bindings:
+            return 0
+        snapshot = self.store.snapshot()
+        updates: Dict[str, Dict[str, Any]] = {}
+        for key, row in (snapshot.get("items") or {}).items():
+            if not isinstance(row, dict) or row.get("status") != "done":
+                continue
+            binding = compiled_bindings.get(row.get("binding_id"))
+            if binding is None:
+                continue
+            lib_dir = row.get("lib_dir")
+            files = row.get("files")
+            if not isinstance(lib_dir, str) or not isinstance(files, dict) \
+                    or not files:
+                continue
+            try:
+                validate_path(lib_dir, binding.library_root, include_root=False)
+                if os.path.islink(lib_dir) or not os.path.isdir(lib_dir):
+                    continue
+            except (OSError, SafetyError):
+                continue
+            code = str(row.get("code") or "").strip()
+            # The library directory itself is the authoritative Emby prefix.
+            if not code or code != os.path.basename(lib_dir):
+                continue
+            video_files = []
+            for original, relative in files.items():
+                if not isinstance(relative, str):
+                    continue
+                relative = os.path.normpath(relative)
+                if os.path.splitext(relative)[1].lower() not in VIDEO_EXTS:
+                    continue
+                old_stem_name = os.path.splitext(os.path.basename(relative))[0]
+                parsed = parse_episode_stem(old_stem_name)
+                if parsed is None or parsed[0] != code:
+                    continue
+                old_path = os.path.join(lib_dir, relative)
+                try:
+                    validate_path(old_path, binding.library_root,
+                                  include_root=False)
+                except (OSError, SafetyError):
+                    continue
+                video_files.append((original, relative, parsed, old_path))
+            if not video_files:
+                continue
+            video_files.sort(key=lambda item: (item[2][1], item[2][2], item[1]))
+            names = [os.path.splitext(os.path.basename(str(item[0])))[0]
+                     for item in video_files]
+            labels = version_labels(names)
+            old_to_new_stem: Dict[str, str] = {}
+            new_files: Dict[str, str] = {}
+            stems_abs: List[str] = []
+            video_rel_plan: List[Tuple[str, str]] = []
+            video_new_rel: Dict[str, str] = {}
+            for index, ((_original, _relative, _parsed, old_path), label) in enumerate(
+                    zip(video_files, labels)):
+                old_stem = os.path.splitext(os.path.basename(old_path))[0]
+                rel_stem = version_stem_name(code, label)
+                if index >= MAX_EMBY_VERSIONS:
+                    rel_stem = os.path.join("extras", rel_stem)
+                new_video = os.path.join(
+                    os.path.dirname(_relative),
+                    rel_stem + os.path.splitext(old_path)[1])
+                new_path = os.path.join(lib_dir, new_video)
+                old_to_new_stem[old_stem] = rel_stem
+                stems_abs.append(os.path.join(lib_dir, rel_stem))
+                video_rel_plan.append((_relative, new_video))
+                video_new_rel[_relative] = new_video
+            # Older SxxExx order puts a special before the main feature.  The
+            # label order stays unchanged, but folder artwork must anchor to
+            # the main feature so root aliases never expose a special's art.
+            main_stem = artwork.primary_version_stem(stems_abs)
+            if main_stem and stems_abs[0] != main_stem:
+                stems_abs.remove(main_stem)
+                stems_abs.insert(0, main_stem)
+            for original, relative in files.items():
+                if not isinstance(relative, str):
+                    continue
+                relative = os.path.normpath(relative)
+                ext = os.path.splitext(relative)[1]
+                base_name = os.path.basename(relative)
+                stem_name = os.path.splitext(base_name)[0]
+                parent = os.path.dirname(relative)
+                if ext.lower() in VIDEO_EXTS and stem_name in old_to_new_stem:
+                    # Map the committed state to the new version filenames.
+                    # The rename itself was already queued in video_rel_plan.
+                    new_rel = video_new_rel.get(relative, relative)
+                elif ext.lower() in SUBTITLE_EXTS:
+                    new_rel = relative
+                    for old_stem, new_stem in old_to_new_stem.items():
+                        if stem_name == old_stem or (
+                                stem_name.startswith(old_stem)
+                                and stem_name[len(old_stem):len(old_stem) + 1]
+                                in (".", "_", "-", " ")):
+                            tail = stem_name[len(old_stem):]
+                            new_rel = os.path.join(
+                                parent, new_stem + tail + ext)
+                            break
+                else:
+                    new_rel = relative
+                new_files[original] = new_rel
+            # Preflight every rename and every old TV artefact BEFORE changing
+            # the work folder.  Different target files are never overwritten.
+            renames: List[Tuple[str, str]] = []
+            old_artefacts: List[str] = []
+            conflict = ""
+
+            def plan_move(old: str, new: str, *, required: bool = False):
+                if os.path.lexists(new):
+                    if os.path.lexists(old):
+                        if os.path.samefile(old, new):
+                            return True  # completed hard-link re-alias
+                        return False
+                    # A previous attempt may have renamed old -> new and
+                    # crashed before committing state.  The target then is
+                    # the only copy of that part; never treat it as a
+                    # conflict and never overwrite it on the resume pass.
+                    return True
+                if os.path.lexists(old):
+                    renames.append((old, new))
+                    return True
+                return not required
+
+            for old_rel, new_rel in video_rel_plan:
+                old = os.path.join(lib_dir, old_rel)
+                new = os.path.join(lib_dir, new_rel)
+                if not plan_move(old, new, required=True):
+                    conflict = os.path.basename(new_rel)
+                    break
+            if not conflict:
+                for old_rel, new_rel in new_files.items():
+                    if not isinstance(old_rel, str) or old_rel == new_rel:
+                        continue
+                    old_rel = os.path.normpath(files[old_rel])
+                    # Videos were already planned from video_rel_plan.  Do
+                    # not enqueue the same old->new rename twice: a second
+                    # os.rename after the first succeeds would raise
+                    # FileNotFoundError and roll back the state commit while
+                    # leaving renamed library files behind.
+                    if os.path.splitext(old_rel)[1].lower() in SUBTITLE_EXTS:
+                        old = os.path.join(lib_dir, old_rel)
+                        new = os.path.join(lib_dir, new_rel)
+                        if not plan_move(old, new):
+                            conflict = os.path.basename(new_rel)
+                            break
+            if conflict:
+                self._log(f"{code}：旧多集目录存在不同文件 {conflict}，"
+                          "已跳过无损迁移", "warning")
+                continue
+            for old_stem, new_stem in old_to_new_stem.items():
+                old_abs = os.path.join(lib_dir, old_stem)
+                new_abs = os.path.join(lib_dir, new_stem)
+                for suffix in ("-poster.jpg", "-fanart.jpg", "-thumb.jpg"):
+                    old = old_abs + suffix
+                    new = new_abs + suffix
+                    if not plan_move(old, new):
+                        conflict = os.path.basename(new)
+                        break
+                    if os.path.lexists(old):
+                        old_artefacts.append(old)
+                for suffix in (".nfo",):
+                    old = old_abs + suffix
+                    if os.path.lexists(old):
+                        old_artefacts.append(old)
+                if conflict:
+                    break
+            if conflict:
+                self._log(f"{code}：旧封面目标存在不同文件 {conflict}，"
+                          "已跳过无损迁移", "warning")
+                continue
+            for old_name in ("tvshow.nfo",):
+                old = os.path.join(lib_dir, old_name)
+                if os.path.lexists(old):
+                    old_artefacts.append(old)
+            try:
+                for old, new in renames:
+                    os.makedirs(os.path.dirname(new), exist_ok=True)
+                    os.rename(old, new)
+                for old in old_artefacts:
+                    try:
+                        os.unlink(old)
+                    except FileNotFoundError:
+                        pass
+                meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+                thumbs = []
+                try:
+                    thumbs = artwork.actor_thumbs(
+                        self.requester, meta, lib_dir, binding.library_root)
+                except Exception:
+                    thumbs = []
+                artwork.write_metadata_files(
+                    lib_dir, stems_abs, meta, code, thumbs,
+                    root=binding.library_root, profile="emby", episode_map=None)
+                artwork._alias_emby_images(
+                    lib_dir, stems_abs[0], binding.library_root, "emby")
+            except (OSError, SafetyError, ValueError) as exc:
+                self._log(f"{code}：旧多集目录升级失败（{type(exc).__name__}），"
+                          "状态保留，下次扫描会继续", "warning")
+                continue
+            updates[key] = {
+                "files": new_files, "updated_at": int(self.clock()),
+                "stage": "完成", "reason": "",
+                "library_layout": "emby_multi_version_v1",
+            }
+        if not updates:
+            return 0
+
+        def commit(state):
+            items = state.get("items") or {}
+            for key, changes in updates.items():
+                if isinstance(items.get(key), dict):
+                    items[key].update(changes)
+            return len(updates)
+
+        migrated = int(self.store.mutate(commit) or 0)
+        for key in updates:
+            code = (snapshot.get("items") or {}).get(key, {}).get("code", "")
+            self._log(f"{code}：已把旧 SxxExx 分集目录无损升级为 Emby 同一电影多版本")
+        return migrated
+
+    @staticmethod
+    def _read_legacy_tv_nfo(lib_dir: str, code: str):
+        """Recover movie metadata from a TV-form NFO left by an older build.
+
+        New documents carry an explicit XML ownership comment.  Pre-marker
+        documents are accepted when the legacy ``filename`` uniqueid names
+        this work, or when the complete document has the canonical shape
+        produced by one of this plugin's legacy TV serializers.  The latter
+        is a compatibility heuristic for unmarked files (which cannot carry
+        unforgeable provenance), not proof; a provider id on its own —
+        including MetaTube — is never accepted.
+        """
+        tvshow = os.path.join(lib_dir, "tvshow.nfo")
+        try:
+            if not os.path.isfile(tvshow) or os.path.islink(tvshow):
+                return None
+            root = ET.parse(tvshow).getroot()
+        except (OSError, ET.ParseError):
+            return None
+        if root.tag != "tvshow":
+            return None
+        try:
+            with open(tvshow, "r", encoding="utf-8") as handle:
+                raw_document = handle.read()
+        except (OSError, UnicodeError):
+            return None
+        ids = {(node.text or "").strip() for node in root.findall("uniqueid")
+               if node.get("type") == "filename"}
+        ids.discard("")
+        # An explicit filename identity is authoritative.  The presence of a
+        # plugin marker in a copied/edited document never makes an unrelated
+        # folder ours.  The marker is only a fallback for marked documents
+        # which carry no filename identity at all.
+        if ids and code not in ids:
+            return None
+        owned_by_filename = code in ids
+        owned_by_marker = "<!-- raccoonadult:tvshow:v1 -->" in raw_document
+
+        def text(tag: str) -> str:
+            node = root.find(tag)
+            return (node.text or "").strip() if node is not None else ""
+
+        meta: Dict[str, Any] = {}
+        for tag, key in (("title", "title"),
+                         ("originaltitle", "original_title"),
+                         ("tagline", "tagline"),
+                         ("plot", "plot"), ("trailer", "trailer"),
+                         ("premiered", "date"),
+                         ("studio", "maker"), ("set", "series"),
+                         ("label", "label")):
+            value = text(tag)
+            if value:
+                meta[key] = value
+        # The adult serializer emits one <director> per name.  Keep all of
+        # them for the byte-for-byte legacy fingerprint; collapsing to the
+        # first element would reject every genuine multi-director document.
+        directors = [(node.text or "").strip()
+                     for node in root.findall("director")]
+        directors = [name for name in directors if name]
+        if len(directors) == 1:
+            meta["director"] = directors[0]
+        elif directors:
+            meta["director"] = directors
+        rating = text("rating")
+        if rating:
+            meta["score"] = rating
+            nested = root.find("ratings/rating")
+            if nested is not None and nested.get("name") == "metatube":
+                meta["metatube_rating"] = rating
+        tags = [(node.text or "").strip() for node in root.findall("genre")]
+        tags = [tag for tag in tags if tag]
+        if tags:
+            meta["tags"] = tags
+        actors: List[str] = []
+        actor_thumbs: Dict[str, str] = {}
+        for node in root.findall("actor"):
+            name = (node.findtext("name") or "").strip()
+            if not name:
+                continue
+            if name not in actors:
+                actors.append(name)
+            thumb = (node.findtext("thumb") or "").strip()
+            if thumb:
+                actor_thumbs[name] = thumb
+        if actors:
+            meta["actors"] = actors
+        for node in root.findall("uniqueid"):
+            kind = str(node.get("type") or "")
+            identity = (node.text or "").strip()
+            if not kind or not identity or kind == "filename":
+                continue
+            meta["source"] = kind
+            key = {"theporndb": "tpdb_id", "javrate": "javrate_id",
+                   "pornhub": "site_id", "faphouse": "site_id",
+                   "myfans": "myfans_id"}.get(kind, kind + "_id")
+            meta[key] = identity
+            break
+        if not meta.get("title"):
+            meta["title"] = code
+        if not (owned_by_filename or owned_by_marker):
+            # Legacy MetaTube documents stored only the provider UUID, so
+            # a provider id cannot establish ownership.  Reproduce the two
+            # serializers that older builds used (without the new marker)
+            # and require a complete document match.  A normal media-server
+            # NFO carrying the same provider id has different fields/order
+            # and therefore stays untouched.
+            if meta.get("source") not in ("metatube", "javdb", "theporndb",
+                                          "javrate", "pornhub", "faphouse",
+                                          "myfans"):
+                return None
+            legacy_forms = []
+            for serializer in (adult.serialize_tvshow_nfo,
+                               naming.serialize_tvshow_nfo):
+                try:
+                    legacy_forms.append(serializer(
+                        meta, code, actor_thumbs, ownership_marker=False))
+                except (TypeError, ValueError):
+                    continue
+            if not any(raw_document.strip() == candidate.strip()
+                       for candidate in legacy_forms):
+                return None
+        return meta, actor_thumbs
+
+    def _migrate_orphan_emby_versions(self, compiled) -> int:
+        """Upgrade legacy SxxExx folders even when their state row is gone.
+
+        Deleting a scrape record without its destination (or an interrupted
+        cleanup) leaves a valid old TV-form folder that the catalogued
+        migration can no longer see.  Emby then lists every episode as a
+        separate movie.  Discover those folders by the plugin's own NFO
+        marker inside currently configured Emby library roots.  Rows that
+        still exist remain owned by :meth:`_migrate_emby_versions`.
+        """
+        compiled_bindings = [
+            binding for binding in compiled.bindings
+            if binding.media_profile == "emby"
+        ]
+        if not compiled_bindings:
+            return 0
+        snapshot = self.store.snapshot()
+        managed = set()
+        for row in (snapshot.get("items") or {}).values():
+            if isinstance(row, dict) and isinstance(row.get("lib_dir"), str):
+                managed.add(os.path.normpath(row["lib_dir"]))
+        migrated = 0
+        for binding in compiled_bindings:
+            root = binding.library_root
+            try:
+                validate_path(root, root, include_root=True)
+                if os.path.islink(root) or not os.path.isdir(root):
+                    continue
+                entries = sorted(os.scandir(root), key=lambda entry: entry.name)
+            except (OSError, SafetyError):
+                continue
+            for entry in entries:
+                if entry.name.startswith(".") \
+                        or not entry.is_dir(follow_symlinks=False):
+                    continue
+                lib_dir = os.path.normpath(entry.path)
+                if lib_dir in managed:
+                    continue
+                try:
+                    validate_path(lib_dir, root, include_root=False)
+                    changed = self._migrate_orphan_emby_folder(lib_dir, binding)
+                except (OSError, SafetyError, ValueError) as exc:
+                    self._log(
+                        f"{entry.name}：无记录旧多集目录升级失败"
+                        f"（{type(exc).__name__}），下次扫描将继续", "warning")
+                    continue
+                if changed:
+                    migrated += 1
+                    self._log(
+                        f"{entry.name}：已把无记录的旧 SxxExx 分集目录"
+                        "无损升级为 Emby 同一电影多版本")
+        return migrated
+
+    def _migrate_orphan_emby_folder(self, lib_dir: str, binding) -> bool:
+        """In-place, idempotent conversion of one uncatalogued TV-form work."""
+        code = os.path.basename(lib_dir)
+        recovered = self._read_legacy_tv_nfo(lib_dir, code)
+        if recovered is None:
+            return False
+        meta, thumbs = recovered
+        root = binding.library_root
+        final_re = re.compile(
+            r"^" + re.escape(code) + r" - (版本|特典)(\d+)$")
+        try:
+            entries = sorted(os.scandir(lib_dir), key=lambda entry: entry.name)
+        except OSError:
+            return False
+        old_mains: List[Tuple[int, int, str, str]] = []
+        old_specials: List[Tuple[int, int, str, str]] = []
+        existing: Dict[Tuple[str, int], str] = {}
+        legacy_nfos: List[str] = []
+        for entry in entries:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            stem, ext = os.path.splitext(entry.name)
+            ext = ext.lower()
+            if ext == ".nfo":
+                parsed_nfo = parse_episode_stem(stem)
+                if parsed_nfo is not None and parsed_nfo[0] == code:
+                    legacy_nfos.append(entry.path)
+                continue
+            if ext in VIDEO_EXTS:
+                parsed = parse_episode_stem(stem)
+                if parsed is not None and parsed[0] == code:
+                    season, episode = parsed[1], parsed[2]
+                    item = (season, episode, stem, ext)
+                    (old_specials if season == 0 else old_mains).append(item)
+                    continue
+                final = final_re.match(stem)
+                if final:
+                    kind, number = final.group(1), int(final.group(2))
+                    if (kind, number) in existing:
+                        return False
+                    existing[(kind, number)] = entry.name
+                    continue
+                # An unexpected video means this is not the uniform old
+                # plugin layout; leave the folder untouched.
+                return False
+        # A crash may have moved some/all videos before this method could
+        # finish.  Existing final names are then accepted only as a complete
+        # prefix of their kind (版本1..N / 特典1..N).
+        extras = os.path.join(lib_dir, "extras")
+        if os.path.isdir(extras) and not os.path.islink(extras):
+            try:
+                validate_path(extras, root, include_root=False)
+                extra_entries = sorted(
+                    os.scandir(extras), key=lambda entry: entry.name)
+            except (OSError, SafetyError):
+                return False
+            for entry in extra_entries:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                stem, ext = os.path.splitext(entry.name)
+                final = final_re.match(stem)
+                if ext.lower() not in VIDEO_EXTS or not final:
+                    return False
+                kind, number = final.group(1), int(final.group(2))
+                if (kind, number) in existing:
+                    return False
+                existing[(kind, number)] = os.path.join("extras", entry.name)
+        if not old_mains and not old_specials and not existing:
+            return False
+
+        def prefix(numbers: List[int]) -> bool:
+            return sorted(numbers) == list(range(1, len(numbers) + 1))
+
+        existing_mains = [number for kind, number in existing if kind == "版本"]
+        existing_specials = [number for kind, number in existing if kind == "特典"]
+        if not prefix(existing_mains) or not prefix(existing_specials):
+            return False
+        old_mains.sort(key=lambda item: (item[0], item[1], item[2]))
+        old_specials.sort(key=lambda item: (item[1], item[2]))
+        planned: List[Tuple[str, str, str]] = []
+        for offset, (_season, _episode, stem, ext) in enumerate(
+                old_mains, len(existing_mains) + 1):
+            label = f"版本{offset}"
+            base = version_stem_name(code, label)
+            if offset > MAX_EMBY_VERSIONS:
+                base = os.path.join("extras", base)
+            planned.append((stem, base, ext))
+        for offset, (_season, _episode, stem, ext) in enumerate(
+                old_specials, len(existing_specials) + 1):
+            base = version_stem_name(code, f"特典{offset}")
+            if len(existing_mains) + len(old_mains) + offset > MAX_EMBY_VERSIONS:
+                base = os.path.join("extras", base)
+            planned.append((stem, base, ext))
+
+        moves: List[Tuple[str, str]] = []
+
+        def plan_move(old: str, new: str, *, required: bool = False) -> bool:
+            if os.path.lexists(new):
+                if os.path.lexists(old):
+                    if not os.path.samefile(old, new):
+                        return False
+                return True
+            if os.path.lexists(old):
+                moves.append((old, new))
+                return True
+            return not required
+
+        stems_abs = [
+            os.path.join(lib_dir, os.path.splitext(relative)[0])
+            for relative in existing.values()
+        ]
+        old_nfos: List[str] = []
+        for old_stem, base, ext in planned:
+            old_video = os.path.join(lib_dir, old_stem + ext)
+            new_video = os.path.join(lib_dir, base + ext)
+            stems_abs.append(os.path.join(lib_dir, base))
+            old_nfos.append(os.path.join(lib_dir, old_stem + ".nfo"))
+            # Move artwork and subtitles before the video.  If a crash
+            # happens between two renames, the video still marks the part as
+            # pending; a moved sidecar is accepted as already complete.
+            for suffix in ("-poster.jpg", "-fanart.jpg", "-thumb.jpg", ".jpg"):
+                old_art = os.path.join(lib_dir, old_stem + suffix)
+                new_art = os.path.join(lib_dir, base + suffix)
+                if not plan_move(old_art, new_art):
+                    return False
+            # Subtitle sidecars carry a tail such as .chs.srt; move them
+            # with the same tail under the new version stem.
+            for entry in entries:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                sub_stem, sub_ext = os.path.splitext(entry.name)
+                if sub_ext.lower() not in SUBTITLE_EXTS:
+                    continue
+                if sub_stem == old_stem:
+                    tail = ""
+                elif sub_stem.startswith(old_stem) and sub_stem[len(old_stem):len(old_stem) + 1] in (".", "_", "-", " "):
+                    tail = sub_stem[len(old_stem):]
+                else:
+                    continue
+                new_sub = os.path.join(
+                    os.path.dirname(base),
+                    os.path.basename(base) + tail + sub_ext)
+                if not plan_move(entry.path,
+                                 os.path.join(lib_dir, new_sub)):
+                    return False
+            if not plan_move(old_video, new_video, required=True):
+                return False
+        if not stems_abs:
+            return False
+        # Validate every destination before the first rename.
+        for _old, new in moves:
+            validate_path(new, root, include_root=False)
+            if os.path.lexists(new):
+                return False
+        for old, new in moves:
+            os.makedirs(os.path.dirname(new), exist_ok=True)
+            os.rename(old, new)
+        artwork.write_metadata_files(
+            lib_dir, stems_abs, meta, code, thumbs,
+            root=root, profile="emby", episode_map=None)
+        anchor = artwork.primary_version_stem(stems_abs)
+        if anchor:
+            artwork._alias_emby_images(lib_dir, anchor, root, "emby")
+        for old in old_nfos + legacy_nfos + [os.path.join(lib_dir, "tvshow.nfo")]:
+            try:
+                if os.path.lexists(old) and not os.path.islink(old):
+                    os.unlink(old)
+            except FileNotFoundError:
+                pass
+        return True
+
+    def _repair_emby_folder_artwork(self, compiled) -> int:
+        """Re-anchor folder aliases of already migrated Emby version groups.
+
+        Earlier 0.3.x migrations used the state's display order, so a work
+        whose special sorted first exposed the special's poster/backdrop as
+        the movie folder cover.  This is a hard-link-only, idempotent repair:
+        no video, NFO or per-version image is rewritten.  Only managed Emby
+        multi-version rows whose root aliases do not match the main version
+        are touched.
+        """
+        compiled_bindings = {
+            binding.id: binding for binding in compiled.bindings
+            if binding.media_profile == "emby"
+        }
+        if not compiled_bindings:
+            return 0
+
+        def is_hardlink(source, target):
+            try:
+                left = os.lstat(source)
+                right = os.lstat(target)
+            except OSError:
+                return False
+            return (stat.S_ISREG(left.st_mode) and stat.S_ISREG(right.st_mode)
+                    and left.st_dev == right.st_dev and left.st_ino == right.st_ino)
+
+        snapshot = self.store.snapshot()
+        repaired = 0
+        for row in (snapshot.get("items") or {}).values():
+            if not isinstance(row, dict) or row.get("status") != "done" \
+                    or row.get("library_layout") != "emby_multi_version_v1":
+                continue
+            binding = compiled_bindings.get(row.get("binding_id"))
+            lib_dir = row.get("lib_dir")
+            files = row.get("files")
+            if binding is None or not isinstance(lib_dir, str) \
+                    or not isinstance(files, dict) or not files:
+                continue
+            root = binding.library_root
+            try:
+                validate_path(lib_dir, root, include_root=False)
+                if os.path.islink(lib_dir) or not os.path.isdir(lib_dir):
+                    continue
+                stems = []
+                for relative in files.values():
+                    if not isinstance(relative, str):
+                        continue
+                    relative = os.path.normpath(relative)
+                    if os.path.splitext(relative)[1].lower() not in VIDEO_EXTS:
+                        continue
+                    stem = os.path.join(lib_dir, os.path.splitext(relative)[0])
+                    validate_path(stem, root, include_root=False)
+                    stems.append(stem)
+                anchor = artwork.primary_version_stem(stems)
+                poster = anchor + "-poster.jpg" if anchor else ""
+                if not poster or not os.path.isfile(poster):
+                    continue
+                jacket = anchor + ".jpg"
+                fanart = anchor + "-fanart.jpg"
+                has_image = os.path.isfile(jacket) or os.path.isfile(fanart)
+                expected_backdrop = fanart if has_image else ""
+                poster_ok = all(is_hardlink(
+                    poster, os.path.join(lib_dir, alias))
+                    for alias in ("poster.jpg", "folder.jpg"))
+                backdrop_ok = (not expected_backdrop or is_hardlink(
+                    expected_backdrop, os.path.join(lib_dir, "backdrop.jpg")))
+                if poster_ok and backdrop_ok:
+                    continue
+                artwork._alias_emby_images(lib_dir, anchor, root, "emby")
+                if not all(is_hardlink(
+                        poster, os.path.join(lib_dir, alias))
+                        for alias in ("poster.jpg", "folder.jpg")):
+                    continue
+                if expected_backdrop and not is_hardlink(
+                        expected_backdrop, os.path.join(lib_dir, "backdrop.jpg")):
+                    continue
+                repaired += 1
+            except (OSError, SafetyError, ValueError) as exc:
+                self._log(
+                    f"{row.get('code') or os.path.basename(lib_dir)}：多版本封面别名修复失败"
+                    f"（{type(exc).__name__}），下次扫描将继续", "warning")
+                continue
+        if repaired:
+            self._log(f"已把 {repaired} 部多版本 Emby 作品的文件夹封面/背景重新绑定到正片",
+                      "info")
+        return repaired
+
     def _deliver(self, entry: DownloadEntry, plan: DestinationPlan, code: str,
-                 meta: Dict[str, Any], attempts: int, manifest: str) -> Optional[str]:
+                 meta: Dict[str, Any], attempts: int, manifest: str, *,
+                 owned_rels: Optional[Dict[str, str]] = None) -> Optional[str]:
         binding = entry.binding
         root = binding.library_root
         _mkdir_safe(plan.lib_dir, root)
+        owned = {value for value in (owned_rels or {}).values()
+                 if isinstance(value, str) and value}
         # Hard-link videos and sidecars. Existing links are accepted only when
-        # they are the exact same inode; unrelated library files are never overwritten.
+        # they are the exact same inode.  A file recorded as this entry's own
+        # previous delivery may be atomically rebound when a download is
+        # replaced or a retry reuses its library folder; unrelated files are
+        # never overwritten.
         for source in sorted(plan.dest_rels):
             rel = plan.dest_rels[source]
             target = os.path.join(plan.lib_dir, rel)
@@ -1499,7 +3357,26 @@ class ScrapeEngine:
                 if not stat.S_ISREG(dst_stat.st_mode) or stat.S_ISLNK(dst_stat.st_mode):
                     raise EngineError(f"媒体库目标已存在且不是普通文件：{rel}")
                 if (dst_stat.st_dev, dst_stat.st_ino) != (src_stat.st_dev, src_stat.st_ino):
-                    raise EngineError(f"媒体库目标已存在不同文件，未覆盖：{rel}")
+                    if rel not in owned:
+                        raise EngineError(f"媒体库目标已存在不同文件，未覆盖：{rel}")
+                    temp = f"{target}.raccoon-relink-{uuid.uuid4().hex}"
+                    try:
+                        os.link(source, temp)
+                        verify_written_file(temp, root, identity=(
+                            src_stat.st_dev, src_stat.st_ino))
+                        os.replace(temp, target)
+                    except OSError as exc:
+                        raise EngineError(
+                            f"更新本人已交付文件失败（{type(exc).__name__}）：{rel}") from exc
+                    finally:
+                        if os.path.lexists(temp):
+                            try:
+                                os.unlink(temp)
+                            except OSError:
+                                pass
+                    verify_written_file(target, root, identity=(
+                        src_stat.st_dev, src_stat.st_ino))
+                    continue
                 verify_written_file(target, root, identity=(src_stat.st_dev, src_stat.st_ino))
                 continue
             try:
@@ -1515,8 +3392,15 @@ class ScrapeEngine:
         profile = binding.media_profile
         poster: Optional[str] = None
         cover = meta.get("cover")
+        # For new MetaTube results, prefer the official primary source URL
+        # over the legacy ``cover`` field as the raw download fallback.
+        official_cover = meta.get("metatube_primary_url")
+        if str(meta.get("source") or "") == "metatube" \
+                and isinstance(official_cover, str) and official_cover.strip():
+            cover = official_cover
         features = normalize_features(self.config)
         cover_override = None
+        backdrop_override = None
         # Image post-processing is a MetaTube provider capability; other
         # scrapers keep their own artwork and never produce the warnings for
         # a missing MetaTube identity.
@@ -1526,35 +3410,73 @@ class ScrapeEngine:
         custom_image = bool(metatube_artwork and (
             features["primary_image_ratio"] != -1.0
             or features["default_image_quality"] != 90))
-        if add_badge or custom_image:
+        if metatube_artwork:
             provider, movie_id = _metatube_image_identity(meta)
             if provider and movie_id:
+                client = None
                 try:
-                    options = {
-                        "quality": features["default_image_quality"],
-                    }
-                    if add_badge:
-                        options["badge"] = features["badge_url"]
-                    if features["primary_image_ratio"] != -1.0:
-                        options["ratio"] = features["primary_image_ratio"]
-                    cover_override = self._client_for_config().fetch_primary_image(
-                        provider, movie_id, **options)
+                    client = self._client_for_config()
                 except Exception as exc:
                     self._log(
                         f"{code}：MetaTube 主图获取失败，回退普通封面"
                         f"（{type(exc).__name__}）", "warning")
+                if client is not None and hasattr(client, "fetch_primary_image"):
+                    try:
+                        options = {
+                            "quality": features["default_image_quality"],
+                        }
+                        if add_badge:
+                            options["badge"] = features["badge_url"]
+                        if features["primary_image_ratio"] != -1.0:
+                            options["ratio"] = features["primary_image_ratio"]
+                        primary = self._image_payload(
+                            client.fetch_primary_image(provider, movie_id, **options))
+                        if primary:
+                            cover_override = primary
+                        else:
+                            self._log(
+                                f"{code}：MetaTube 主图返回的不是有效图片，回退普通封面",
+                                "warning")
+                    except Exception as exc:
+                        self._log(
+                            f"{code}：MetaTube 主图获取失败，回退普通封面"
+                            f"（{type(exc).__name__}）", "warning")
+                # A backdrop is a different official endpoint/resource.  Its
+                # failure must not discard a successfully fetched poster.
+                if client is not None and hasattr(client, "fetch_backdrop_image"):
+                    try:
+                        backdrop = self._image_payload(
+                            client.fetch_backdrop_image(
+                                provider, movie_id,
+                                quality=features["default_image_quality"]))
+                        if backdrop:
+                            backdrop_override = backdrop
+                        else:
+                            self._log(
+                                f"{code}：MetaTube 背景图返回的不是有效图片，仅使用海报",
+                                "warning")
+                    except Exception as exc:
+                        self._log(
+                            f"{code}：MetaTube 背景图获取失败，仅使用海报"
+                            f"（{type(exc).__name__}）", "warning")
             else:
                 self._log(f"{code}：缺少 MetaTube 来源标识，跳过主图增强",
                           "warning")
+        # Folder artwork aliases are derived artifacts, not download sidecars.
+        # Remember which ones this run published so stale-delivery cleanup
+        # cannot immediately delete the replacement it just created.
+        artwork_aliases: List[str] = []
         poster = artwork.place_metatube_cover(
             self.requester, plan.lib_dir, stems, root, profile,
             cover_url=cover if isinstance(cover, str) and cover else None,
             previews=meta.get("previews") or [], code=code, name=meta.get("title"),
             source_video=plan.first_source, tool_runner=self.tool_runner,
-            cover_override=cover_override)
+            cover_override=cover_override, backdrop_override=backdrop_override,
+            alias_out=artwork_aliases)
         if poster is None:
             extracted = artwork.extract_frame_poster(
-                plan.first_source, plan.lib_dir, stems, root, profile, tool_runner=self.tool_runner)
+                plan.first_source, plan.lib_dir, stems, root, profile,
+                tool_runner=self.tool_runner, alias_out=artwork_aliases)
             if extracted:
                 poster = "frame"
         thumbs = artwork.actor_thumbs(self.requester, meta, plan.lib_dir, root)
@@ -1565,7 +3487,90 @@ class ScrapeEngine:
             {os.path.join(plan.lib_dir, name): season_episode
              for name, season_episode in plan.episode_map.items()}
             if plan.episode_map else None)
-        artwork.write_metadata_files(
+        stale_owned = owned - set(plan.dest_rels.values())
+        replace_root_aliases = {
+            os.path.abspath(os.path.join(plan.lib_dir, os.path.normpath(rel)))
+            for rel in stale_owned
+            if isinstance(rel, str) and os.path.normpath(rel) in {
+                "poster.jpg", "folder.jpg", "backdrop.jpg"}
+        }
+        written = artwork.write_metadata_files(
             plan.lib_dir, stems, meta, code, thumbs, root=root, profile=profile,
-            episode_map=episode_map)
+            episode_map=episode_map, replace_root_aliases=replace_root_aliases)
+        artwork_aliases.extend(written or ())
+        self._remove_stale_delivery(
+            plan, root, stale_owned, extra_protected=artwork_aliases)
         return poster
+
+    def _remove_stale_delivery(self, plan: DestinationPlan, root: str,
+                               stale_rels: Iterable[str], *,
+                               extra_protected: Iterable[str] = ()) -> None:
+        """Remove only this entry's superseded delivery after a full commit.
+
+        A manifest change (single -> multi version, or the reverse) otherwise
+        leaves an older hard link and its NFO in the same library folder,
+        which Emby/Feiniu present as an extra or duplicate movie.  Never follow
+        links, never leave the work folder, and keep going on individual
+        cleanup failures: the new delivery is already complete.
+        """
+        removed_video = False
+        lib_dir = os.path.normpath(plan.lib_dir)
+        # Companion cleanup is based on the *old* video stem.  When only the
+        # container changes (mp4 -> mkv) that is also the new stem, so guard
+        # every path written by the current plan before removing anything.
+        protected = {os.path.abspath(os.path.join(lib_dir, os.path.normpath(rel)))
+                     for rel in plan.dest_rels.values()}
+        for stem in plan.stems:
+            for suffix in (".nfo", "-poster.jpg", ".jpg", "-fanart.jpg",
+                           "-thumb.jpg", "-thumb.png"):
+                protected.add(os.path.abspath(os.path.join(lib_dir, stem + suffix)))
+        for path in extra_protected:
+            if isinstance(path, str) and path:
+                if os.path.isabs(path):
+                    protected.add(os.path.abspath(path))
+                else:
+                    protected.add(os.path.abspath(os.path.join(lib_dir, path)))
+
+        def unlink_owned(path: str) -> bool:
+            try:
+                validate_path(path, root, include_root=False)
+                if not is_within(path, lib_dir, include_root=False):
+                    return False
+                st = os.lstat(path)
+                if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                    return False
+                os.unlink(path)
+                return True
+            except FileNotFoundError:
+                return False
+            except (OSError, SafetyError) as exc:
+                self._log(f"{os.path.basename(lib_dir)}：旧交付清理失败"
+                          f"（{type(exc).__name__}），已保留原文件", "warning")
+                return False
+
+        for rel in sorted(stale_rels):
+            if not isinstance(rel, str) or not rel:
+                continue
+            normal = os.path.normpath(rel)
+            if (os.path.isabs(normal) or normal in (".", "..")
+                    or normal.startswith(".." + os.sep)):
+                continue
+            target = os.path.join(lib_dir, normal)
+            if os.path.abspath(target) in protected:
+                continue
+            if not unlink_owned(target):
+                continue
+            ext = os.path.splitext(target)[1].lower()
+            if ext in VIDEO_EXTS:
+                removed_video = True
+                stem = target[:-len(ext)]
+                # These are the exact companion names produced by artwork.py.
+                for suffix in (".nfo", "-poster.jpg", ".jpg", "-fanart.jpg",
+                               "-thumb.jpg", "-thumb.png"):
+                    companion = stem + suffix
+                    if os.path.abspath(companion) not in protected:
+                        unlink_owned(companion)
+        if removed_video and not plan.episode_map:
+            # Leaving a series descriptor next to a now-single movie makes
+            # scanners keep interpreting the folder as a TV show.
+            unlink_owned(os.path.join(lib_dir, "tvshow.nfo"))

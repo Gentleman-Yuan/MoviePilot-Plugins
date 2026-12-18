@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Offline unit tests for the standalone MetaTube-only artwork module."""
+import errno
 import io
 import os
 import shutil
@@ -174,6 +175,161 @@ class PlaceMetatubeCoverTest(TempDirCase):
             self.assertEqual(fh.read(), b"keep-existing-poster")
         with open(stem + ".jpg", "rb") as fh:
             self.assertEqual(fh.read(), cover)
+
+    def test_official_primary_refresh_overwrites_jacket_and_fixes_emby_aliases(self):
+        lib_dir = self.make_lib()
+        stems = [os.path.join(lib_dir, "ABF-364"),
+                 os.path.join(lib_dir, "ABF-364-2")]
+        old_poster = jpeg_bytes((600, 700), (10, 10, 10))
+        old_jacket = jpeg_bytes((1200, 700), (40, 40, 40))
+        primary = jpeg_bytes((358, 538), (200, 160, 150))
+        backdrop = jpeg_bytes((960, 540), (20, 30, 50))
+        for stem in stems:
+            with open(stem + "-poster.jpg", "wb") as fh:
+                fh.write(old_poster)
+            with open(stem + ".jpg", "wb") as fh:
+                fh.write(old_jacket)
+        for alias in ("poster.jpg", "folder.jpg", "backdrop.jpg"):
+            with open(os.path.join(lib_dir, alias), "wb") as fh:
+                fh.write(old_jacket)
+        with mock.patch.object(artwork, "fetch_cover") as fetch, \
+                mock.patch.object(artwork, "detect_faces") as faces, \
+                mock.patch.object(artwork, "proportion_poster") as proportion:
+            source = artwork.place_metatube_cover(
+                object(), lib_dir, stems, self.root, "emby",
+                cover_url="https://pics.dmm.co.jp/wrong-wide-jacket.jpg",
+                cover_override=primary, backdrop_override=backdrop,
+                refresh_existing=True)
+        self.assertEqual(source, "primary")
+        fetch.assert_not_called()
+        faces.assert_not_called()
+        proportion.assert_not_called()
+        for stem in stems:
+            with open(stem + "-poster.jpg", "rb") as fh:
+                self.assertEqual(fh.read(), primary)
+            with open(stem + "-fanart.jpg", "rb") as fh:
+                self.assertEqual(fh.read(), backdrop)
+            self.assertFalse(os.path.lexists(stem + ".jpg"))
+        for alias in ("poster.jpg", "folder.jpg"):
+            path = os.path.join(lib_dir, alias)
+            self.assertEqual(os.stat(path).st_ino,
+                             os.stat(stems[0] + "-poster.jpg").st_ino)
+        self.assertEqual(os.stat(os.path.join(lib_dir, "backdrop.jpg")).st_ino,
+                         os.stat(stems[0] + "-fanart.jpg").st_ino)
+
+    def test_refresh_keeps_existing_art_when_only_primary_is_available(self):
+        lib_dir = self.make_lib()
+        stem = os.path.join(lib_dir, "SNOS-334")
+        old = jpeg_bytes((800, 450), (70, 80, 90))
+        with open(stem + "-poster.jpg", "wb") as fh:
+            fh.write(old)
+        with open(stem + ".jpg", "wb") as fh:
+            fh.write(old)
+        primary = jpeg_bytes((360, 540), (190, 180, 160))
+        source = artwork.place_metatube_cover(
+            None, lib_dir, [stem], self.root, "emby", cover_url=None,
+            cover_override=primary, backdrop_override=None,
+            refresh_existing=True)
+        self.assertEqual(source, "primary")
+        with open(stem + "-poster.jpg", "rb") as fh:
+            self.assertEqual(fh.read(), primary)
+        # The old landscape still is not destroyed, but no longer occupies
+        # Emby's same-name Primary slot.
+        with open(stem + "-fanart.jpg", "rb") as fh:
+            self.assertEqual(fh.read(), old)
+        self.assertFalse(os.path.lexists(stem + ".jpg"))
+
+    def test_generated_special_never_anchors_emby_folder_cover_even_when_listed_first(self):
+        lib_dir = self.make_lib("FC2-PPV-4818123")
+        special = os.path.join(lib_dir, "FC2-PPV-4818123 - 特典1")
+        main = os.path.join(lib_dir, "FC2-PPV-4818123 - 版本1")
+        primary = jpeg_bytes((360, 540), (200, 160, 150))
+        backdrop = jpeg_bytes((960, 540), (20, 30, 50))
+        source = artwork.place_metatube_cover(
+            object(), lib_dir, [special, main], self.root, "emby",
+            cover_url="https://example.invalid/cover.jpg",
+            cover_override=primary, backdrop_override=backdrop)
+        self.assertEqual(source, "primary")
+        self.assertEqual(artwork.primary_version_stem([special, main]), main)
+        for stem in (special, main):
+            with open(stem + "-poster.jpg", "rb") as fh:
+                self.assertEqual(fh.read(), primary)
+            with open(stem + "-fanart.jpg", "rb") as fh:
+                self.assertEqual(fh.read(), backdrop)
+            self.assertFalse(os.path.lexists(stem + ".jpg"))
+        for alias in ("poster.jpg", "folder.jpg"):
+            self.assertEqual(os.stat(os.path.join(lib_dir, alias)).st_ino,
+                             os.stat(main + "-poster.jpg").st_ino)
+        self.assertEqual(os.stat(os.path.join(lib_dir, "backdrop.jpg")).st_ino,
+                         os.stat(main + "-fanart.jpg").st_ino)
+
+    def test_existing_special_backdrop_is_replaced_when_main_has_no_jacket(self):
+        lib_dir = self.make_lib("FC2-PPV-4818123")
+        special = os.path.join(lib_dir, "FC2-PPV-4818123 - 特典1")
+        main = os.path.join(lib_dir, "FC2-PPV-4818123 - 版本1")
+        poster = jpeg_bytes((360, 540), (200, 160, 150))
+        fanart = jpeg_bytes((960, 540), (20, 30, 50))
+        for stem in (special, main):
+            Path(stem + "-poster.jpg").write_bytes(poster)
+            Path(stem + "-fanart.jpg").write_bytes(fanart)
+        for alias, source in (("poster.jpg", special + "-poster.jpg"),
+                              ("folder.jpg", special + "-poster.jpg"),
+                              ("backdrop.jpg", special + "-fanart.jpg")):
+            os.link(source, os.path.join(lib_dir, alias))
+        artwork._alias_emby_images(lib_dir, main, self.root, "emby")
+        for alias in ("poster.jpg", "folder.jpg"):
+            self.assertEqual(os.stat(os.path.join(lib_dir, alias)).st_ino,
+                             os.stat(main + "-poster.jpg").st_ino)
+        self.assertEqual(os.stat(os.path.join(lib_dir, "backdrop.jpg")).st_ino,
+                         os.stat(main + "-fanart.jpg").st_ino)
+
+    def test_alias_replace_failure_keeps_old_alias_and_cleans_temp(self):
+        lib_dir = self.make_lib()
+        stem = os.path.join(lib_dir, "ABC-123")
+        with open(stem + "-poster.jpg", "wb") as fh:
+            fh.write(b"new-poster")
+        with open(stem + ".jpg", "wb") as fh:
+            fh.write(b"new-jacket")
+        poster_alias = os.path.join(lib_dir, "poster.jpg")
+        folder_alias = os.path.join(lib_dir, "folder.jpg")
+        for target in (poster_alias, folder_alias):
+            with open(target, "wb") as fh:
+                fh.write(b"old-alias")
+        real_replace = os.replace
+
+        def fail_poster_replace(src, dst, *args, **kwargs):
+            if dst == poster_alias:
+                raise OSError(errno.ENOSPC, "full")
+            return real_replace(src, dst, *args, **kwargs)
+
+        with mock.patch.object(
+                artwork.os, "replace", side_effect=fail_poster_replace):
+            with self.assertRaises(OSError) as caught:
+                artwork._alias_emby_images(lib_dir, stem, self.root, "emby")
+        self.assertEqual(caught.exception.errno, errno.ENOSPC)
+        for target in (poster_alias, folder_alias):
+            with open(target, "rb") as fh:
+                self.assertEqual(fh.read(), b"old-alias")
+        with open(stem + ".jpg", "rb") as fh:
+            self.assertEqual(fh.read(), b"new-jacket")
+        self.assertEqual(
+            [name for name in os.listdir(lib_dir)
+             if name.startswith(".raccoon-link-")], [])
+
+    def test_refresh_refuses_non_regular_poster_target(self):
+        lib_dir = self.make_lib()
+        stem = os.path.join(lib_dir, "ABF-364")
+        outside = os.path.join(self.root, "keep-me")
+        with open(outside, "wb") as fh:
+            fh.write(b"untouched")
+        os.symlink(outside, stem + "-poster.jpg")
+        primary = jpeg_bytes((358, 538), (200, 160, 150))
+        with self.assertRaises(artwork.SafetyError):
+            artwork.place_metatube_cover(
+                None, lib_dir, [stem], self.root, "emby", cover_url=None,
+                cover_override=primary, refresh_existing=True)
+        with open(outside, "rb") as fh:
+            self.assertEqual(fh.read(), b"untouched")
 
     def test_download_failure_returns_none_without_writing(self):
         lib_dir = self.make_lib()
@@ -501,7 +657,7 @@ class ActorThumbsTest(TempDirCase):
     def test_reuses_valid_pool_avatar_without_fetching(self):
         pooled = os.path.join(self.pool, "甲.jpg")
         with open(pooled, "wb") as fh:
-            fh.write(b"\xff\xd8\xff\xe0" + b"0" * 16)
+            fh.write(jpeg_bytes((4, 4)))
         meta = {"actors": ["甲"], "actor_avatars": {"甲": "https://pics.dmm.co.jp/a.jpg"}}
         with mock.patch.object(artwork, "fetch_cover") as fetch:
             thumbs = artwork.actor_thumbs(None, meta, self.lib_dir, self.root)
@@ -509,7 +665,7 @@ class ActorThumbsTest(TempDirCase):
         fetch.assert_not_called()
 
     def test_downloads_avatar_into_sanitized_pool_path(self):
-        data = b"\xff\xd8\xff\xe0" + b"1" * 16
+        data = jpeg_bytes((4, 4))
         requested = []
         requester = object()
 
@@ -550,13 +706,33 @@ class ActorThumbsTest(TempDirCase):
         target = os.path.join(self.pool, "己.jpg")
         with open(target, "wb") as fh:
             fh.write(b"not-an-image")
-        data = b"\x89PNG\r\n\x1a\n" + b"2" * 16
+        data = jpeg_bytes((4, 4))
         meta = {"actors": ["己"], "actor_avatars": {"己": "https://avking.xyz/a.png"}}
         with mock.patch.object(artwork, "fetch_cover", return_value=data):
             thumbs = artwork.actor_thumbs(None, meta, self.lib_dir, self.root)
         self.assertEqual(thumbs, {"己": target})
         with open(target, "rb") as fh:
             self.assertEqual(fh.read(), data)
+
+    def test_corrupt_pool_avatar_is_discarded_and_downloaded_again(self):
+        target = os.path.join(self.pool, "庚.jpg")
+        with open(target, "wb") as fh:
+            fh.write(b"\xff\xd8\xff\xe0" + b"\0" * 32)
+        data = jpeg_bytes((4, 4))
+        meta = {"actors": ["庚"], "actor_avatars": {"庚": "https://avking.xyz/a.jpg"}}
+        with mock.patch.object(artwork, "fetch_cover", return_value=data) as fetch:
+            thumbs = artwork.actor_thumbs(object(), meta, self.lib_dir, self.root)
+        self.assertEqual(thumbs, {"庚": target})
+        fetch.assert_called_once()
+        self.assertEqual(open(target, "rb").read(), data)
+
+    def test_truncated_avatar_download_is_not_written_or_returned(self):
+        corrupt = b"\xff\xd8\xff\xe0" + b"\0" * 32
+        meta = {"actors": ["辛"], "actor_avatars": {"辛": "https://avking.xyz/a.jpg"}}
+        with mock.patch.object(artwork, "fetch_cover", return_value=corrupt):
+            thumbs = artwork.actor_thumbs(object(), meta, self.lib_dir, self.root)
+        self.assertEqual(thumbs, {})
+        self.assertFalse(os.path.exists(os.path.join(self.pool, "辛.jpg")))
 
 
 class MetadataFilesTest(TempDirCase):
@@ -623,8 +799,10 @@ class MetadataFilesTest(TempDirCase):
         legacy = os.path.join(lib_dir, "movie.nfo")
         with open(legacy, "wb") as fh:
             fh.write(b"old-legacy")
-        portrait = os.path.join(lib_dir, "ABC-123-poster.jpg")
-        jacket = os.path.join(lib_dir, "ABC-123.jpg")
+        # Feiniu writes artwork beside each actual episode stem, not beside
+        # the bare folder name.
+        portrait = stem1 + "-poster.jpg"
+        jacket = stem1 + ".jpg"
         with open(portrait, "wb") as fh:
             fh.write(b"portrait")
         with open(jacket, "wb") as fh:
@@ -660,6 +838,85 @@ class MetadataFilesTest(TempDirCase):
         self.assertEqual(os.stat(backdrop).st_ino, os.stat(jacket).st_ino)
         self.assertIn(folder_alias, written)
         self.assertIn(backdrop, written)
+
+    def test_tv_feiniu_aliases_use_main_episode_stem_not_special(self):
+        lib_dir = self.make_lib("FC2-PPV-4818123")
+        special = os.path.join(lib_dir, "FC2-PPV-4818123 S00E01")
+        main = os.path.join(lib_dir, "FC2-PPV-4818123 S01E01")
+        for stem, payload in ((special, b"special-art"), (main, b"main-art")):
+            with open(stem + "-poster.jpg", "wb") as fh:
+                fh.write(payload + b"-poster")
+            with open(stem + ".jpg", "wb") as fh:
+                fh.write(payload + b"-backdrop")
+        written = artwork.write_metadata_files(
+            lib_dir, [special, main], self.META, "FC2-PPV-4818123", None,
+            root=self.root, profile="feiniu",
+            episode_map={special: (0, 1), main: (1, 1)})
+        for alias in ("poster.jpg", "folder.jpg"):
+            target = os.path.join(lib_dir, alias)
+            self.assertIn(target, written)
+            self.assertTrue(os.path.samefile(target, main + "-poster.jpg"))
+            self.assertFalse(os.path.samefile(target, special + "-poster.jpg"))
+        backdrop = os.path.join(lib_dir, "backdrop.jpg")
+        self.assertIn(backdrop, written)
+        self.assertTrue(os.path.samefile(backdrop, main + ".jpg"))
+        self.assertFalse(os.path.samefile(backdrop, special + ".jpg"))
+
+    def test_movie_extra_nfo_link_failure_keeps_old_target_and_cleans_temp(self):
+        lib_dir = self.make_lib()
+        stem1 = os.path.join(lib_dir, "ABC-123")
+        stem2 = os.path.join(lib_dir, "ABC-123-2")
+        legacy = os.path.join(lib_dir, "movie.nfo")
+        for target, payload in ((stem1 + ".nfo", b"old-first"),
+                                (stem2 + ".nfo", b"old-second"),
+                                (legacy, b"old-legacy")):
+            with open(target, "wb") as fh:
+                fh.write(payload)
+        with mock.patch.object(
+                artwork.os, "link", side_effect=OSError(errno.ENOSPC, "full")):
+            with self.assertRaises(OSError) as caught:
+                artwork.write_movie_nfos(
+                    lib_dir, [stem1, stem2], "<movie>new</movie>",
+                    self.root, profile="emby")
+        self.assertEqual(caught.exception.errno, errno.ENOSPC)
+        with open(stem2 + ".nfo", "rb") as fh:
+            self.assertEqual(fh.read(), b"old-second")
+        with open(legacy, "rb") as fh:
+            self.assertEqual(fh.read(), b"old-legacy")
+        self.assertEqual(
+            [name for name in os.listdir(lib_dir)
+             if name.startswith(".raccoon-link-")], [])
+
+    def test_movie_legacy_nfo_replace_failure_keeps_old_target_and_cleans_temp(self):
+        lib_dir = self.make_lib()
+        stem1 = os.path.join(lib_dir, "ABC-123")
+        stem2 = os.path.join(lib_dir, "ABC-123-2")
+        legacy = os.path.join(lib_dir, "movie.nfo")
+        for target, payload in ((stem1 + ".nfo", b"old-first"),
+                                (stem2 + ".nfo", b"old-second"),
+                                (legacy, b"old-legacy")):
+            with open(target, "wb") as fh:
+                fh.write(payload)
+        real_replace = os.replace
+
+        def fail_legacy_replace(src, dst, *args, **kwargs):
+            if dst == legacy:
+                raise OSError(errno.ENOSPC, "full")
+            return real_replace(src, dst, *args, **kwargs)
+
+        with mock.patch.object(
+                artwork.os, "replace", side_effect=fail_legacy_replace):
+            with self.assertRaises(OSError) as caught:
+                artwork.write_movie_nfos(
+                    lib_dir, [stem1, stem2], "<movie>new</movie>",
+                    self.root, profile="emby")
+        self.assertEqual(caught.exception.errno, errno.ENOSPC)
+        self.assertTrue(os.path.samefile(stem1 + ".nfo", stem2 + ".nfo"))
+        with open(legacy, "rb") as fh:
+            self.assertEqual(fh.read(), b"old-legacy")
+        self.assertEqual(
+            [name for name in os.listdir(lib_dir)
+             if name.startswith(".raccoon-link-")], [])
 
     def test_write_outside_root_fails_closed(self):
         other = os.path.realpath(tempfile.mkdtemp(prefix="artwork-other-"))

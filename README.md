@@ -18,7 +18,7 @@ https://github.com/amufeng/MoviePilot-Plugins
 
 | 图标 | 插件 | 版本 | 说明 |
 | --- | --- | --- | --- |
-| <img src="icons/raccoonadult.png" width="48" alt="浣熊成人刮削"> | [浣熊成人刮削](plugins.v3/raccoonadult/README.md) | v0.3.1 | JavDB / MetaTube / ThePornDB 多源可开关、自动回退刮削；JavDB、ThePornDB 凭据与 MetaTube 原版配置改为独立中文弹窗；多目录硬链接入库，支持飞牛、Emby；左侧栏「浣熊刮削」提供搜索、筛选、分页、重新匹配与删除 |
+| <img src="icons/raccoonadult.png" width="48" alt="浣熊成人刮削增强版"> | [浣熊成人刮削增强版](plugins.v3/raccoonadult/README.md) | v0.3.17 | 多源刮削：启用 MetaTube 时优先、JavDB / ThePornDB 备用；未配置凭据的备用源不能启用且启用开关会回滚关闭，JavDB 登录令牌由系统自动获取并保存；设置保存失败保留草稿、成功才关闭，清空凭据重输不会静默停用；失败条目可定向或批量重试，运行中不重置退避；封面刷新即时更新、瞬时失败自动重试；支持 Emby 多版本、旧分集无损升级（含已删记录留下的孤儿旧目录）、多源历史去重；所有来源统一清洗并翻译简介，普通巡检自动补全并回写 NFO |
 
 ## 仓库结构
 

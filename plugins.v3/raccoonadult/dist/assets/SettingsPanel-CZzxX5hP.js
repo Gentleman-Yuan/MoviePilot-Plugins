@@ -1,6 +1,307 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
 import { _ as _export_sfc } from './_plugin-vue_export-helper-pcqpp-6-.js';
 
+// Client-side mirror of the pure normalization in engine.py / bindings.py /
+// metatube_features.py.  The settings dialog uses it to compare what it sent
+// with what the backend read back, without treating harmless server-side
+// canonicalization as a failed save.
+
+const DEFAULT_FEATURES = Object.freeze({
+  enable_collections: false,
+  enable_directors: true,
+  enable_ratings: true,
+  enable_trailers: false,
+  enable_real_actor_names: false,
+  enable_badges: false,
+  badge_url: 'zimu.png',
+  primary_image_ratio: -1,
+  default_image_quality: 90,
+  enable_movie_provider_filter: false,
+  movie_provider_filter: '',
+  enable_template: false,
+  name_template: '{number} {title}',
+  tagline_template: '配信開始日 {date}',
+  translation_mode: 'disabled',
+  translation_engine: 'baidu',
+  translation_baidu_app_id: '',
+  translation_baidu_app_key: '',
+  translation_google_api_key: '',
+  translation_google_api_url: '',
+  translation_deepl_api_key: '',
+  translation_deepl_api_url: '',
+  translation_openai_api_key: '',
+  translation_openai_api_url: '',
+  translation_openai_model: '',
+  enable_title_substitution: false,
+  title_substitution_table: '',
+  enable_actor_substitution: false,
+  actor_substitution_table: '',
+  enable_genre_substitution: false,
+  genre_substitution_table: '',
+});
+
+const FEATURE_SWITCH_KEYS = Object.freeze([
+  'enable_collections', 'enable_directors', 'enable_ratings', 'enable_trailers',
+  'enable_real_actor_names', 'enable_badges', 'enable_movie_provider_filter',
+  'enable_template', 'enable_title_substitution', 'enable_actor_substitution',
+  'enable_genre_substitution',
+]);
+
+const FEATURE_TEXT_KEYS = Object.freeze([
+  'movie_provider_filter', 'translation_baidu_app_id', 'translation_baidu_app_key',
+  'translation_google_api_key', 'translation_google_api_url',
+  'translation_deepl_api_key', 'translation_deepl_api_url',
+  'translation_openai_api_key', 'translation_openai_api_url',
+  'translation_openai_model', 'title_substitution_table',
+  'actor_substitution_table', 'genre_substitution_table',
+]);
+
+const FEATURE_TEXT_LIMITS = Object.freeze({
+  translation_openai_model: 200,
+  title_substitution_table: 20000,
+  actor_substitution_table: 20000,
+  genre_substitution_table: 20000,
+});
+
+const TRANSLATION_MODES = new Set(['disabled', 'title', 'summary', 'both']);
+const TRANSLATION_ENGINES = new Set(['googlefree', 'google', 'baidu', 'deepl', 'openai']);
+
+function hasOwn(object, key) {
+  return Object.prototype.hasOwnProperty.call(object, key)
+}
+
+function trimmedText(value) {
+  return value === null || value === undefined ? '' : String(value).trim()
+}
+
+// metatube_features._text(): drop NULs, trim, then truncate by Unicode code
+// points (not UTF-16 code units).
+function cleanFeatureText(value, limit = 4096) {
+  if (value === null || value === undefined) return ''
+  let text = typeof value === 'string' ? value : String(value);
+  text = text.replace(/\u0000/g, '').trim();
+  const chars = Array.from(text);
+  return chars.length > limit ? chars.slice(0, limit).join('') : text
+}
+
+function backendFlag(value, fallback = false) {
+  if (value === undefined) return fallback
+  if (typeof value === 'string') {
+    return ['1', 'true', 'yes', 'on', 'enabled'].includes(value.trim().toLowerCase())
+  }
+  return Boolean(value)
+}
+
+function bindingFlag(value, fallback = true) {
+  if (typeof value === 'boolean') return value
+  if (typeof value === 'number') return Boolean(value)
+  if (typeof value === 'string') {
+    const text = value.trim().toLowerCase();
+    if (['1', 'true', 'yes', 'on', 'enabled'].includes(text)) return true
+    if (['0', 'false', 'no', 'off', 'disabled', ''].includes(text)) return false
+  }
+  return fallback
+}
+
+function normalizeProfile(value) {
+  const text = String(value || '').trim().toLowerCase();
+  return text === 'emby' ? 'emby' : 'feiniu'
+}
+
+function integerOrDefault(value, fallback) {
+  if (value === null || value === undefined || value === '') return fallback
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.trunc(number) : fallback
+}
+
+function clamp(value, min, max) {
+  return Math.min(max, Math.max(min, value))
+}
+
+// Python's str.casefold() expands a handful of characters that toLowerCase()
+// leaves alone.  Provider de-duplication uses casefold() on the backend.
+const CASEFOLD_EXTRA = Object.freeze({
+  'ß': 'ss', 'ſ': 's', 'ς': 'σ', 'µ': 'μ',
+  'ϐ': 'β', 'ϑ': 'θ', 'ϕ': 'φ', 'ϖ': 'π', 'ϰ': 'κ', 'ϱ': 'ρ', 'ϵ': 'ε',
+  'և': 'եւ', 'ŉ': 'ʼn', 'ǰ': 'ǰ', 'ͅ': 'ι', 'ΐ': 'ΐ', 'ΰ': 'ΰ',
+  'ﬀ': 'ff', 'ﬁ': 'fi', 'ﬂ': 'fl', 'ﬃ': 'ffi', 'ﬄ': 'ffl', 'ﬅ': 'st', 'ﬆ': 'st',
+});
+
+function casefoldKey(text) {
+  return Array.from(text.toLowerCase()).map(ch => CASEFOLD_EXTRA[ch] || ch).join('')
+}
+
+function normalizeProviderList(value) {
+  const seen = new Set();
+  const result = [];
+  for (const part of cleanFeatureText(value, 4096).split(',')) {
+    const name = part.trim();
+    if (!name) continue
+    if (Array.from(name).length > 128) continue
+    const key = casefoldKey(name);
+    if (seen.has(key)) continue
+    seen.add(key);
+    result.push(name);
+  }
+  return result
+}
+
+function canonicalMetaTubeUrl(raw) {
+  if (typeof raw !== 'string') return ''
+  const text = raw.trim();
+  if (!text || Array.from(text).length > 2048 || /[\\?#]/.test(text)
+    || Array.from(text).some(ch => ch.codePointAt(0) <= 32 || ch.codePointAt(0) === 127)) return ''
+  const parts = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/]*)(\/.*)?$/.exec(text);
+  if (!parts) return ''
+  const scheme = parts[1].toLowerCase();
+  if (scheme !== 'http' && scheme !== 'https') return ''
+  const authority = parts[2];
+  const path = parts[3] || '';
+  if (!authority || authority.includes('@') || authority.includes('%')) return ''
+  let host = '';
+  let port = '';
+  let hostText = '';
+  if (authority.startsWith('[')) {
+    const ipv6 = /^\[([^\]]+)\](?::([0-9]+))?$/.exec(authority);
+    if (!ipv6) return ''
+    host = ipv6[1].toLowerCase();
+    port = ipv6[2] || '';
+    if (!host.includes(':') || host.includes('%')) return ''
+    try {
+      // URL is used only as an IPv6 syntax validator; the backend keeps the
+      // address spelling from the request instead of compressing it.
+      new URL(`http://[${host}]/`);
+    } catch (_) {
+      return ''
+    }
+    hostText = `[${host}]`;
+  } else {
+    if (authority.includes('[') || authority.includes(']')) return ''
+    const hostPort = /^([^:]+)(?::([0-9]+))?$/.exec(authority);
+    if (!hostPort) return ''
+    host = hostPort[1].toLowerCase();
+    port = hostPort[2] || '';
+    if (host.length > 253 || host.split('.').some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return ''
+    hostText = host;
+  }
+  if (port) {
+    const portNumber = Number(port);
+    if (!Number.isInteger(portNumber) || portNumber < 0 || portNumber > 65535 || String(portNumber) !== port) return ''
+  }
+  const netloc = hostText + (port ? `:${port}` : '');
+  if (authority.toLowerCase() !== netloc) return ''
+  if (path.replace(/\/+$/, '') !== '' && path.replace(/\/+$/, '') !== '/v1') return ''
+  return `${scheme}://${netloc}`
+}
+
+function metaTubeUrlProblem(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return '请填写 MetaTube 服务地址，例如 http://192.168.5.120:18080。'
+  }
+  if (canonicalMetaTubeUrl(raw)) return ''
+  return 'MetaTube 地址无效：只填写服务根地址（http/https，可带 /v1），不要包含账号、查询参数或其他路径。'
+}
+
+function canonicalBindings(rows) {
+  if (!Array.isArray(rows)) return []
+  return rows
+    .filter(row => row && typeof row === 'object' && !Array.isArray(row))
+    .map(row => {
+      const id = typeof row.id === 'string' ? row.id.trim() : '';
+      const name = typeof row.name === 'string' ? row.name.trim() : '';
+      const download = typeof (row.download_root || row.download_path) === 'string'
+        ? (row.download_root || row.download_path).trim() : '';
+      const library = typeof (row.library_root || row.library_path) === 'string'
+        ? (row.library_root || row.library_path).trim() : '';
+      const stripped = download.replace(/[\/\\]+$/, '');
+      const base = stripped.slice(stripped.lastIndexOf('/') + 1);
+      return {
+        id,
+        name: name || base || id || '',
+        download_root: download,
+        library_root: library,
+        media_profile: normalizeProfile(row.media_profile),
+        enabled: bindingFlag(row.enabled, true),
+      }
+    })
+}
+
+function canonicalRatio(value) {
+  if (value === null || value === undefined || value === '') return -1
+  const number = Number(value);
+  return Number.isFinite(number) && number !== 0 ? number : -1
+}
+
+function canonicalQuality(value) {
+  let quality = 90;
+  if (value !== null && value !== undefined && value !== '') {
+    const number = Number(value);
+    if (Number.isFinite(number)) quality = Math.trunc(number);
+  }
+  return clamp(quality, 0, 100)
+}
+
+function canonicalFeatures(cfg) {
+  const out = {};
+  for (const key of FEATURE_SWITCH_KEYS) out[key] = backendFlag(cfg[key], DEFAULT_FEATURES[key]);
+  out.badge_url = cleanFeatureText(cfg.badge_url, 2048) || DEFAULT_FEATURES.badge_url;
+  out.primary_image_ratio = canonicalRatio(cfg.primary_image_ratio);
+  out.default_image_quality = canonicalQuality(cfg.default_image_quality);
+  out.movie_provider_filter = normalizeProviderList(cfg.movie_provider_filter).join(',');
+  out.name_template = cleanFeatureText(cfg.name_template, 300) || DEFAULT_FEATURES.name_template;
+  out.tagline_template = cleanFeatureText(cfg.tagline_template, 300) || DEFAULT_FEATURES.tagline_template;
+  const mode = cleanFeatureText(cfg.translation_mode, 32).toLowerCase();
+  out.translation_mode = TRANSLATION_MODES.has(mode) ? mode : 'disabled';
+  const engine = cleanFeatureText(cfg.translation_engine, 64).toLowerCase()
+    .replaceAll('-', '').replaceAll('_', '').replaceAll(' ', '');
+  out.translation_engine = TRANSLATION_ENGINES.has(engine) ? engine : 'baidu';
+  for (const key of FEATURE_TEXT_KEYS) {
+    if (key === 'movie_provider_filter') continue
+    out[key] = cleanFeatureText(cfg[key], FEATURE_TEXT_LIMITS[key] || 4096);
+  }
+  return out
+}
+
+function canonicalizeSettings(input) {
+  const cfg = input && typeof input === 'object' ? input : {};
+  const rawUrl = trimmedText(cfg.metatube_url);
+  const canonicalUrl = canonicalMetaTubeUrl(rawUrl);
+  const javdbUsername = trimmedText(cfg.javdb_username);
+  const javdbPassword = cfg.javdb_password ? String(cfg.javdb_password) : '';
+  const javdbToken = trimmedText(cfg.javdb_token);
+  const tpdbToken = trimmedText(cfg.tpdb_token);
+  const javdbReady = Boolean(javdbToken || (javdbUsername && javdbPassword));
+  const tpdbReady = Boolean(tpdbToken);
+  const javdbRequested = hasOwn(cfg, 'javdb_enabled') ? backendFlag(cfg.javdb_enabled) : javdbReady;
+  const tpdbRequested = hasOwn(cfg, 'tpdb_enabled') ? backendFlag(cfg.tpdb_enabled) : tpdbReady;
+  const interval = clamp(integerOrDefault(cfg.scan_interval, 5), 3, 3600);
+  const limit = clamp(integerOrDefault(cfg.run_limit, 5), 1, 50);
+  return {
+    enabled: Boolean(cfg.enabled),
+    metatube_enabled: backendFlag(cfg.metatube_enabled, true),
+    // init_plugin keeps an invalid URL visible for correction; a valid URL is
+    // read back in normalize_base_url() form (lower-case host, explicit port
+    // preserved, /v1 suffix removed).
+    metatube_url: canonicalUrl || rawUrl,
+    metatube_token: trimmedText(cfg.metatube_token),
+    javdb_enabled: javdbRequested && javdbReady,
+    javdb_username: javdbUsername,
+    javdb_password: javdbPassword,
+    javdb_token: javdbToken,
+    tpdb_enabled: tpdbRequested && tpdbReady,
+    tpdb_token: tpdbToken,
+    bindings: canonicalBindings(cfg.bindings),
+    scan_interval: interval,
+    run_limit: limit,
+    media_profile: normalizeProfile(cfg.media_profile),
+    ...canonicalFeatures(cfg),
+  }
+}
+
+function canonicalSignature(input) {
+  return JSON.stringify(canonicalizeSettings(input))
+}
+
 const {resolveComponent:_resolveComponent,openBlock:_openBlock,createBlock:_createBlock,createCommentVNode:_createCommentVNode,createVNode:_createVNode,withCtx:_withCtx,createElementVNode:_createElementVNode,toDisplayString:_toDisplayString,createTextVNode:_createTextVNode,renderList:_renderList,Fragment:_Fragment,createElementBlock:_createElementBlock,normalizeClass:_normalizeClass} = await importShared('vue');
 
 
@@ -90,9 +391,13 @@ const _hoisted_68 = { class: "ra-dialog-title" };
 const _hoisted_69 = { class: "ra-stack-field ra-stack-field-tight" };
 const _hoisted_70 = { class: "ra-dialog-section" };
 const _hoisted_71 = { class: "ra-dialog-title" };
+const _hoisted_72 = {
+  key: 0,
+  class: "ps-5"
+};
+const _hoisted_73 = { key: 1 };
 
 const {computed,nextTick,onMounted,reactive,ref} = await importShared('vue');
-
 // Vuetify 控件由宿主全局注册（MoviePilot-Frontend createVuetify components），
 // 模板直接使用 <v-*> 标签，不再在插件内打包第二份 Vuetify（开发指南 8.2/8.3）。
 
@@ -115,53 +420,6 @@ const emit = __emit;
 
 const base = computed(() => `plugin/${props.pluginId || 'RaccoonAdult'}`);
 const version = ref('0.3.0');
-const featureDefaults = {
-  enable_collections: false,
-  enable_directors: true,
-  enable_ratings: true,
-  enable_trailers: false,
-  enable_real_actor_names: false,
-  enable_badges: false,
-  badge_url: 'zimu.png',
-  primary_image_ratio: -1,
-  default_image_quality: 90,
-  enable_movie_provider_filter: false,
-  movie_provider_filter: '',
-  enable_template: false,
-  name_template: '{number} {title}',
-  tagline_template: '配信開始日 {date}',
-  translation_mode: 'disabled',
-  translation_engine: 'baidu',
-  translation_baidu_app_id: '',
-  translation_baidu_app_key: '',
-  translation_google_api_key: '',
-  translation_google_api_url: '',
-  translation_deepl_api_key: '',
-  translation_deepl_api_url: '',
-  translation_openai_api_key: '',
-  translation_openai_api_url: '',
-  translation_openai_model: '',
-  enable_title_substitution: false,
-  title_substitution_table: '',
-  enable_actor_substitution: false,
-  actor_substitution_table: '',
-  enable_genre_substitution: false,
-  genre_substitution_table: '',
-};
-const featureSwitchKeys = [
-  'enable_collections', 'enable_directors', 'enable_ratings', 'enable_trailers',
-  'enable_real_actor_names', 'enable_badges', 'enable_movie_provider_filter',
-  'enable_template', 'enable_title_substitution', 'enable_actor_substitution',
-  'enable_genre_substitution',
-];
-const featureTextKeys = [
-  'movie_provider_filter', 'translation_baidu_app_id', 'translation_baidu_app_key',
-  'translation_google_api_key', 'translation_google_api_url',
-  'translation_deepl_api_key', 'translation_deepl_api_url',
-  'translation_openai_api_key', 'translation_openai_api_url',
-  'translation_openai_model', 'title_substitution_table',
-  'actor_substitution_table', 'genre_substitution_table',
-];
 const form = reactive({
   enabled: false,
   metatube_enabled: true,
@@ -177,7 +435,7 @@ const form = reactive({
   limit: 5,
   bindings: [],
   media_profile: 'feiniu',
-  ...featureDefaults,
+  ...DEFAULT_FEATURES,
 });
 const directories = ref([]);
 const pick = ref('');
@@ -189,6 +447,7 @@ const javdbDialog = ref(false);
 const tpdbDialog = ref(false);
 const notice = ref('');
 const failures = ref([]);
+const errorDialog = reactive({ show: false, title: '', lines: [] });
 const checkResult = ref(null);
 const loadedSnapshot = ref('');
 const panelEl = ref(null);
@@ -249,17 +508,17 @@ function apply(value) {
   form.limit = asInt(c.run_limit ?? 5, 5);
   form.media_profile = c.media_profile === 'emby' ? 'emby' : 'feiniu';
   form.bindings = rowsFrom(c.bindings);
-  for (const key of featureSwitchKeys) {
-    form[key] = c[key] === undefined ? featureDefaults[key] : Boolean(c[key]);
+  for (const key of FEATURE_SWITCH_KEYS) {
+    form[key] = c[key] === undefined ? DEFAULT_FEATURES[key] : Boolean(c[key]);
   }
-  for (const key of featureTextKeys) form[key] = c[key] ?? featureDefaults[key];
-  form.badge_url = c.badge_url || featureDefaults.badge_url;
-  form.name_template = c.name_template || featureDefaults.name_template;
-  form.tagline_template = c.tagline_template || featureDefaults.tagline_template;
-  form.translation_mode = c.translation_mode || featureDefaults.translation_mode;
-  form.translation_engine = c.translation_engine || featureDefaults.translation_engine;
-  form.primary_image_ratio = asNumber(c.primary_image_ratio, featureDefaults.primary_image_ratio);
-  form.default_image_quality = asInt(c.default_image_quality, featureDefaults.default_image_quality);
+  for (const key of FEATURE_TEXT_KEYS) form[key] = c[key] ?? DEFAULT_FEATURES[key];
+  form.badge_url = c.badge_url || DEFAULT_FEATURES.badge_url;
+  form.name_template = c.name_template || DEFAULT_FEATURES.name_template;
+  form.tagline_template = c.tagline_template || DEFAULT_FEATURES.tagline_template;
+  form.translation_mode = c.translation_mode || DEFAULT_FEATURES.translation_mode;
+  form.translation_engine = c.translation_engine || DEFAULT_FEATURES.translation_engine;
+  form.primary_image_ratio = asNumber(c.primary_image_ratio, DEFAULT_FEATURES.primary_image_ratio);
+  form.default_image_quality = asInt(c.default_image_quality, DEFAULT_FEATURES.default_image_quality);
   directories.value = Array.isArray(c.directories) ? c.directories : [];
   if (c.version) version.value = String(c.version);
   loadedSnapshot.value = signature();
@@ -293,15 +552,16 @@ function collectModel() {
     primary_image_ratio: Number(form.primary_image_ratio),
     default_image_quality: Number(form.default_image_quality),
   };
-  for (const key of featureSwitchKeys) model[key] = Boolean(form[key]);
-  for (const key of featureTextKeys) model[key] = (form[key] || '').trim();
+  for (const key of FEATURE_SWITCH_KEYS) model[key] = Boolean(form[key]);
+  for (const key of FEATURE_TEXT_KEYS) model[key] = (form[key] || '').trim();
   return model
 }
 function signature() {
-  return JSON.stringify(collectModel())
+  return canonicalSignature(collectModel())
 }
 const dirty = computed(() => loadedSnapshot.value !== '' && signature() !== loadedSnapshot.value);
-const enabledBindings = computed(() => form.bindings.filter(row => row.enabled && row.name.trim() && row.download_root.trim() && row.library_root.trim()).length);
+// 名称可以留空：后端会按下载目录名自动推导，与手填一样用于界面显示。
+const enabledBindings = computed(() => form.bindings.filter(row => row.enabled && row.download_root.trim() && row.library_root.trim()).length);
 const intervalText = computed(() => {
   const n = Number(form.interval);
   if (!Number.isInteger(n) || n < 3 || n > 3600) return `${form.interval || '—'} 秒`
@@ -315,20 +575,20 @@ const activeFeatureCount = computed(() => {
   return count
 });
 const sourceLabels = computed(() => [
-  form.javdb_enabled ? 'JavDB' : '',
   form.metatube_enabled ? 'MetaTube' : '',
+  form.javdb_enabled ? 'JavDB' : '',
   form.tpdb_enabled ? 'ThePornDB' : '',
 ].filter(Boolean));
 const javdbCredentialCount = computed(() => [
   form.javdb_username, form.javdb_password, form.javdb_token,
 ].filter(value => String(value || '').trim()).length);
 const javdbSummary = computed(() => {
-  if (String(form.javdb_token || '').trim()) return '登录令牌已填写'
+  if (String(form.javdb_token || '').trim()) return '登录令牌已自动生成'
   const hasUser = Boolean(String(form.javdb_username || '').trim());
   const hasPassword = Boolean(String(form.javdb_password || '').trim());
-  if (hasUser && hasPassword) return '账号和密码已填写'
+  if (hasUser && hasPassword) return '账号和密码已填写 · 登录后自动生成令牌'
   if (hasUser || hasPassword) return '账号或密码未填完整'
-  return '尚未填写登录凭据'
+  return '尚未填写账号和密码'
 });
 const tpdbSummary = computed(() => String(form.tpdb_token || '').trim()
   ? '访问令牌已填写' : '尚未填写访问令牌');
@@ -360,6 +620,74 @@ function clearFeedback() {
   failures.value = [];
   checkResult.value = null;
 }
+function showFailure(title, lines) {
+  errorDialog.title = title;
+  errorDialog.lines = (Array.isArray(lines) ? lines : [lines]).filter(Boolean);
+  errorDialog.show = true;
+}
+function sourceReady(name, model = collectModel()) {
+  if (name === 'metatube') return Boolean(model.metatube_enabled && model.metatube_url && !urlProblem(model.metatube_url))
+  if (name === 'javdb') return Boolean(model.javdb_token || (model.javdb_username && model.javdb_password))
+  if (name === 'tpdb') return Boolean(model.tpdb_token)
+  return false
+}
+function sourceEnableProblem(name, model = collectModel()) {
+  if (name === 'javdb' && !sourceReady('javdb', model)) {
+    return '请先在“配置 JavDB”中填写账号和密码。登录令牌由系统自动生成，不需要手动填写。'
+  }
+  if (name === 'tpdb' && !sourceReady('tpdb', model)) {
+    return '请先在“配置 ThePornDB”中填写访问令牌。'
+  }
+  if (name === 'metatube' && model.metatube_enabled) {
+    if (!model.metatube_url) return '已启用 MetaTube，请先在“配置 MetaTube 功能”中填写服务地址。'
+    const problem = urlProblem(model.metatube_url);
+    if (problem) return 'MetaTube：' + problem
+  }
+  return ''
+}
+function setPluginEnabled(next) {
+  if (next) {
+    const model = collectModel();
+    const names = ['metatube', 'javdb', 'tpdb'].filter(name => model[`${name}_enabled`]);
+    if (!names.length) {
+      showFailure('无法启用插件', ['请先启用并配置至少一个刮削源（MetaTube、JavDB 或 ThePornDB）。']);
+      resetRejectedSwitch('enabled');
+      return
+    }
+    if (!names.some(name => sourceReady(name, model))) {
+      const reasons = names.map(name => sourceEnableProblem(name, model)).filter(Boolean);
+      showFailure('无法启用插件', reasons.length ? reasons : ['请先填写所选刮削源的凭据或服务地址。']);
+      resetRejectedSwitch('enabled');
+      return
+    }
+  }
+  form.enabled = Boolean(next);
+  onEdit();
+}
+function resetRejectedSwitch(key) {
+  // A controlled v-switch can keep its optimistic internal state when the
+  // parent rejects an enable without changing the prop. Pass through the
+  // requested state for one render, then restore the authoritative false.
+  form[key] = true;
+  nextTick(() => {
+    form[key] = false;
+    onEdit();
+  });
+}
+function setSourceEnabled(name, next) {
+  if (next) {
+    const reason = sourceEnableProblem(name);
+    if (reason) {
+      showFailure(`无法启用 ${name === 'javdb' ? 'JavDB' : 'ThePornDB'}`, [reason]);
+      resetRejectedSwitch(`${name}_enabled`);
+      return
+    }
+  }
+  form[`${name}_enabled`] = Boolean(next);
+  onEdit();
+}
+// 凭据输入过程中不改变启用开关。用户全选删除旧值准备重输时，开关必须
+// 保持开启；真正未填完整时由保存校验明确提示，而不是静默停用该源。
 function onEdit() {
   clearFeedback();
 }
@@ -373,19 +701,7 @@ function openTpdbConfig() {
   tpdbDialog.value = true;
 }
 function urlProblem(raw) {
-  if (!raw) return '请填写 MetaTube 服务地址，例如 http://192.168.5.120:18080。'
-  if (/[\s?#\\]/.test(raw)) return 'MetaTube 地址只填写服务根地址（http/https，可带 /v1），不要包含账号、查询参数或其他路径。'
-  try {
-    const parsed = new URL(raw);
-    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) {
-      return 'MetaTube 地址只填写服务根地址（http/https，可带 /v1），不要包含账号、查询参数或其他路径。'
-    }
-    const path = parsed.pathname.replace(/\/+$/, '');
-    if (path && path !== '/v1') return 'MetaTube 地址只填写服务根地址（可带 /v1），不要包含其他路径。'
-  } catch (_) {
-    return 'MetaTube 地址格式不正确，例如：http://192.168.5.120:18080。'
-  }
-  return ''
+  return metaTubeUrlProblem(raw)
 }
 function isAbsolutePath(value) {
   return value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value)
@@ -412,17 +728,7 @@ const pickBound = computed(() => {
   return form.bindings.some(row => samePath(row.download_root, d.download_path) && samePath(row.library_root, d.library_path))
 });
 function parseProviderList(value) {
-  const seen = new Set();
-  const result = [];
-  for (const part of String(value || '').split(',')) {
-    const name = part.trim();
-    if (!name) continue
-    const key = name.toLocaleLowerCase();
-    if (seen.has(key)) continue
-    seen.add(key);
-    result.push(name);
-  }
-  return result
+  return normalizeProviderList(value)
 }
 function hasSubstitutionRule(value) {
   return String(value || '').split(/\r?\n/).some(line => {
@@ -500,7 +806,7 @@ function collectProblems(requireReady) {
   }
   if (model.javdb_enabled && !model.javdb_token
     && !(model.javdb_username && model.javdb_password)) {
-    problems.push('已启用 JavDB，请填写登录令牌，或同时填写账号和密码。');
+    problems.push('已启用 JavDB，请先填写账号和密码；登录令牌由系统自动生成，不需要手动填写。');
   }
   if (model.tpdb_enabled && !model.tpdb_token) {
     problems.push('已启用 ThePornDB，请填写访问令牌。');
@@ -514,7 +820,6 @@ function collectProblems(requireReady) {
   model.bindings.forEach((row, index) => {
     if (!row.enabled) return
     const no = `绑定 ${index + 1}`;
-    if (!row.name) problems.push(`${no} 缺少名称。`);
     if (!row.download_root) problems.push(`${no} 缺少下载目录。`);
     else if (!isAbsolutePath(row.download_root)) problems.push(`${no} 的下载目录须为绝对路径。`);
     if (!row.library_root) problems.push(`${no} 缺少媒体库根目录。`);
@@ -607,25 +912,48 @@ async function save() {
   const problems = collectProblems(Boolean(model.enabled));
   if (problems.length) {
     failures.value = problems;
+    showFailure('无法保存设置', problems);
     return
   }
   saving.value = true;
+  const previousSnapshot = loadedSnapshot.value;
+  const wantedSignature = signature();
   try {
     if (!props.directSave) {
       emit('save', model);
       return
     }
-    const res = unwrap(await props.api.put(base.value, model));
-    if (res && res.success === false) throw new Error(res.message || res.detail || 'MoviePilot 拒绝了这次保存')
+    const raw = await props.api.put(base.value, model);
+    // PUT 的成功与拒绝都是顶层 {success, message} envelope。必须先看原始
+    // 响应，不能先 unwrap（拒绝时的 data:null 会把失败伪装成空值）。
+    const res = raw && typeof raw === 'object' && raw.success === undefined
+      && raw.data && typeof raw.data === 'object' && raw.data.success !== undefined
+      ? raw.data : raw;
+    if (res && res.success === false) {
+      throw new Error(res.message || res.detail || 'MoviePilot 拒绝了这次保存')
+    }
     const ok = await load(true);
-    if (ok) {
+    if (ok && loadedSnapshot.value === wantedSignature) {
       notice.value = model.enabled
         ? `设置已保存，当前启用 ${sourceLabels.value.join(' → ')}；插件将每 ${intervalText.value}巡检一次。`
         : '设置已保存。插件当前处于停用状态，启用后才会开始巡检。';
       emit('saved', model);
+      emit('close');
+    } else {
+      if (ok) {
+        // 宿主接受请求但回读内容不一致：恢复刚才的草稿并保留 dirty，
+        // 不关闭弹窗，避免把未生效的修改当成保存成功。
+        apply({ ...model, directories: directories.value, version: version.value });
+        loadedSnapshot.value = previousSnapshot;
+      }
+      const why = failures.value.length ? failures.value : ['保存后重新读取的配置与提交内容不一致，修改尚未确认保存，请检查后重试。'];
+      showFailure('保存结果确认失败', why);
     }
   } catch (e) {
-    failures.value = ['保存失败：' + errText(e)];
+    const reason = errText(e);
+    // 明确拒绝时保留用户正在编辑的表单，不能 load() 用旧配置覆盖草稿。
+    failures.value = ['保存失败：' + reason];
+    showFailure('保存失败', ['原因：' + reason]);
   } finally {
     saving.value = false;
   }
@@ -725,22 +1053,19 @@ return (_ctx, _cache) => {
             _: 1
           }),
           _createElementVNode("div", _hoisted_2, [
-            _cache[58] || (_cache[58] = _createElementVNode("div", { class: "ra-title" }, "浣熊成人刮削", -1)),
+            _cache[58] || (_cache[58] = _createElementVNode("div", { class: "ra-title" }, "浣熊成人刮削增强版", -1)),
             _createElementVNode("div", _hoisted_3, "JavDB / MetaTube / ThePornDB 多源聚合 · v" + _toDisplayString(version.value), 1)
           ]),
           _createVNode(_component_v_spacer),
           _createVNode(_component_v_switch, {
-            modelValue: form.enabled,
-            "onUpdate:modelValue": [
-              _cache[0] || (_cache[0] = $event => ((form.enabled) = $event)),
-              onEdit
-            ],
+            "model-value": form.enabled,
             color: "primary",
             inset: "",
             "hide-details": "",
             label: "启用",
-            class: "ra-enable"
-          }, null, 8, ["modelValue"])
+            class: "ra-enable",
+            "onUpdate:modelValue": setPluginEnabled
+          }, null, 8, ["model-value"])
         ]),
         (notice.value)
           ? (_openBlock(), _createBlock(_component_v_alert, {
@@ -749,7 +1074,7 @@ return (_ctx, _cache) => {
               variant: "tonal",
               closable: "",
               class: "mb-4",
-              "onClick:close": _cache[1] || (_cache[1] = $event => (notice.value = ''))
+              "onClick:close": _cache[0] || (_cache[0] = $event => (notice.value = ''))
             }, {
               default: _withCtx(() => [
                 _createTextVNode(_toDisplayString(notice.value), 1)
@@ -783,13 +1108,13 @@ return (_ctx, _cache) => {
           }),
           _cache[60] || (_cache[60] = _createElementVNode("span", null, "刮削源", -1))
         ]),
-        _cache[80] || (_cache[80] = _createElementVNode("div", { class: "ra-hint text-body-2 text-medium-emphasis" }, "番号作品按 JavDB → MetaTube → ThePornDB 的顺序查找，未启用或未命中的源自动跳过；欧美无番号作品可由 ThePornDB 按文件名匹配。", -1)),
+        _cache[80] || (_cache[80] = _createElementVNode("div", { class: "ra-hint text-body-2 text-medium-emphasis" }, "启用 MetaTube 时优先使用 MetaTube，JavDB → ThePornDB 仅作备用；MetaTube 未启用、未命中或异常时自动回退到 JavDB → ThePornDB。欧美无番号作品可由 ThePornDB 按文件名匹配。", -1)),
         _createElementVNode("div", _hoisted_6, [
           _createElementVNode("div", _hoisted_7, [
             _createVNode(_component_v_card, {
               variant: "outlined",
               rounded: "lg",
-              class: _normalizeClass(["ra-source-card", { 'ra-source-on': form.javdb_enabled }])
+              class: _normalizeClass(["ra-source-card ra-source-card--javdb", { 'ra-source-on': form.javdb_enabled }])
             }, {
               default: _withCtx(() => [
                 _createElementVNode("div", _hoisted_8, [
@@ -813,17 +1138,14 @@ return (_ctx, _cache) => {
                   ], -1)),
                   _createVNode(_component_v_spacer),
                   _createVNode(_component_v_switch, {
-                    modelValue: form.javdb_enabled,
-                    "onUpdate:modelValue": [
-                      _cache[2] || (_cache[2] = $event => ((form.javdb_enabled) = $event)),
-                      onEdit
-                    ],
+                    "model-value": form.javdb_enabled,
                     color: "primary",
                     inset: "",
                     "hide-details": "",
                     label: "启用",
-                    class: "ra-source-switch"
-                  }, null, 8, ["modelValue"])
+                    class: "ra-source-switch",
+                    "onUpdate:modelValue": _cache[1] || (_cache[1] = $event => (setSourceEnabled('javdb', $event)))
+                  }, null, 8, ["model-value"])
                 ]),
                 _createElementVNode("div", _hoisted_9, [
                   _createElementVNode("div", _hoisted_10, [
@@ -859,7 +1181,7 @@ return (_ctx, _cache) => {
                     ]),
                     _: 1
                   }),
-                  _cache[63] || (_cache[63] = _createElementVNode("div", { class: "ra-source-note text-caption text-medium-emphasis" }, "账号、密码与登录令牌在弹窗中配置，不在主设置页平铺。", -1))
+                  _cache[63] || (_cache[63] = _createElementVNode("div", { class: "ra-source-note text-caption text-medium-emphasis" }, "只需填写账号和密码；登录令牌由系统自动生成并保存，无需手动填写。", -1))
                 ])
               ]),
               _: 1
@@ -867,7 +1189,7 @@ return (_ctx, _cache) => {
             _createVNode(_component_v_card, {
               variant: "outlined",
               rounded: "lg",
-              class: _normalizeClass(["ra-source-card", { 'ra-source-on': form.tpdb_enabled }])
+              class: _normalizeClass(["ra-source-card ra-source-card--tpdb", { 'ra-source-on': form.tpdb_enabled }])
             }, {
               default: _withCtx(() => [
                 _createElementVNode("div", _hoisted_11, [
@@ -891,17 +1213,14 @@ return (_ctx, _cache) => {
                   ], -1)),
                   _createVNode(_component_v_spacer),
                   _createVNode(_component_v_switch, {
-                    modelValue: form.tpdb_enabled,
-                    "onUpdate:modelValue": [
-                      _cache[3] || (_cache[3] = $event => ((form.tpdb_enabled) = $event)),
-                      onEdit
-                    ],
+                    "model-value": form.tpdb_enabled,
                     color: "primary",
                     inset: "",
                     "hide-details": "",
                     label: "启用",
-                    class: "ra-source-switch"
-                  }, null, 8, ["modelValue"])
+                    class: "ra-source-switch",
+                    "onUpdate:modelValue": _cache[2] || (_cache[2] = $event => (setSourceEnabled('tpdb', $event)))
+                  }, null, 8, ["model-value"])
                 ]),
                 _createElementVNode("div", _hoisted_12, [
                   _createElementVNode("div", _hoisted_13, [
@@ -946,7 +1265,7 @@ return (_ctx, _cache) => {
           _createVNode(_component_v_card, {
             variant: "outlined",
             rounded: "lg",
-            class: _normalizeClass(["ra-source-card", { 'ra-source-on': form.metatube_enabled }])
+            class: _normalizeClass(["ra-source-card ra-source-card--metatube", { 'ra-source-on': form.metatube_enabled }])
           }, {
             default: _withCtx(() => [
               _createElementVNode("div", _hoisted_14, [
@@ -972,7 +1291,7 @@ return (_ctx, _cache) => {
                 _createVNode(_component_v_switch, {
                   modelValue: form.metatube_enabled,
                   "onUpdate:modelValue": [
-                    _cache[4] || (_cache[4] = $event => ((form.metatube_enabled) = $event)),
+                    _cache[3] || (_cache[3] = $event => ((form.metatube_enabled) = $event)),
                     onEdit
                   ],
                   color: "primary",
@@ -1036,7 +1355,7 @@ return (_ctx, _cache) => {
               key: 3,
               modelValue: pick.value,
               "onUpdate:modelValue": [
-                _cache[5] || (_cache[5] = $event => ((pick).value = $event)),
+                _cache[4] || (_cache[4] = $event => ((pick).value = $event)),
                 onEdit
               ],
               items: directoryItems.value,
@@ -1231,7 +1550,7 @@ return (_ctx, _cache) => {
           _createVNode(_component_v_text_field, {
             modelValue: form.interval,
             "onUpdate:modelValue": [
-              _cache[6] || (_cache[6] = $event => ((form.interval) = $event)),
+              _cache[5] || (_cache[5] = $event => ((form.interval) = $event)),
               onEdit
             ],
             modelModifiers: { number: true },
@@ -1247,7 +1566,7 @@ return (_ctx, _cache) => {
           _createVNode(_component_v_text_field, {
             modelValue: form.limit,
             "onUpdate:modelValue": [
-              _cache[7] || (_cache[7] = $event => ((form.limit) = $event)),
+              _cache[6] || (_cache[6] = $event => ((form.limit) = $event)),
               onEdit
             ],
             modelModifiers: { number: true },
@@ -1294,7 +1613,7 @@ return (_ctx, _cache) => {
     }),
     _createVNode(_component_v_dialog, {
       modelValue: metatubeDialog.value,
-      "onUpdate:modelValue": _cache[44] || (_cache[44] = $event => ((metatubeDialog).value = $event)),
+      "onUpdate:modelValue": _cache[43] || (_cache[43] = $event => ((metatubeDialog).value = $event)),
       "max-width": "920",
       scrollable: ""
     }, {
@@ -1329,7 +1648,7 @@ return (_ctx, _cache) => {
                   icon: "",
                   variant: "text",
                   "aria-label": "关闭 MetaTube 配置",
-                  onClick: _cache[8] || (_cache[8] = $event => (metatubeDialog.value = false))
+                  onClick: _cache[7] || (_cache[7] = $event => (metatubeDialog.value = false))
                 }, {
                   default: _withCtx(() => [
                     _createVNode(_component_v_icon, { icon: "mdi-close" })
@@ -1355,7 +1674,7 @@ return (_ctx, _cache) => {
                     _createVNode(_component_v_text_field, {
                       modelValue: form.url,
                       "onUpdate:modelValue": [
-                        _cache[9] || (_cache[9] = $event => ((form.url) = $event)),
+                        _cache[8] || (_cache[8] = $event => ((form.url) = $event)),
                         onEdit
                       ],
                       label: "MetaTube 服务地址",
@@ -1370,7 +1689,7 @@ return (_ctx, _cache) => {
                     _createVNode(_component_v_text_field, {
                       modelValue: form.token,
                       "onUpdate:modelValue": [
-                        _cache[10] || (_cache[10] = $event => ((form.token) = $event)),
+                        _cache[9] || (_cache[9] = $event => ((form.token) = $event)),
                         onEdit
                       ],
                       label: "MetaTube 访问令牌",
@@ -1383,7 +1702,7 @@ return (_ctx, _cache) => {
                       "hide-details": "",
                       autocomplete: "new-password",
                       spellcheck: "false",
-                      "onClick:appendInner": _cache[11] || (_cache[11] = $event => (reveal.metatube = !reveal.metatube))
+                      "onClick:appendInner": _cache[10] || (_cache[10] = $event => (reveal.metatube = !reveal.metatube))
                     }, null, 8, ["modelValue", "type", "append-inner-icon"])
                   ])
                 ]),
@@ -1405,7 +1724,7 @@ return (_ctx, _cache) => {
                       _createVNode(_component_v_switch, {
                         modelValue: form.enable_collections,
                         "onUpdate:modelValue": [
-                          _cache[12] || (_cache[12] = $event => ((form.enable_collections) = $event)),
+                          _cache[11] || (_cache[11] = $event => ((form.enable_collections) = $event)),
                           onEdit
                         ],
                         color: "primary",
@@ -1422,7 +1741,7 @@ return (_ctx, _cache) => {
                       _createVNode(_component_v_switch, {
                         modelValue: form.enable_directors,
                         "onUpdate:modelValue": [
-                          _cache[13] || (_cache[13] = $event => ((form.enable_directors) = $event)),
+                          _cache[12] || (_cache[12] = $event => ((form.enable_directors) = $event)),
                           onEdit
                         ],
                         color: "primary",
@@ -1439,7 +1758,7 @@ return (_ctx, _cache) => {
                       _createVNode(_component_v_switch, {
                         modelValue: form.enable_ratings,
                         "onUpdate:modelValue": [
-                          _cache[14] || (_cache[14] = $event => ((form.enable_ratings) = $event)),
+                          _cache[13] || (_cache[13] = $event => ((form.enable_ratings) = $event)),
                           onEdit
                         ],
                         color: "primary",
@@ -1456,7 +1775,7 @@ return (_ctx, _cache) => {
                       _createVNode(_component_v_switch, {
                         modelValue: form.enable_trailers,
                         "onUpdate:modelValue": [
-                          _cache[15] || (_cache[15] = $event => ((form.enable_trailers) = $event)),
+                          _cache[14] || (_cache[14] = $event => ((form.enable_trailers) = $event)),
                           onEdit
                         ],
                         color: "primary",
@@ -1473,7 +1792,7 @@ return (_ctx, _cache) => {
                       _createVNode(_component_v_switch, {
                         modelValue: form.enable_real_actor_names,
                         "onUpdate:modelValue": [
-                          _cache[16] || (_cache[16] = $event => ((form.enable_real_actor_names) = $event)),
+                          _cache[15] || (_cache[15] = $event => ((form.enable_real_actor_names) = $event)),
                           onEdit
                         ],
                         color: "primary",
@@ -1502,7 +1821,7 @@ return (_ctx, _cache) => {
                       _createVNode(_component_v_switch, {
                         modelValue: form.enable_badges,
                         "onUpdate:modelValue": [
-                          _cache[17] || (_cache[17] = $event => ((form.enable_badges) = $event)),
+                          _cache[16] || (_cache[16] = $event => ((form.enable_badges) = $event)),
                           onEdit
                         ],
                         color: "primary",
@@ -1517,7 +1836,7 @@ return (_ctx, _cache) => {
                         _createVNode(_component_v_text_field, {
                           modelValue: form.badge_url,
                           "onUpdate:modelValue": [
-                            _cache[18] || (_cache[18] = $event => ((form.badge_url) = $event)),
+                            _cache[17] || (_cache[17] = $event => ((form.badge_url) = $event)),
                             onEdit
                           ],
                           label: "徽章图片地址",
@@ -1536,7 +1855,7 @@ return (_ctx, _cache) => {
                     _createVNode(_component_v_text_field, {
                       modelValue: form.primary_image_ratio,
                       "onUpdate:modelValue": [
-                        _cache[19] || (_cache[19] = $event => ((form.primary_image_ratio) = $event)),
+                        _cache[18] || (_cache[18] = $event => ((form.primary_image_ratio) = $event)),
                         onEdit
                       ],
                       modelModifiers: { number: true },
@@ -1554,7 +1873,7 @@ return (_ctx, _cache) => {
                     _createVNode(_component_v_text_field, {
                       modelValue: form.default_image_quality,
                       "onUpdate:modelValue": [
-                        _cache[20] || (_cache[20] = $event => ((form.default_image_quality) = $event)),
+                        _cache[19] || (_cache[19] = $event => ((form.default_image_quality) = $event)),
                         onEdit
                       ],
                       modelModifiers: { number: true },
@@ -1590,7 +1909,7 @@ return (_ctx, _cache) => {
                       _createVNode(_component_v_switch, {
                         modelValue: form.enable_movie_provider_filter,
                         "onUpdate:modelValue": [
-                          _cache[21] || (_cache[21] = $event => ((form.enable_movie_provider_filter) = $event)),
+                          _cache[20] || (_cache[20] = $event => ((form.enable_movie_provider_filter) = $event)),
                           onEdit
                         ],
                         color: "primary",
@@ -1605,7 +1924,7 @@ return (_ctx, _cache) => {
                         key: 0,
                         modelValue: form.movie_provider_filter,
                         "onUpdate:modelValue": [
-                          _cache[22] || (_cache[22] = $event => ((form.movie_provider_filter) = $event)),
+                          _cache[21] || (_cache[21] = $event => ((form.movie_provider_filter) = $event)),
                           onEdit
                         ],
                         label: "提供方列表",
@@ -1638,7 +1957,7 @@ return (_ctx, _cache) => {
                       _createVNode(_component_v_switch, {
                         modelValue: form.enable_template,
                         "onUpdate:modelValue": [
-                          _cache[23] || (_cache[23] = $event => ((form.enable_template) = $event)),
+                          _cache[22] || (_cache[22] = $event => ((form.enable_template) = $event)),
                           onEdit
                         ],
                         color: "primary",
@@ -1652,7 +1971,7 @@ return (_ctx, _cache) => {
                     _createVNode(_component_v_text_field, {
                       modelValue: form.name_template,
                       "onUpdate:modelValue": [
-                        _cache[24] || (_cache[24] = $event => ((form.name_template) = $event)),
+                        _cache[23] || (_cache[23] = $event => ((form.name_template) = $event)),
                         onEdit
                       ],
                       label: "名称模板",
@@ -1667,7 +1986,7 @@ return (_ctx, _cache) => {
                     _createVNode(_component_v_text_field, {
                       modelValue: form.tagline_template,
                       "onUpdate:modelValue": [
-                        _cache[25] || (_cache[25] = $event => ((form.tagline_template) = $event)),
+                        _cache[24] || (_cache[24] = $event => ((form.tagline_template) = $event)),
                         onEdit
                       ],
                       label: "标语模板",
@@ -1695,7 +2014,7 @@ return (_ctx, _cache) => {
                     _createVNode(_component_v_select, {
                       modelValue: form.translation_mode,
                       "onUpdate:modelValue": [
-                        _cache[26] || (_cache[26] = $event => ((form.translation_mode) = $event)),
+                        _cache[25] || (_cache[25] = $event => ((form.translation_mode) = $event)),
                         onEdit
                       ],
                       items: translationModeItems,
@@ -1708,7 +2027,7 @@ return (_ctx, _cache) => {
                     _createVNode(_component_v_select, {
                       modelValue: form.translation_engine,
                       "onUpdate:modelValue": [
-                        _cache[27] || (_cache[27] = $event => ((form.translation_engine) = $event)),
+                        _cache[26] || (_cache[26] = $event => ((form.translation_engine) = $event)),
                         onEdit
                       ],
                       items: translationEngineItems,
@@ -1729,7 +2048,7 @@ return (_ctx, _cache) => {
                         _createVNode(_component_v_text_field, {
                           modelValue: form.translation_baidu_app_id,
                           "onUpdate:modelValue": [
-                            _cache[28] || (_cache[28] = $event => ((form.translation_baidu_app_id) = $event)),
+                            _cache[27] || (_cache[27] = $event => ((form.translation_baidu_app_id) = $event)),
                             onEdit
                           ],
                           label: "百度翻译 App ID",
@@ -1742,7 +2061,7 @@ return (_ctx, _cache) => {
                         _createVNode(_component_v_text_field, {
                           modelValue: form.translation_baidu_app_key,
                           "onUpdate:modelValue": [
-                            _cache[29] || (_cache[29] = $event => ((form.translation_baidu_app_key) = $event)),
+                            _cache[28] || (_cache[28] = $event => ((form.translation_baidu_app_key) = $event)),
                             onEdit
                           ],
                           label: "百度翻译 App Key",
@@ -1760,7 +2079,7 @@ return (_ctx, _cache) => {
                         _createVNode(_component_v_text_field, {
                           modelValue: form.translation_google_api_key,
                           "onUpdate:modelValue": [
-                            _cache[30] || (_cache[30] = $event => ((form.translation_google_api_key) = $event)),
+                            _cache[29] || (_cache[29] = $event => ((form.translation_google_api_key) = $event)),
                             onEdit
                           ],
                           label: "Google 翻译 API Key",
@@ -1774,7 +2093,7 @@ return (_ctx, _cache) => {
                         _createVNode(_component_v_text_field, {
                           modelValue: form.translation_google_api_url,
                           "onUpdate:modelValue": [
-                            _cache[31] || (_cache[31] = $event => ((form.translation_google_api_url) = $event)),
+                            _cache[30] || (_cache[30] = $event => ((form.translation_google_api_url) = $event)),
                             onEdit
                           ],
                           label: "Google API 地址（可选）",
@@ -1792,7 +2111,7 @@ return (_ctx, _cache) => {
                         _createVNode(_component_v_text_field, {
                           modelValue: form.translation_deepl_api_key,
                           "onUpdate:modelValue": [
-                            _cache[32] || (_cache[32] = $event => ((form.translation_deepl_api_key) = $event)),
+                            _cache[31] || (_cache[31] = $event => ((form.translation_deepl_api_key) = $event)),
                             onEdit
                           ],
                           label: "DeepL API Key",
@@ -1806,7 +2125,7 @@ return (_ctx, _cache) => {
                         _createVNode(_component_v_text_field, {
                           modelValue: form.translation_deepl_api_url,
                           "onUpdate:modelValue": [
-                            _cache[33] || (_cache[33] = $event => ((form.translation_deepl_api_url) = $event)),
+                            _cache[32] || (_cache[32] = $event => ((form.translation_deepl_api_url) = $event)),
                             onEdit
                           ],
                           label: "DeepL API 地址（可选）",
@@ -1824,7 +2143,7 @@ return (_ctx, _cache) => {
                         _createVNode(_component_v_text_field, {
                           modelValue: form.translation_openai_api_key,
                           "onUpdate:modelValue": [
-                            _cache[34] || (_cache[34] = $event => ((form.translation_openai_api_key) = $event)),
+                            _cache[33] || (_cache[33] = $event => ((form.translation_openai_api_key) = $event)),
                             onEdit
                           ],
                           label: "OpenAI API Key",
@@ -1838,7 +2157,7 @@ return (_ctx, _cache) => {
                         _createVNode(_component_v_text_field, {
                           modelValue: form.translation_openai_api_url,
                           "onUpdate:modelValue": [
-                            _cache[35] || (_cache[35] = $event => ((form.translation_openai_api_url) = $event)),
+                            _cache[34] || (_cache[34] = $event => ((form.translation_openai_api_url) = $event)),
                             onEdit
                           ],
                           label: "OpenAI API 地址（可选）",
@@ -1852,7 +2171,7 @@ return (_ctx, _cache) => {
                         _createVNode(_component_v_text_field, {
                           modelValue: form.translation_openai_model,
                           "onUpdate:modelValue": [
-                            _cache[36] || (_cache[36] = $event => ((form.translation_openai_model) = $event)),
+                            _cache[35] || (_cache[35] = $event => ((form.translation_openai_model) = $event)),
                             onEdit
                           ],
                           label: "OpenAI 模型（可选）",
@@ -1885,7 +2204,7 @@ return (_ctx, _cache) => {
                       _createVNode(_component_v_switch, {
                         modelValue: form.enable_title_substitution,
                         "onUpdate:modelValue": [
-                          _cache[37] || (_cache[37] = $event => ((form.enable_title_substitution) = $event)),
+                          _cache[36] || (_cache[36] = $event => ((form.enable_title_substitution) = $event)),
                           onEdit
                         ],
                         color: "primary",
@@ -1900,7 +2219,7 @@ return (_ctx, _cache) => {
                         key: 0,
                         modelValue: form.title_substitution_table,
                         "onUpdate:modelValue": [
-                          _cache[38] || (_cache[38] = $event => ((form.title_substitution_table) = $event)),
+                          _cache[37] || (_cache[37] = $event => ((form.title_substitution_table) = $event)),
                           onEdit
                         ],
                         label: "标题替换表",
@@ -1923,7 +2242,7 @@ return (_ctx, _cache) => {
                       _createVNode(_component_v_switch, {
                         modelValue: form.enable_actor_substitution,
                         "onUpdate:modelValue": [
-                          _cache[39] || (_cache[39] = $event => ((form.enable_actor_substitution) = $event)),
+                          _cache[38] || (_cache[38] = $event => ((form.enable_actor_substitution) = $event)),
                           onEdit
                         ],
                         color: "primary",
@@ -1938,7 +2257,7 @@ return (_ctx, _cache) => {
                         key: 1,
                         modelValue: form.actor_substitution_table,
                         "onUpdate:modelValue": [
-                          _cache[40] || (_cache[40] = $event => ((form.actor_substitution_table) = $event)),
+                          _cache[39] || (_cache[39] = $event => ((form.actor_substitution_table) = $event)),
                           onEdit
                         ],
                         label: "演员替换表",
@@ -1961,7 +2280,7 @@ return (_ctx, _cache) => {
                       _createVNode(_component_v_switch, {
                         modelValue: form.enable_genre_substitution,
                         "onUpdate:modelValue": [
-                          _cache[41] || (_cache[41] = $event => ((form.enable_genre_substitution) = $event)),
+                          _cache[40] || (_cache[40] = $event => ((form.enable_genre_substitution) = $event)),
                           onEdit
                         ],
                         color: "primary",
@@ -1976,7 +2295,7 @@ return (_ctx, _cache) => {
                         key: 2,
                         modelValue: form.genre_substitution_table,
                         "onUpdate:modelValue": [
-                          _cache[42] || (_cache[42] = $event => ((form.genre_substitution_table) = $event)),
+                          _cache[41] || (_cache[41] = $event => ((form.genre_substitution_table) = $event)),
                           onEdit
                         ],
                         label: "类型替换表",
@@ -2002,7 +2321,7 @@ return (_ctx, _cache) => {
                   color: "primary",
                   variant: "tonal",
                   "prepend-icon": "mdi-check",
-                  onClick: _cache[43] || (_cache[43] = $event => (metatubeDialog.value = false))
+                  onClick: _cache[42] || (_cache[42] = $event => (metatubeDialog.value = false))
                 }, {
                   default: _withCtx(() => [...(_cache[103] || (_cache[103] = [
                     _createTextVNode("完成", -1)
@@ -2020,7 +2339,7 @@ return (_ctx, _cache) => {
     }, 8, ["modelValue"]),
     _createVNode(_component_v_dialog, {
       modelValue: javdbDialog.value,
-      "onUpdate:modelValue": _cache[52] || (_cache[52] = $event => ((javdbDialog).value = $event)),
+      "onUpdate:modelValue": _cache[50] || (_cache[50] = $event => ((javdbDialog).value = $event)),
       "max-width": "720",
       scrollable: ""
     }, {
@@ -2048,14 +2367,14 @@ return (_ctx, _cache) => {
                 }),
                 _cache[105] || (_cache[105] = _createElementVNode("div", { class: "ra-modal-heading" }, [
                   _createElementVNode("div", { class: "ra-modal-title" }, "JavDB 配置"),
-                  _createElementVNode("div", { class: "ra-modal-sub text-caption text-medium-emphasis" }, "在弹窗内修改后点击“完成”，再保存设置页。登录令牌优先；没有令牌时使用账号和密码登录。")
+                  _createElementVNode("div", { class: "ra-modal-sub text-caption text-medium-emphasis" }, "填写账号和密码并保存；首次登录时由系统自动获取并保存登录令牌，无需手动填写。")
                 ], -1)),
                 _createVNode(_component_v_spacer),
                 _createVNode(_component_v_btn, {
                   icon: "",
                   variant: "text",
                   "aria-label": "关闭 JavDB 配置",
-                  onClick: _cache[45] || (_cache[45] = $event => (javdbDialog.value = false))
+                  onClick: _cache[44] || (_cache[44] = $event => (javdbDialog.value = false))
                 }, {
                   default: _withCtx(() => [
                     _createVNode(_component_v_icon, { icon: "mdi-close" })
@@ -2095,10 +2414,10 @@ return (_ctx, _cache) => {
                     _createVNode(_component_v_text_field, {
                       modelValue: form.javdb_username,
                       "onUpdate:modelValue": [
-                        _cache[46] || (_cache[46] = $event => ((form.javdb_username) = $event)),
+                        _cache[45] || (_cache[45] = $event => ((form.javdb_username) = $event)),
                         onEdit
                       ],
-                      label: "账号（可选）",
+                      label: "账号",
                       variant: "outlined",
                       color: "primary",
                       "prepend-inner-icon": "mdi-account-outline",
@@ -2109,10 +2428,10 @@ return (_ctx, _cache) => {
                     _createVNode(_component_v_text_field, {
                       modelValue: form.javdb_password,
                       "onUpdate:modelValue": [
-                        _cache[47] || (_cache[47] = $event => ((form.javdb_password) = $event)),
+                        _cache[46] || (_cache[46] = $event => ((form.javdb_password) = $event)),
                         onEdit
                       ],
-                      label: "密码（可选）",
+                      label: "密码",
                       variant: "outlined",
                       color: "primary",
                       "prepend-inner-icon": "mdi-lock-outline",
@@ -2121,15 +2440,12 @@ return (_ctx, _cache) => {
                       autocomplete: "new-password",
                       spellcheck: "false",
                       "hide-details": "",
-                      "onClick:appendInner": _cache[48] || (_cache[48] = $event => (reveal.javdb_password = !reveal.javdb_password))
+                      "onClick:appendInner": _cache[47] || (_cache[47] = $event => (reveal.javdb_password = !reveal.javdb_password))
                     }, null, 8, ["modelValue", "type", "append-inner-icon"]),
                     _createVNode(_component_v_text_field, {
-                      modelValue: form.javdb_token,
-                      "onUpdate:modelValue": [
-                        _cache[49] || (_cache[49] = $event => ((form.javdb_token) = $event)),
-                        onEdit
-                      ],
-                      label: "登录令牌（可选）",
+                      "model-value": form.javdb_token,
+                      label: "登录令牌（系统自动生成）",
+                      placeholder: "无需填写，使用账号和密码首次登录后自动生成",
                       variant: "outlined",
                       color: "primary",
                       "prepend-inner-icon": "mdi-key-outline",
@@ -2137,11 +2453,13 @@ return (_ctx, _cache) => {
                       "append-inner-icon": reveal.javdb_token ? 'mdi-eye-off-outline' : 'mdi-eye-outline',
                       autocomplete: "new-password",
                       spellcheck: "false",
+                      readonly: "",
+                      "persistent-placeholder": "",
                       "hide-details": "",
-                      "onClick:appendInner": _cache[50] || (_cache[50] = $event => (reveal.javdb_token = !reveal.javdb_token))
-                    }, null, 8, ["modelValue", "type", "append-inner-icon"])
+                      "onClick:appendInner": _cache[48] || (_cache[48] = $event => (reveal.javdb_token = !reveal.javdb_token))
+                    }, null, 8, ["model-value", "type", "append-inner-icon"])
                   ]),
-                  _cache[108] || (_cache[108] = _createElementVNode("div", { class: "ra-source-note text-caption text-medium-emphasis" }, "填写登录令牌后优先直接使用；未填写令牌时使用账号和密码登录。", -1))
+                  _cache[108] || (_cache[108] = _createElementVNode("div", { class: "ra-source-note text-caption text-medium-emphasis" }, "只需填写账号和密码。登录令牌会在首次登录时自动生成并保存，无需手动填写；已有令牌会自动复用，失效后自动重新登录更新。", -1))
                 ])
               ]),
               _: 1
@@ -2155,7 +2473,7 @@ return (_ctx, _cache) => {
                   color: "primary",
                   variant: "tonal",
                   "prepend-icon": "mdi-check",
-                  onClick: _cache[51] || (_cache[51] = $event => (javdbDialog.value = false))
+                  onClick: _cache[49] || (_cache[49] = $event => (javdbDialog.value = false))
                 }, {
                   default: _withCtx(() => [...(_cache[109] || (_cache[109] = [
                     _createTextVNode("完成", -1)
@@ -2173,7 +2491,7 @@ return (_ctx, _cache) => {
     }, 8, ["modelValue"]),
     _createVNode(_component_v_dialog, {
       modelValue: tpdbDialog.value,
-      "onUpdate:modelValue": _cache[57] || (_cache[57] = $event => ((tpdbDialog).value = $event)),
+      "onUpdate:modelValue": _cache[55] || (_cache[55] = $event => ((tpdbDialog).value = $event)),
       "max-width": "640",
       scrollable: ""
     }, {
@@ -2208,7 +2526,7 @@ return (_ctx, _cache) => {
                   icon: "",
                   variant: "text",
                   "aria-label": "关闭 ThePornDB 配置",
-                  onClick: _cache[53] || (_cache[53] = $event => (tpdbDialog.value = false))
+                  onClick: _cache[51] || (_cache[51] = $event => (tpdbDialog.value = false))
                 }, {
                   default: _withCtx(() => [
                     _createVNode(_component_v_icon, { icon: "mdi-close" })
@@ -2247,7 +2565,7 @@ return (_ctx, _cache) => {
                   _createVNode(_component_v_text_field, {
                     modelValue: form.tpdb_token,
                     "onUpdate:modelValue": [
-                      _cache[54] || (_cache[54] = $event => ((form.tpdb_token) = $event)),
+                      _cache[52] || (_cache[52] = $event => ((form.tpdb_token) = $event)),
                       onEdit
                     ],
                     label: "ThePornDB 访问令牌",
@@ -2259,7 +2577,7 @@ return (_ctx, _cache) => {
                     autocomplete: "new-password",
                     spellcheck: "false",
                     "hide-details": "",
-                    "onClick:appendInner": _cache[55] || (_cache[55] = $event => (reveal.tpdb = !reveal.tpdb))
+                    "onClick:appendInner": _cache[53] || (_cache[53] = $event => (reveal.tpdb = !reveal.tpdb))
                   }, null, 8, ["modelValue", "type", "append-inner-icon"]),
                   _cache[114] || (_cache[114] = _createElementVNode("div", { class: "ra-source-note text-caption text-medium-emphasis" }, "用于番号补充查找，以及欧美无番号作品按文件名查找场景。", -1))
                 ])
@@ -2275,10 +2593,68 @@ return (_ctx, _cache) => {
                   color: "primary",
                   variant: "tonal",
                   "prepend-icon": "mdi-check",
-                  onClick: _cache[56] || (_cache[56] = $event => (tpdbDialog.value = false))
+                  onClick: _cache[54] || (_cache[54] = $event => (tpdbDialog.value = false))
                 }, {
                   default: _withCtx(() => [...(_cache[115] || (_cache[115] = [
                     _createTextVNode("完成", -1)
+                  ]))]),
+                  _: 1
+                })
+              ]),
+              _: 1
+            })
+          ]),
+          _: 1
+        })
+      ]),
+      _: 1
+    }, 8, ["modelValue"]),
+    _createVNode(_component_v_dialog, {
+      modelValue: errorDialog.show,
+      "onUpdate:modelValue": _cache[57] || (_cache[57] = $event => ((errorDialog.show) = $event)),
+      "max-width": "560"
+    }, {
+      default: _withCtx(() => [
+        _createVNode(_component_v_card, {
+          rounded: "xl",
+          role: "alertdialog",
+          "aria-modal": "true"
+        }, {
+          default: _withCtx(() => [
+            _createVNode(_component_v_card_title, { class: "d-flex align-center ga-2" }, {
+              default: _withCtx(() => [
+                _createVNode(_component_v_icon, {
+                  color: "error",
+                  icon: "mdi-alert-circle-outline"
+                }),
+                _createElementVNode("span", null, _toDisplayString(errorDialog.title), 1)
+              ]),
+              _: 1
+            }),
+            _createVNode(_component_v_card_text, null, {
+              default: _withCtx(() => [
+                (errorDialog.lines.length > 1)
+                  ? (_openBlock(), _createElementBlock("ul", _hoisted_72, [
+                      (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(errorDialog.lines, (item, i) => {
+                        return (_openBlock(), _createElementBlock("li", {
+                          key: i,
+                          class: "mb-1"
+                        }, _toDisplayString(item), 1))
+                      }), 128))
+                    ]))
+                  : (_openBlock(), _createElementBlock("div", _hoisted_73, _toDisplayString(errorDialog.lines[0]), 1))
+              ]),
+              _: 1
+            }),
+            _createVNode(_component_v_card_actions, { class: "justify-end" }, {
+              default: _withCtx(() => [
+                _createVNode(_component_v_btn, {
+                  color: "primary",
+                  variant: "flat",
+                  onClick: _cache[56] || (_cache[56] = $event => (errorDialog.show = false))
+                }, {
+                  default: _withCtx(() => [...(_cache[117] || (_cache[117] = [
+                    _createTextVNode("知道了", -1)
                   ]))]),
                   _: 1
                 })
@@ -2296,6 +2672,6 @@ return (_ctx, _cache) => {
 }
 
 };
-const SettingsPanel = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-f969dbb0"]]);
+const SettingsPanel = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-a9588043"]]);
 
 export { SettingsPanel as S };
