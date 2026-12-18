@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { createRequestGate, stopFeedback } from '../utils/dashboardRuntime.js'
+import { buildFolderGroups, buildFolderRows } from '../utils/dashboardFolders.js'
 // Vuetify 控件由宿主全局注册（MoviePilot-Frontend createVuetify components），
 // 模板直接使用 <v-*> 标签，不再在插件内打包第二份 Vuetify（开发指南 8.2/8.3）。
 
@@ -24,6 +25,9 @@ const pageSizes = [25, 50, 100, 500, 1000]
 const sortBy = ref('')
 const sortOrder = ref('asc')
 const viewMode = ref('list')
+// Only folder keys in this set render their records.  Entering folder mode
+// starts collapsed, like a grouped list, so the directory overview stays clear.
+const expandedFolders = reactive(new Set())
 const toast = reactive({ show: false, text: '', color: 'success' })
 // The backend serves only the artwork recorded for this history key.  Read
 // it through the host API client so the same auth/session remains in use.
@@ -215,34 +219,40 @@ const paged = computed(() => {
   const start = (page.value - 1) * pageSize.value
   return sorted.value.slice(start, start + pageSize.value)
 })
+// Folder mode is a complete directory overview, independent of the list page.
+// It uses disclosure rows instead of the removed status-group view.
+const folderGroups = computed(() => buildFolderGroups(sorted.value, bindings.value))
 const tableRows = computed(() => {
-  if (viewMode.value !== 'group') {
-    return paged.value.map(item => ({ kind: 'item', key: item.key, item }))
+  if (viewMode.value === 'folder') {
+    return buildFolderRows(folderGroups.value, expandedFolders)
   }
-  const buckets = new Map()
-  for (const item of paged.value) {
-    const status = STATUS[item.status] ? item.status : 'unknown'
-    if (!buckets.has(status)) buckets.set(status, [])
-    buckets.get(status).push(item)
-  }
-  const rows = []
-  for (const status of ['failed', 'unsupported', 'pending', 'done', 'unknown']) {
-    const groupItems = buckets.get(status)
-    if (!groupItems?.length) continue
-    const info = STATUS[status] || { label: '未知', color: 'grey', icon: 'mdi-help-circle-outline' }
-    rows.push({ kind: 'group', key: `group:${status}`, group: { status, info, items: groupItems } })
-    for (const item of groupItems) {
-      rows.push({ kind: 'item', key: `${status}:${item.key}`, item })
-    }
-  }
-  return rows
+  return paged.value.map(item => ({ kind: 'item', key: item.key, item }))
 })
+// Only records that are actually rendered should request artwork.  Expanding
+// one directory therefore does not fetch posters for the other folders.
+const visibleItems = computed(() => tableRows.value
+  .filter(row => row.kind === 'item')
+  .map(row => row.item))
+const expandedFolderCount = computed(() => folderGroups.value
+  .filter(group => expandedFolders.has(group.key)).length)
+const allFoldersExpanded = computed(() => folderGroups.value.length > 0
+  && expandedFolderCount.value === folderGroups.value.length)
 const rangeText = computed(() => {
   if (!sorted.value.length) return '共 0 条记录'
+  if (viewMode.value === 'folder') {
+    return `${folderGroups.value.length} 个文件夹 · 共 ${sorted.value.length} 条记录`
+  }
   const start = (page.value - 1) * pageSize.value + 1
   const end = Math.min(page.value * pageSize.value, sorted.value.length)
   return `显示 ${start}–${end} / 共 ${sorted.value.length} 条`
 })
+const FOLDER_STATUS_KEYS = ['failed', 'unsupported', 'pending', 'done', 'unknown']
+function folderStats(group) {
+  return FOLDER_STATUS_KEYS.map(status => {
+    const info = STATUS[status] || { label: '未知', color: 'grey', icon: 'mdi-help-circle-outline' }
+    return { status, info, count: Number(group?.counts?.[status] || 0) }
+  }).filter(stat => stat.count > 0)
+}
 const lastRunText = computed(() => {
   const run = status.value?.last_run || {}
   if (!run.finished_at) return '尚无巡检记录'
@@ -275,7 +285,20 @@ function toggleSortOrder() {
   sortOrder.value = sortOrder.value === 'asc' ? 'desc' : 'asc'
 }
 function setViewMode(value) {
-  viewMode.value = value
+  const next = value === 'folder' ? 'folder' : 'list'
+  if (next === 'folder' && viewMode.value !== 'folder') expandedFolders.clear()
+  viewMode.value = next
+}
+function toggleFolder(key) {
+  if (!key) return
+  if (expandedFolders.has(key)) expandedFolders.delete(key)
+  else expandedFolders.add(key)
+}
+function expandAllFolders() {
+  for (const group of folderGroups.value) expandedFolders.add(group.key)
+}
+function collapseAllFolders() {
+  expandedFolders.clear()
 }
 function bindingFor(item) {
   return bindings.value.find(row => row.id === item?.binding_id) || null
@@ -461,7 +484,7 @@ async function loadPoster(item) {
   }
 }
 function loadVisiblePosters() {
-  for (const item of paged.value) loadPoster(item)
+  for (const item of visibleItems.value) loadPoster(item)
 }
 function askDelete(item) {
   if (!item || action.value || retrying.value || deleteSubmitting.value) return
@@ -619,7 +642,7 @@ let pollTimer = null
 onMounted(() => {
   disposed = false
   load()
-  watch(paged, loadVisiblePosters, { immediate: true })
+  watch(visibleItems, loadVisiblePosters, { immediate: true })
   pollTimer = setInterval(() => {
     if (!document.hidden && !matchOpen.value) load(true)
   }, 3000)
@@ -767,11 +790,11 @@ onBeforeUnmount(() => {
               icon
               variant="text"
               class="ra-tool-button"
-              :color="viewMode === 'group' ? 'primary' : 'grey'"
+              :color="viewMode !== 'list' ? 'primary' : 'grey'"
               aria-label="显示方式"
               title="显示方式"
             >
-              <v-icon :icon="viewMode === 'group' ? 'mdi-format-list-group' : 'mdi-format-list-bulleted'" />
+              <v-icon :icon="viewMode === 'folder' ? 'mdi-folder-multiple-outline' : 'mdi-format-list-bulleted'" />
             </v-btn>
           </template>
           <v-card min-width="200" rounded="lg">
@@ -784,11 +807,11 @@ onBeforeUnmount(() => {
                 <v-list-item-title>列表模式</v-list-item-title>
               </v-list-item>
               <v-list-item
-                :active="viewMode === 'group'"
-                prepend-icon="mdi-format-list-group"
-                @click="setViewMode('group')"
+                :active="viewMode === 'folder'"
+                prepend-icon="mdi-folder-multiple-outline"
+                @click="setViewMode('folder')"
               >
-                <v-list-item-title>分组模式</v-list-item-title>
+                <v-list-item-title>文件夹模式</v-list-item-title>
               </v-list-item>
             </v-list>
           </v-card>
@@ -832,17 +855,40 @@ onBeforeUnmount(() => {
         <template v-for="row in tableRows" :key="row.key">
           <tr v-if="row.kind === 'group'" class="ra-group-row">
             <td>
-              <div class="ra-group-head">
-                <span class="ra-group-title">
-                  <v-icon :icon="row.group.info.icon" :color="row.group.info.color" size="18" />
-                  <strong>{{ row.group.info.label }}</strong>
+              <button
+                type="button"
+                class="ra-folder-head"
+                :class="{ 'ra-folder-head--history': !row.group.bound }"
+                :aria-expanded="row.expanded"
+                :aria-label="`${row.expanded ? '收起' : '展开'}文件夹 ${row.group.name}，共 ${row.group.items.length} 条记录`"
+                :title="`${row.expanded ? '收起' : '展开'}文件夹 ${row.group.name}`"
+                @click="toggleFolder(row.group.key)"
+              >
+                <span class="ra-folder-chevron" aria-hidden="true">
+                  <v-icon :icon="row.expanded ? 'mdi-chevron-down' : 'mdi-chevron-right'" size="20" />
                 </span>
-                <v-chip :color="row.group.info.color" size="x-small" variant="tonal">{{ row.group.items.length }} 条</v-chip>
-                <span class="ra-group-note">按状态分组 · 当前页</span>
-              </div>
+                <span class="ra-folder-glyph" aria-hidden="true">
+                  <v-icon :icon="row.group.bound ? 'mdi-folder-outline' : 'mdi-folder-alert-outline'" :color="row.group.bound ? 'primary' : 'warning'" size="24" />
+                </span>
+                <span class="ra-folder-main">
+                  <span class="ra-folder-title-line">
+                    <strong class="ra-folder-name">{{ row.group.name }}</strong>
+                    <v-chip :color="row.group.bound ? 'primary' : 'warning'" size="x-small" variant="tonal">{{ row.group.items.length }} 条</v-chip>
+                    <v-chip v-if="!row.group.bound" color="warning" size="x-small" variant="outlined">历史记录 · 未绑定当前目录</v-chip>
+                  </span>
+                  <span v-if="row.group.bound" class="ra-folder-path" :title="row.group.root">{{ row.group.root || '目录路径未提供' }}</span>
+                  <span v-else class="ra-folder-path">未绑定当前启用的下载目录，仅保留历史记录</span>
+                </span>
+                <span class="ra-folder-stats" aria-label="该目录的刮削状态">
+                  <span v-for="stat in folderStats(row.group)" :key="stat.status" class="ra-folder-stat">
+                    <v-icon :icon="stat.info.icon" :color="stat.info.color" size="14" />
+                    <span>{{ stat.info.label }} {{ stat.count }}</span>
+                  </span>
+                </span>
+              </button>
             </td>
           </tr>
-          <tr v-else class="ra-record-row">
+          <tr v-else class="ra-record-row" :class="{ 'ra-record-row--nested': Boolean(row.folderKey) }">
             <td>
               <article class="ra-record" :class="`ra-record--${row.item.status || 'pending'}`">
                 <div class="ra-row-state" :title="statusInfo(row.item).label">
@@ -947,27 +993,57 @@ onBeforeUnmount(() => {
     </v-table>
 
     <footer v-if="status && filtered.length" class="ra-pagination">
-      <v-select
-        v-model="pageSize"
-        :items="pageSizes"
-        class="ra-page-size"
-        variant="solo"
-        flat
-        rounded="pill"
-        density="compact"
-        hide-details
-        aria-label="每页显示条数"
-      />
-      <span class="ra-pagination-summary">{{ rangeText }}</span>
-      <v-spacer />
-      <v-pagination
-        v-model="page"
-        :length="pageCount"
-        :total-visible="5"
-        density="compact"
-        color="primary"
-        size="small"
-      />
+      <template v-if="viewMode === 'folder'">
+        <span class="ra-folder-mode-note">
+          <v-icon icon="mdi-folder-multiple-outline" size="16" />
+          按下载目录归组 · 点击文件夹展开或收起
+        </span>
+        <v-btn
+          class="ra-folder-batch-btn"
+          size="small"
+          variant="tonal"
+          color="primary"
+          rounded="pill"
+          prepend-icon="mdi-chevron-up"
+          :disabled="!expandedFolderCount"
+          @click="collapseAllFolders"
+        >收起全部</v-btn>
+        <v-btn
+          class="ra-folder-batch-btn"
+          size="small"
+          variant="tonal"
+          color="primary"
+          rounded="pill"
+          prepend-icon="mdi-chevron-down"
+          :disabled="allFoldersExpanded"
+          @click="expandAllFolders"
+        >展开全部</v-btn>
+        <v-spacer />
+        <span class="ra-pagination-summary">{{ rangeText }}</span>
+      </template>
+      <template v-else>
+        <v-select
+          v-model="pageSize"
+          :items="pageSizes"
+          class="ra-page-size"
+          variant="solo"
+          flat
+          rounded="pill"
+          density="compact"
+          hide-details
+          aria-label="每页显示条数"
+        />
+        <span class="ra-pagination-summary">{{ rangeText }}</span>
+        <v-spacer />
+        <v-pagination
+          v-model="page"
+          :length="pageCount"
+          :total-visible="5"
+          density="compact"
+          color="primary"
+          size="small"
+        />
+      </template>
     </footer>
 
     <v-dialog v-model="matchOpen" max-width="720" scrollable>
@@ -1163,12 +1239,28 @@ onBeforeUnmount(() => {
 .ra-empty-title{font-size:1.05rem;font-weight:600;color:rgba(var(--v-theme-on-surface),.86)}
 .ra-empty-text{font-size:.85rem;max-inline-size:30rem;line-height:1.6}
 .ra-group-row{background:transparent}
-.ra-group-head{display:flex;align-items:center;gap:.625rem;min-block-size:2.5rem;padding:.5rem 1rem;border-block-end:1px solid var(--mp-list-row-divider,rgba(var(--v-theme-on-surface),.08));background:var(--mp-list-group-bg,rgba(var(--v-theme-on-surface),.045));font-size:.84rem}
-.ra-group-title{display:inline-flex;align-items:center;gap:.35rem;color:rgba(var(--v-theme-on-surface),.88)}
-.ra-group-title strong{font-weight:650}
-.ra-group-note{margin-inline-start:auto;font-size:.75rem;color:rgba(var(--v-theme-on-surface),.52)}
+.ra-folder-head{appearance:none;-webkit-appearance:none;display:flex;align-items:center;flex-wrap:wrap;gap:.55rem .75rem;inline-size:100%;min-inline-size:0;min-block-size:4.2rem;padding:.625rem 1rem;border:0;border-block-end:1px solid var(--mp-list-row-divider,rgba(var(--v-theme-on-surface),.08));border-radius:0;background-color:var(--mp-list-group-bg,rgba(var(--v-theme-on-surface),.06));background-image:linear-gradient(90deg,rgba(var(--v-theme-primary),.12),rgba(var(--v-theme-primary),.025) 55%,transparent);color:inherit;font:inherit;text-align:start;cursor:pointer;transition:background-color .15s ease,box-shadow .15s ease}
+.ra-folder-head:hover{background-color:rgba(var(--v-theme-primary),.09);box-shadow:inset 0 0 0 1px rgba(var(--v-theme-primary),.24)}
+.ra-folder-head:focus-visible{outline:2px solid rgb(var(--v-theme-primary));outline-offset:-3px}
+.ra-folder-head--history{background-image:linear-gradient(90deg,rgba(var(--v-theme-warning),.11),rgba(var(--v-theme-warning),.025) 55%,transparent)}
+.ra-folder-head--history:hover{background-color:rgba(var(--v-theme-warning),.06)}
+.ra-folder-chevron{display:inline-flex;align-items:center;justify-content:center;flex:0 0 1.75rem;inline-size:1.75rem;block-size:1.75rem;border-radius:50%;background:rgba(var(--v-theme-primary),.13);color:rgba(var(--v-theme-on-surface),.86);transition:background-color .15s ease}
+.ra-folder-head:hover .ra-folder-chevron{background:rgba(var(--v-theme-primary),.22)}
+.ra-folder-glyph{display:inline-flex;align-items:center;justify-content:center;flex:0 0 2.75rem;inline-size:2.75rem;block-size:2.75rem;border-radius:.75rem;background:rgba(var(--v-theme-primary),.12);box-shadow:inset 0 0 0 1px rgba(var(--v-theme-primary),.08)}
+.ra-folder-head--history .ra-folder-glyph{background:rgba(var(--v-theme-warning),.13);box-shadow:inset 0 0 0 1px rgba(var(--v-theme-warning),.12)}
+.ra-folder-main{display:flex;flex:1 1 18rem;flex-direction:column;gap:.25rem;min-inline-size:0}
+.ra-folder-title-line{display:flex;align-items:center;flex-wrap:wrap;gap:.3rem .5rem;min-inline-size:0}
+.ra-folder-name{overflow-wrap:anywhere;font-size:var(--mp-text-title,1rem);font-weight:650;line-height:1.4;color:rgba(var(--v-theme-on-surface),.92)}
+.ra-folder-path{min-inline-size:0;font-size:.78rem;line-height:1.5;overflow-wrap:anywhere;color:rgba(var(--v-theme-on-surface),.7)}
+.ra-folder-stats{display:flex;align-items:center;flex-wrap:wrap;gap:.3rem .75rem;margin-inline-start:auto;font-size:.75rem;line-height:1.5;font-variant-numeric:tabular-nums;color:rgba(var(--v-theme-on-surface),.78)}
+.ra-folder-stat{display:inline-flex;align-items:center;gap:.22rem;white-space:nowrap}
+.ra-folder-mode-note{display:inline-flex;align-items:center;gap:.35rem;font-size:.8rem;color:rgba(var(--v-theme-on-surface),.78)}
+.ra-folder-batch-btn{letter-spacing:0}
+.ra-folder-batch-btn.v-btn--disabled{opacity:.55}
 .ra-page .ra-record{display:grid;grid-template-columns:36px minmax(16rem,32rem) minmax(0,1fr) minmax(14rem,19rem);align-items:center;gap:.75rem;min-inline-size:0;padding:.625rem 1rem;border:0;border-block-end:1px solid var(--mp-list-row-divider,rgba(var(--v-theme-on-surface),.08));border-radius:0;background:transparent;box-shadow:none;transition:background-color .15s ease}
 .ra-page .ra-record:hover{background:var(--mp-list-row-hover,rgba(var(--v-theme-on-surface),.04))}
+.ra-page .ra-record-row--nested .ra-record{padding-inline-start:3rem;background:rgba(var(--v-theme-on-surface),.012)}
+.ra-page .ra-record-row--nested .ra-record:hover{background:var(--mp-list-row-hover,rgba(var(--v-theme-on-surface),.04))}
 .ra-row-state{display:flex;align-items:center;justify-content:center;min-block-size:36px}
 .ra-cell{display:flex;align-items:center;gap:.625rem;min-inline-size:0;padding-block:.375rem}
 .ra-poster-frame{overflow:hidden;flex:0 0 2.625rem;inline-size:2.625rem;block-size:3.9375rem;max-inline-size:2.625rem;max-block-size:3.9375rem;min-inline-size:2.625rem;min-block-size:3.9375rem;background:rgba(var(--v-theme-on-surface),.08)}
@@ -1217,7 +1309,8 @@ onBeforeUnmount(() => {
   .ra-cell{grid-column:2;grid-row:1}
   .ra-facts{grid-column:3;grid-row:1;align-self:start}
   .ra-paths{grid-column:2 / 4;grid-row:2}
-  .ra-group-note{display:none}
+  .ra-page .ra-record-row--nested .ra-record{padding-inline-start:1.75rem}
+  .ra-folder-stats{margin-inline-start:0;inline-size:100%}
 }
 @media (max-width:520px){
   .ra-poster-frame{flex-basis:2.25rem;inline-size:2.25rem;block-size:3.375rem;max-inline-size:2.25rem;max-block-size:3.375rem;min-inline-size:2.25rem;min-block-size:3.375rem}
