@@ -189,7 +189,8 @@ class PrepareMetaTest(unittest.TestCase):
         class Translator:
             def translate(self, text, **kwargs):
                 calls.append((text, kwargs))
-                return {"Original": "原创标题", "Plot text": "中文剧情简介"}[text]
+                return {"Original": "原创标题", "Plot text": "中文剧情简介",
+                        "剧情": "剧情"}[text]
         engine = self._engine(
             enable_ratings=True, enable_badges=True,
             enable_template=True,
@@ -201,8 +202,12 @@ class PrepareMetaTest(unittest.TestCase):
         entry = types.SimpleNamespace(files=("/dl/DASS-968.mp4", "/dl/DASS-968.chs.srt"))
         meta = self._meta()
         out = engine._prepare_meta(meta, entry, "DASS-968")
-        self.assertEqual([c[0] for c in calls], ["Original", "Plot text"])
-        self.assertEqual(calls[0][1]["target"], "zh-CN")
+        # Even an already-Chinese tag is checked once with automatic language
+        # detection; the translator returns it unchanged.
+        self.assertEqual([c[0] for c in calls], ["剧情", "Original", "Plot text"])
+        call_kwargs = {text: kwargs for text, kwargs in calls}
+        self.assertEqual(call_kwargs["剧情"]["source"], "auto")
+        self.assertEqual(call_kwargs["Original"]["target"], "zh-CN")
         self.assertEqual(out["title"], "DASS-968 原创标题")
         self.assertEqual(out["original_title"], "Original")
         self.assertEqual(out["plot"], "中文剧情简介")

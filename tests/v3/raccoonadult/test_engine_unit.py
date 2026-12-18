@@ -1730,15 +1730,52 @@ class CoverRefreshTest(EngineCase):
         before = engine.store.snapshot()["items"][key].copy()
         client = OfficialClient(primary_error=RuntimeError("provider down"))
         engine = self.engine(client)
-        with patch.object(artwork, "place_metatube_cover") as place:
+        with patch.object(artwork, "fetch_cover",
+                          side_effect=artwork.CoverFetchError("raw down")) as fetch, \
+                patch.object(artwork, "place_metatube_cover",
+                             return_value=None) as place:
             result = engine.refresh_covers(keys=[key])
         self.assertFalse(result["success"])
         self.assertEqual((result["updated"], result["failed"]), (0, 1))
-        self.assertIn("provider down", result["results"][0]["message"])
-        place.assert_not_called()
+        self.assertIn("没有可用的官方封面", result["results"][0]["message"])
+        place.assert_called_once()
+        fetch.assert_not_called()
         after = engine.store.snapshot()["items"][key]
         self.assertEqual(after["poster"], before["poster"])
         self.assertNotIn("cover_refreshed_at", after)
+
+    def test_refresh_primary_missing_uses_raw_official_cover_without_frame(self):
+        engine, _folder, key, _library_dir = self.complete()
+        raw_url = "https://pics.dmm.co.jp/raw-cover.jpg"
+
+        def set_raw_cover(state):
+            state["items"][key]["meta"]["cover"] = raw_url
+            return True
+
+        self.assertTrue(engine.store.mutate(set_raw_cover))
+        client = OfficialClient(primary_error=RuntimeError("primary 404"))
+        engine = self.engine(client)
+        with patch.object(artwork, "fetch_cover",
+                          return_value=b"\xff\xd8\xff\xe0raw-cover") as fetch, \
+                patch.object(artwork, "place_metatube_cover",
+                             return_value="original") as place:
+            result = engine.refresh_covers(keys=[key])
+        self.assertTrue(result["success"], result)
+        self.assertEqual((result["updated"], result["failed"]), (1, 0))
+        # Primary fails, then the raw cover supplies the official backdrop;
+        # no face detection, poster guess or local video frame is requested.
+        self.assertEqual(client.calls[0][0], "primary")
+        self.assertEqual([call[0] for call in client.calls].count("primary"), 1)
+        fetch.assert_called_once_with(raw_url, engine.requester)
+        kwargs = place.call_args.kwargs
+        self.assertIsNone(kwargs["cover_override"])
+        self.assertEqual(kwargs["cover_url"], raw_url)
+        self.assertTrue(kwargs["refresh_existing"])
+        self.assertEqual(kwargs["backdrop_override"],
+                         b"\xff\xd8\xff\xe0raw-cover")
+        row = engine.store.snapshot()["items"][key]
+        self.assertEqual(row["poster"], "original")
+        self.assertIn("cover_refreshed_at", row)
 
     def test_refresh_skips_non_metatube_and_honours_key_filter(self):
         engine, _folder, key, _library_dir = self.complete()
@@ -2449,6 +2486,214 @@ class SummaryEnrichmentTest(EngineCase):
         final = engine.store.snapshot()["items"][key]
         self.assertEqual(final["summary_enrich_status"], "no_source")
         self.assertEqual(final["summary_enriched_at"], 10000 + 7 * 86400)
+
+
+class TitleLocalizationTest(EngineCase):
+    SNOS = "SNOS-491 WELCOME BACK 吉高宁々"
+    SNIS = ("SNIS-778 让我们在学校里和Arina偷偷地发生令人兴奋的性爱吧 "
+            "Arina Hashimoto")
+
+    def _engine(self, mapping, default="错误机器翻译"):
+        class Translator:
+            def __init__(self):
+                self.calls = []
+
+            def translate(self, text, **kwargs):
+                self.calls.append((text, kwargs["source"]))
+                if kwargs["source"] == "en":
+                    return mapping.get(text, text)
+                return default
+
+        translator = Translator()
+        self.config.update(translation_mode="both",
+                           translation_engine="googlefree")
+        engine = self.engine(translator)
+        engine._client_for_config = lambda: translator
+        return engine, translator
+
+    def test_mixed_title_translates_only_latin_prose_and_normalizes_repeated_character(self):
+        mapping = {"WELCOME BACK": "欢迎回来"}
+        engine, translator = self._engine(mapping)
+        localized = engine._localize_title(self.SNOS)
+        self.assertEqual(localized, "SNOS-491 欢迎回来 吉高宁宁")
+        self.assertEqual(translator.calls, [("WELCOME BACK", "en")])
+        # The whole mixed sentence is deliberately never sent to the machine
+        # translator: it turns the Japanese name into a different Chinese name.
+        self.assertFalse(any(text == self.SNOS for text, _source in translator.calls))
+
+    def test_repeated_latin_name_uses_translated_given_name_from_full_name(self):
+        mapping = {
+            "Arina Hashimoto": "桥本有菜",
+            "Arina": "阿瑞娜",
+            "Hashimoto": "桥本",
+        }
+        engine, translator = self._engine(mapping)
+        localized = engine._localize_title(self.SNIS)
+        self.assertEqual(
+            localized,
+            "SNIS-778 让我们在学校里和有菜偷偷地发生令人兴奋的性爱吧 桥本有菜")
+        self.assertTrue(all(source == "en" for _text, source in translator.calls))
+        self.assertIn("Arina Hashimoto", [text for text, _source in translator.calls])
+        self.assertNotIn(self.SNIS, [text for text, _source in translator.calls])
+
+    def test_chinese_title_without_latin_prose_needs_no_translation(self):
+        engine, translator = self._engine({})
+        original = "ROE-587 我与我心爱的女儿的男朋友进行了大规模的痉挛性行为。"
+        self.assertEqual(engine._localize_title(original), original)
+        self.assertEqual(translator.calls, [])
+
+    def test_pure_latin_title_uses_normal_whole_text_flow(self):
+        engine, translator = self._engine({}, default="原创标题")
+        self.assertEqual(engine._localize_title("Original"), "原创标题")
+        self.assertEqual(translator.calls, [("Original", "auto")])
+
+    def test_kana_title_prefers_japanese_source(self):
+        original = ("MIDV-248 创造了新肥皂社的学生会长澪，穿着调皮的服装大显身手！"
+                    "発射无制限サービsu石川澪")
+        clean = "MIDV-248 创造了新肥皂社的学生会长澪，穿着调皮的服装大显身手！发射无限制服务石川澪"
+
+        class Translator:
+            def __init__(self):
+                self.calls = []
+
+            def translate(self, text, **kwargs):
+                self.calls.append((text, kwargs["source"]))
+                return clean if kwargs["source"] == "ja" else original
+
+        translator = Translator()
+        self.config.update(translation_mode="both", translation_engine="googlefree")
+        engine = self.engine(translator)
+        engine._client_for_config = lambda: translator
+        self.assertEqual(engine._localize_title(original), clean)
+        self.assertEqual(translator.calls, [(original, "ja")])
+
+    def test_whole_title_translation_rejects_residual_kana(self):
+        original = "発射無制限サービス"
+        residual = "发射无制限サービsu"
+        clean = "发射无限制服务"
+
+        class Translator:
+            def __init__(self):
+                self.calls = []
+
+            def translate(self, text, **kwargs):
+                self.calls.append((text, kwargs["source"]))
+                if kwargs["source"] == "en":
+                    return clean
+                if kwargs["source"] == "auto":
+                    return residual
+                return original
+
+        translator = Translator()
+        self.config.update(translation_mode="both", translation_engine="googlefree")
+        engine = self.engine(translator)
+        engine._client_for_config = lambda: translator
+        self.assertEqual(engine._localize_title(original), clean)
+        self.assertEqual([source for _text, source in translator.calls], ["ja", "auto", "en"])
+
+    def test_whole_title_translation_also_localizes_remaining_latin_names(self):
+        original = "発射無制限サービス Mio Ishikawa"
+        japanese = "发射无限制服务 Mio Ishikawa"
+        clean = "发射无限制服务 石川澪"
+
+        class Translator:
+            def __init__(self):
+                self.calls = []
+
+            def translate(self, text, **kwargs):
+                self.calls.append((text, kwargs["source"]))
+                if kwargs["source"] == "ja":
+                    return japanese
+                if kwargs["source"] == "en" and text == "Mio Ishikawa":
+                    return "石川澪"
+                return text
+
+        translator = Translator()
+        self.config.update(translation_mode="both", translation_engine="googlefree")
+        engine = self.engine(translator)
+        engine._client_for_config = lambda: translator
+        self.assertEqual(engine._localize_title(original), clean)
+        self.assertEqual(translator.calls, [
+            (original, "ja"), ("Mio Ishikawa", "en"),
+        ])
+
+    def test_title_only_refresh_localizes_legacy_title_without_rewriting_plot(self):
+        initial, _folder, key, _library = self.complete("SNOS-491")
+
+        def seed(state):
+            row = state["items"][key]
+            row["title"] = self.SNOS
+            row["meta"].update(title=self.SNOS, plot="English original plot.",
+                               source="javbus")
+            return True
+
+        self.assertTrue(initial.store.mutate(seed))
+        self.config.update(translation_mode="title",
+                           translation_engine="googlefree")
+
+        class Translator:
+            def __init__(self):
+                self.calls = []
+
+            def translate(self, text, **kwargs):
+                self.calls.append((text, kwargs["source"]))
+                mapping = {"WELCOME BACK": "欢迎回来"}
+                return mapping.get(text, text) if kwargs["source"] == "en" else text
+
+        translator = Translator()
+        engine = self.engine(translator)
+        with patch.object(artwork, "prepare_actor_thumbs", return_value=({}, [])), \
+             patch.object(artwork, "write_metadata_files") as writer:
+            result = engine.refresh_summaries(keys=[key], force=True)
+        self.assertEqual((result["updated"], result["failed"], result["skipped"]),
+                         (1, 0, 0))
+        self.assertEqual(result["results"][0]["status"], "title_localized")
+        row = engine.store.snapshot()["items"][key]
+        self.assertEqual(row["meta"]["title"],
+                         "SNOS-491 欢迎回来 吉高宁宁")
+        self.assertEqual(row["title"], "SNOS-491 欢迎回来 吉高宁宁")
+        status_item = next(item for item in engine.status()["items"]
+                           if item["key"] == key)
+        self.assertEqual(status_item["title"],
+                         "SNOS-491 欢迎回来 吉高宁宁")
+        self.assertEqual(row["meta"]["plot"], "English original plot.")
+        self.assertNotIn("summary_enriched_at", row)
+        self.assertEqual(row["title_localized_at"], 10000)
+        self.assertTrue(translator.calls)
+        self.assertTrue(all(source == "en" for _text, source in translator.calls))
+        written = writer.call_args.args[2]
+        self.assertEqual(written["title"], "SNOS-491 欢迎回来 吉高宁宁")
+        self.assertEqual(written["plot"], "English original plot.")
+
+    def test_title_only_refresh_skips_other_rows_without_touching_foreign_plot(self):
+        initial, _folder, key, _library = self.complete()
+
+        def seed(state):
+            state["items"][key]["meta"].update(
+                title="已有中文标题", plot="English original plot.",
+                source="javbus")
+            return True
+
+        self.assertTrue(initial.store.mutate(seed))
+        self.config.update(translation_mode="title",
+                           translation_engine="googlefree")
+
+        class Translator:
+            def translate(self, text, **kwargs):
+                raise AssertionError("不需要维护标题时不应调用翻译")
+
+        engine = self.engine(Translator())
+        with patch.object(artwork, "write_metadata_files") as writer:
+            result = engine.refresh_summaries(keys=[key], force=True)
+        self.assertTrue(result["success"])
+        self.assertEqual((result["updated"], result["failed"], result["skipped"],
+                          result["attempted"]), (0, 0, 1, 0))
+        self.assertEqual(result["results"][0]["status"], "title_only")
+        row = engine.store.snapshot()["items"][key]
+        self.assertEqual(row["meta"]["title"], "已有中文标题")
+        self.assertEqual(row["meta"]["plot"], "English original plot.")
+        self.assertNotIn("summary_enriched_at", row)
+        writer.assert_not_called()
 
 
 class ChoiceFlowTest(unittest.TestCase):

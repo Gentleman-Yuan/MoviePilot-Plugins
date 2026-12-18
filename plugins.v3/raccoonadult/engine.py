@@ -1407,7 +1407,7 @@ class ScrapeEngine:
                       f"{_one_line(meta.get('title'), 80)}》"
                       + (f"，海报 {poster}" if poster else ""))
 
-    def _translate_text(self, text: str) -> str:
+    def _translate_text(self, text: str, source: str = "auto") -> str:
         features = normalize_features(self.config)
         translated_parts = []
         for part in split_for_translation(text):
@@ -1417,7 +1417,7 @@ class ScrapeEngine:
                     translated = self._client_for_config().translate(
                         part, engine=features["translation_engine"],
                         options=translation_engine_options(self.config),
-                        source="auto", target="zh-CN")
+                        source=source, target="zh-CN")
                     translated = translated.strip() if isinstance(translated, str) else ""
                     if not translated:
                         raise MetatubeProtocolError("MetaTube 翻译返回空文本")
@@ -1445,6 +1445,260 @@ class ScrapeEngine:
                     raise EngineError("MetaTube 翻译网络或服务异常") from last_error
                 raise EngineError("MetaTube 翻译返回了无法识别的数据") from last_error
         return "\n".join(translated_parts)
+
+    def _localize_title(self, text: str) -> str:
+        """Translate title prose without asking a translator to re-language names.
+
+        Mixed Chinese/foreign titles are common in the catalogue.  Sending the
+        whole title to a free translator can silently turn a Japanese name
+        written in kanji into a different Chinese name.  Keep the CJK name
+        intact and translate only isolated Latin prose spans.  For two-word
+        Latin names, prefer the given-name part of the full translated name
+        for a later standalone mention (Arina Hashimoto -> 桥本有菜, Arina ->
+        有菜).  Pure foreign titles still use the normal whole-text path.
+        """
+        original = str(text or "").strip()
+        if not original:
+            return original
+        cjk = re.compile(r"[\u3400-\u9fff]")
+        kana = re.compile(r"[\u3041-\u3096\u30a1-\u30fa\u30fd-\u30ff]")
+        latin = re.compile(
+            r"(?<![A-Za-z0-9-])[A-Za-z][A-Za-z'’]*"
+            r"(?:[ \t]+[A-Za-z][A-Za-z'’]*)*(?![A-Za-z0-9-])")
+        spans = list(dict.fromkeys(
+            match.group(0).strip() for match in latin.finditer(original)))
+        spans = [span for span in spans
+                 if len(span) >= 2 and re.search(r"[AEIOUYaeiouy]", span)]
+
+        def normalize(value: str) -> str:
+            # The Japanese iteration mark belongs to the same family name in
+            # this catalogue (吉高宁々); render its repeated Chinese character.
+            value = re.sub(r"(.)々", r"\1\1", value)
+            return re.sub(r"[ \t]{2,}", " ", value).strip()
+
+        if kana.search(original) or not cjk.search(original) or not spans:
+            if cjk.search(original) and not kana.search(original):
+                return normalize(original)
+            # A title that still contains kana should be sent as Japanese.
+            # Auto-detection often treats the Chinese part as the source and
+            # returns a partial translation with Japanese still embedded.
+            # Never accept such a result just because it also contains CJK.
+            sources = ("ja", "auto", "en") if kana.search(original) else ("auto", "en")
+            for source in sources:
+                translated = self._translate_text(original, source=source).strip()
+                if (translated and translated != original and cjk.search(translated)
+                        and not kana.search(translated)):
+                    localized = normalize(translated)
+                    # A clean Japanese translation can still leave a romanized
+                    # performer name or stray Latin prose.  Run the Latin-span
+                    # pass on that result so those pieces are localized too.
+                    return self._localize_title(localized)
+            return normalize(original)
+
+        candidates = list(spans)
+        standalone = set(spans)
+        for span in spans:
+            words = span.split()
+            # A two-word Latin name is often introduced in full and then
+            # mentioned again by its given name.  Only resolve its parts when
+            # that shorter mention actually occurs; all-caps prose such as
+            # "WELCOME BACK" must not trigger two redundant translations.
+            if len(words) == 2 and any(word in standalone for word in words):
+                candidates.extend(word for word in words if len(word) >= 2)
+        candidates = list(dict.fromkeys(candidates))
+        candidates.sort(key=lambda value: (-len(value.split()), -len(value), value))
+        translated_spans: Dict[str, str] = {}
+        for span in candidates:
+            translated = self._translate_text(span, source="en").strip()
+            if translated and translated != span and cjk.search(translated):
+                translated_spans[span] = translated
+        for span in spans:
+            words = span.split()
+            if len(words) != 2:
+                continue
+            full = translated_spans.get(span)
+            surname = translated_spans.get(words[-1])
+            if full and surname and full.startswith(surname) and len(full) > len(surname):
+                given = full[len(surname):]
+                if cjk.search(given):
+                    translated_spans[words[0]] = given
+        localized = latin.sub(
+            lambda match: translated_spans.get(match.group(0).strip(), match.group(0)),
+            original)
+        return normalize(localized)
+
+    def _title_needs_localization(self, title: str) -> bool:
+        """Whether a stored MetaTube title still needs the title workflow.
+
+        The leading catalogue code is deliberately ignored: ordinary titles
+        such as ``ROE-587 我...`` or an already-localized title must not call
+        the translation gateway again on every scheduled scan.
+        """
+        text = re.sub(r"^\s*[A-Za-z0-9]+-\d+\b\s*", "", str(title or "")).strip()
+        if not text:
+            return False
+        if "々" in text:
+            return True
+        cjk = re.compile(r"[\u3400-\u9fff]")
+        kana = re.compile(r"[\u3041-\u3096\u30a1-\u30fa\u30fd-\u30ff]")
+        if kana.search(text):
+            return True
+        spans = re.findall(
+            r"(?<![A-Za-z0-9-])[A-Za-z][A-Za-z'’]*"
+            r"(?:[ \t]+[A-Za-z][A-Za-z'’]*)*(?![A-Za-z0-9-])", text)
+        return any(len(span) >= 2 and re.search(r"[AEIOUYaeiouy]", span)
+                   for span in spans)
+
+    @staticmethod
+    def _credit_needs_translation(value: Any, *, is_actor: bool = False) -> bool:
+        """Whether an actor name or tag still contains foreign writing.
+
+        Actor names are often Japanese (kana or kanji) or romanised Latin
+        names.  Catalogue tags include identifiers such as ``4K``, ``NTR``
+        and ``SM``; those are labels rather than prose, so leave them alone.
+        Kanji-only names are already readable Chinese characters and must not
+        be sent through a machine translator where a Japanese reading could
+        change the performer's name.
+        """
+        text = str(value or "").strip()
+        if not text:
+            return False
+        if re.search(r"[\u3041-\u3096\u30a1-\u30fa\u30fd-\u30ff]", text):
+            return True
+        cjk_chars = re.findall(r"[\u3400-\u9fff]", text)
+        if is_actor and cjk_chars:
+            # Kanji-only performer names are common in Japanese catalogues,
+            # e.g. 吉沢明歩.  A name written entirely in common Simplified
+            # Chinese characters (三上悠亚 / 演员甲) is already readable and
+            # must not be sent through a Japanese reading.  GB2312 is a
+            # conservative test: simplified names encode, while Japanese
+            # shinjitai such as 沢/歩 and traditional forms do not.
+            for char in cjk_chars:
+                try:
+                    char.encode("gb2312")
+                except UnicodeEncodeError:
+                    return True
+        spans = re.findall(
+            r"(?<![A-Za-z0-9-])[A-Za-z][A-Za-z'’]*"
+            r"(?:[ \t]+[A-Za-z][A-Za-z'’]*)*(?![A-Za-z0-9-])", text)
+        return any(len(span.replace(" ", "")) >= 2
+                   and re.search(r"[AEIOUYaeiouy]", span) for span in spans)
+
+    @staticmethod
+    def _credit_should_translate(value: Any, *, is_actor: bool = False) -> bool:
+        """Whether a credit is a localization candidate.
+
+        Tags written only with Japanese kanji look like Chinese to the script
+        detector (for example ``独占配信`` and ``女子校生``).  Non-actor tags
+        are therefore also sent to automatic language detection when they
+        contain Han characters.  Already-Chinese tags simply come back
+        unchanged.  Performer names are exempt so a casual translation can
+        never rewrite a kanji surname that is already readable.
+        """
+        return (ScrapeEngine._credit_needs_translation(value, is_actor=is_actor)
+                or (not is_actor and bool(re.search(r"[\u3400-\u9fff]", str(value or "")))))
+
+    def _localize_credit_value(self, value: Any, code: str = "",
+                               *, is_actor: bool = False) -> str:
+        """Translate one actor or tag, preserving it when translation fails."""
+        text = " ".join(str(value or "").split())
+        if not self._credit_should_translate(text, is_actor=is_actor):
+            return text
+        cache = getattr(self, "_credit_translation_cache", None)
+        if cache is None:
+            cache = self._credit_translation_cache = {}
+        has_kana = bool(re.search(r"[\u3041-\u3096\u30a1-\u30fa\u30fd-\u30ff]", text))
+        has_cjk = bool(re.search(r"[\u3400-\u9fff]", text))
+        source = "ja" if has_kana or (
+            is_actor and has_cjk) else ("auto" if has_cjk else "en")
+        cache_key = (source, text)
+        if cache_key in cache:
+            return cache[cache_key]
+        translated = text
+        try:
+            candidate = self._translate_text(text, source=source).strip()
+            candidate = candidate.strip(" \t\r\n\"“”『』「」")
+            candidate = re.sub(r"[ \t]{2,}", " ", candidate)
+            if (candidate and candidate != text
+                    # 演员名/标签通常只有一两个字（“枫”“G杯”“S级”），
+                    # 不能用整段简介至少两个汉字的门槛。至少要出现汉字，
+                    # 且不能残留假名或仍需翻译的外文词；if 为空的非法译文
+                    # 仍会被拒绝并保留原文。
+                    and re.search(r"[\u3400-\u9fff]", candidate)
+                    and not re.search(
+                        r"[\u3041-\u3096\u30a1-\u30fa\u30fd-\u30ff]", candidate)
+                    and not self._credit_needs_translation(
+                        candidate, is_actor=is_actor)):
+                translated = candidate
+        except EngineError as exc:
+            self._log(f"{code + '：' if code else ''}演员/标签翻译失败，保留原文（{exc}）",
+                      "warning")
+        # Do not cache a failed/echoed translation: automatic maintenance
+        # should retry it after the cooldown rather than replaying the
+        # original foreign text until the plugin is restarted.
+        if not self._credit_needs_translation(translated, is_actor=is_actor):
+            cache[cache_key] = translated
+        return translated
+
+    def _localize_credits(self, out: Dict[str, Any], code: str = "") -> Dict[str, Any]:
+        """Localize actor names and tags in place according to the mode.
+
+        Only the combined title+synopsis mode localizes performer names and
+        tags.  Title-only and summary-only retain their narrow historical
+        meaning.  Both run on saved rows as well as fresh scrapes.  Returns
+        counters used by the refresh cooldown.
+        """
+        features = normalize_features(self.config)
+        mode = features["translation_mode"]
+        stats = {"attempted": 0, "changed": 0, "failed": 0, "unresolved": 0}
+        fields = ["actors", "tags"] if mode == "both" else []
+        for field in fields:
+            raw = out.get(field)
+            was_string = isinstance(raw, str)
+            values = [raw] if was_string else (list(raw) if isinstance(raw, (list, tuple)) else [])
+            localized = []
+            is_actor = field == "actors"
+            for value in values:
+                original = " ".join(str(value or "").split())
+                if not original:
+                    continue
+                if not self._credit_should_translate(original, is_actor=is_actor):
+                    localized.append(original)
+                    continue
+                stats["attempted"] += 1
+                translated = self._localize_credit_value(
+                    original, code, is_actor=is_actor)
+                if translated != original:
+                    stats["changed"] += 1
+                elif self._credit_needs_translation(original, is_actor=is_actor):
+                    stats["failed"] += 1
+                if self._credit_needs_translation(translated, is_actor=is_actor):
+                    stats["unresolved"] += 1
+                localized.append(translated)
+            unique = list(dict.fromkeys(item for item in localized if item))
+            if was_string:
+                if raw != (unique[0] if unique else ""):
+                    out[field] = unique[0] if unique else ""
+            elif unique != list(raw or []):
+                out[field] = unique
+        return stats
+
+    def _credits_need_localization(self, meta: Dict[str, Any], *,
+                                   include_cjk_tags: bool = False) -> bool:
+        features = normalize_features(self.config)
+        mode = features["translation_mode"]
+        fields = ["actors", "tags"] if mode == "both" else []
+        for field in fields:
+            values = meta.get(field)
+            if isinstance(values, str):
+                values = [values]
+            checker = (self._credit_should_translate
+                       if include_cjk_tags and field == "tags"
+                       else self._credit_needs_translation)
+            if isinstance(values, (list, tuple)) and any(
+                    checker(value, is_actor=(field == "actors")) for value in values):
+                return True
+        return False
 
     def _fill_plot_from_cache(self, out: Dict[str, Any], code: str,
                               diagnostics: Optional[Dict[str, str]] = None) -> bool:
@@ -1541,6 +1795,7 @@ class ScrapeEngine:
             diagnostics["summary_cache_error"] = str(
                 (cache_state or {}).get("summary_cache_error") or "")
         if source != "metatube":
+            self._localize_credits(out, code)
             self._prepare_plot(out, code)
             return out
         original_title = str(out.get("original_title") or "").strip()
@@ -1580,12 +1835,17 @@ class ScrapeEngine:
                 # Preserve order while avoiding duplicate genre tags.
                 out["tags"] = list(dict.fromkeys(replaced))
 
+        # Performer names and tags are displayed verbatim on the dashboard.
+        # Localize the final values after real-name/substitution features so
+        # those user overrides always take precedence over machine output.
+        self._localize_credits(out, code)
+
         mode = features["translation_mode"]
         if mode in ("title", "both"):
             current = str(out.get("title") or "").strip()
-            if current and needs_translation(current):
+            if current:
                 try:
-                    translated = self._translate_text(current).strip()
+                    translated = self._localize_title(current).strip()
                 except EngineError as exc:
                     # Translation is optional enrichment.  Match MetaTube's
                     # official provider: keep the original text and continue
@@ -1938,7 +2198,8 @@ class ScrapeEngine:
         """Repair artwork previously delivered by this plugin.
 
         For MetaTube rows this asks the official primary/backdrop endpoints
-        for the finished artwork instead of re-cropping a raw cover.  Only
+        for the finished artwork and falls back to the untouched official raw
+        cover; it never crops a frame from the video.  Only
         recorded library folders under their current binding are touched;
         every replacement is checked again by the artwork/safety layer.
         """
@@ -2007,10 +2268,14 @@ class ScrapeEngine:
                     if attempted >= max_rows:
                         break
                     attempted += 1
-                    primary = self._image_payload(client.fetch_primary_image(
-                        provider, movie_id, **options))
-                    if not primary:
-                        raise EngineError("官方主图返回的不是有效图片")
+                    primary = b""
+                    try:
+                        primary = self._image_payload(
+                            client.fetch_primary_image(provider, movie_id, **options))
+                    except Exception as exc:
+                        self._log(
+                            f"{name}：官方竖版主图获取失败，回退官方原始封面"
+                            f"（{type(exc).__name__}）", "warning")
                     backdrop = b""
                     if hasattr(client, "fetch_backdrop_image"):
                         try:
@@ -2032,10 +2297,11 @@ class ScrapeEngine:
                         self.requester, lib_dir, stems, binding.library_root,
                         binding.media_profile, cover_url=meta.get("cover") or None,
                         code=row.get("code") or None, name=meta.get("title"),
-                        cover_override=primary, backdrop_override=backdrop or None,
+                        cover_override=primary or None,
+                        backdrop_override=backdrop or None,
                         refresh_existing=True)
                     if poster is None:
-                        raise EngineError("封面未写入")
+                        raise EngineError("没有可用的官方封面，保留现有封面")
                     now = int(self.clock())
 
                     def commit(state, _key=key, _poster=poster, _now=now):
@@ -2088,10 +2354,10 @@ class ScrapeEngine:
                     "message": "正在整理或刷新，请稍后再试"}
         try:
             features = normalize_features(self.config)
-            if features["translation_mode"] not in ("summary", "both"):
+            if features["translation_mode"] not in ("title", "summary", "both"):
                 return {"success": False, "updated": 0, "failed": 0,
                         "skipped": 0, "attempted": 0, "results": [],
-                        "message": "当前翻译模式未包含简介翻译"}
+                        "message": "当前翻译模式未启用标题或简介翻译"}
             snapshot = self.store.snapshot()
             compiled, _errors = self._binding_view()
             requested = ({key for key in keys if isinstance(key, str) and key}
@@ -2136,11 +2402,35 @@ class ScrapeEngine:
                 name = str(row.get("name") or row.get("code") or key)
                 old_plot = clean_plot(old_meta.get("plot") or "")
                 old_is_chinese = bool(old_plot) and is_chinese_plot(old_plot)
+                old_plot_ready = (bool(old_plot) and not needs_translation(old_plot)
+                                  and old_is_chinese)
+                old_title = str(old_meta.get("title") or "").strip()
+                title_pending = bool(
+                    old_title
+                    and features["translation_mode"] in ("title", "both")
+                    and self._title_needs_localization(old_title))
+                title_only = features["translation_mode"] == "title"
+                credits_revision = int(row.get("credits_localize_revision") or 0)
+                credits_unresolved = self._credits_need_localization(
+                    old_meta, include_cjk_tags=credits_revision < 2)
+                credits_checked = int(row.get("credits_localized_at") or 0)
+                credits_bad = row.get("credits_localize_status") in (
+                    "translation_failed", "error")
+                credits_backfill = credits_revision < 2 and credits_unresolved
+                credits_pending = bool(credits_unresolved and (
+                    force or credits_backfill or not credits_checked or (
+                        credits_bad and now - credits_checked >= 6 * 3600)))
+                if title_only and not title_pending and not credits_pending:
+                    skipped += 1
+                    results.append({"key": key, "name": name, "success": False,
+                                    "skipped": True, "status": "title_only",
+                                    "message": "仅标题模式，不处理简介"})
+                    continue
                 # Avoid a forced/misclassified refresh touching a plot that
                 # is positively Chinese.  Force still re-checks it, but its
                 # existing Chinese text is protected below if translation
                 # fails or the translator merely echoes a foreign draft.
-                if not force and old_plot and (
+                if not force and not title_pending and not credits_pending and old_plot and (
                         not needs_translation(old_plot) or old_is_chinese):
                     skipped += 1
                     results.append({"key": key, "name": name, "success": False,
@@ -2148,7 +2438,7 @@ class ScrapeEngine:
                                     "message": "简介已是中文，保留原文"})
                     continue
                 checked_at = int(row.get("summary_enriched_at") or 0)
-                if not force and checked_at:
+                if not force and checked_at and not credits_pending:
                     bad = row.get("summary_enrich_status") in (
                         "translation_failed", "error")
                     if now - checked_at < (6 * 3600 if bad else 7 * 86400):
@@ -2174,6 +2464,84 @@ class ScrapeEngine:
                     stems = _row_library_stems(row, lib_dir, binding.library_root)
                     if not stems:
                         raise EngineError("记录中缺少可验证的视频文件名")
+                    title_changed = False
+                    localized_title = old_title
+                    title_error: Optional[EngineError] = None
+                    if title_pending:
+                        try:
+                            localized = self._localize_title(old_title).strip()
+                            if localized and localized != old_title:
+                                localized_title = localized
+                                title_changed = True
+                        except EngineError as exc:
+                            title_error = exc
+                    candidate = copy.deepcopy(old_meta)
+                    if title_changed:
+                        candidate["title"] = localized_title
+                        if not str(candidate.get("original_title") or "").strip():
+                            candidate["original_title"] = old_title
+                        candidate.pop("title_zh", None)
+                    credits_attempted = bool(credits_pending)
+                    credit_stats = {"attempted": 0, "changed": 0,
+                                    "failed": 0, "unresolved": 0}
+                    if credits_attempted:
+                        credit_stats = self._localize_credits(candidate, code)
+                    credit_changed = credit_stats["changed"] > 0
+                    credit_status = ""
+                    if credits_attempted:
+                        credit_status = ("localized" if credit_stats["unresolved"] == 0
+                                         else "translation_failed")
+                    credit_stamp = int(self.clock()) if credits_attempted else 0
+                    metadata_changed = title_changed or credit_changed
+
+                    def stamp_credits_only(only_status):
+                        """Persist a cooldown stamp when no NFO rewrite is needed."""
+                        if not credits_attempted:
+                            return
+
+                        def commit_credit(state, _key=key, _stamp=credit_stamp):
+                            current = (state.get("items") or {}).get(_key)
+                            if not isinstance(current, dict):
+                                return False
+                            current["credits_localized_at"] = _stamp
+                            current["credits_localize_status"] = only_status
+                            current["credits_localize_revision"] = 2
+                            return True
+
+                        self.store.mutate(commit_credit)
+
+                    if title_only and not metadata_changed:
+                        reason = ("标题翻译失败，已保留原标题（%s）" % title_error
+                                  if title_error is not None else
+                                  ("演员/标签翻译失败，已保留原文"
+                                   if credits_attempted else
+                                   "标题未能完整本地化，已保留原标题"))
+                        if not record_attempt(
+                                key, int(self.clock()), "translation_failed", reason):
+                            stopped = True
+                            break
+                        stamp_credits_only(credit_status)
+                        failed += 1
+                        results.append({
+                            "key": key, "name": name, "success": False,
+                            "status": "translation_failed", "message": reason})
+                        continue
+                    if old_plot_ready and not force and not metadata_changed:
+                        reason = ("标题翻译失败，已保留原标题（%s）" % title_error
+                                  if title_error is not None else
+                                  ("演员/标签翻译失败，已保留原文"
+                                   if credits_attempted else
+                                   "标题未能完整本地化，已保留原标题"))
+                        if not record_attempt(
+                                key, int(self.clock()), "translation_failed", reason):
+                            stopped = True
+                            break
+                        stamp_credits_only(credit_status)
+                        failed += 1
+                        results.append({
+                            "key": key, "name": name, "success": False,
+                            "status": "translation_failed", "message": reason})
+                        continue
                     raw = ""
                     cache_note = ""
                     cache_error: Optional[Exception] = None
@@ -2182,7 +2550,7 @@ class ScrapeEngine:
                     # pick up a newly cached provider).  Other sources keep
                     # their own synopsis; MetaTube's cache is only a source of
                     # missing text, never a replacement for their own plot.
-                    if (old_source == "metatube" or not old_plot) \
+                    if not title_only and (old_source == "metatube" or not old_plot) \
                             and self._source_ready("metatube"):
                         client = self._client_for_config()
                         fetch = getattr(client, "lookup_cached", None)
@@ -2204,8 +2572,70 @@ class ScrapeEngine:
                     if _automatic and self._stop.is_set():
                         stopped = True
                         break
-                    if not raw:
+                    if not raw and not title_only:
                         raw = old_plot
+                    if not raw and metadata_changed:
+                        root = binding.library_root
+                        profile = binding.media_profile
+                        episode_map = None
+                        if profile != "emby" and len(stems) > 1:
+                            parsed_map: Dict[str, Tuple[int, int]] = {}
+                            for stem in stems:
+                                parsed = parse_episode_stem(os.path.basename(stem))
+                                if parsed is not None and parsed[0] == code:
+                                    parsed_map[stem] = (parsed[1], parsed[2])
+                            if len(parsed_map) == len(stems):
+                                episode_map = parsed_map
+                        thumbs, pending_actor_thumbs = artwork.prepare_actor_thumbs(
+                            self.requester, candidate, lib_dir, root)
+                        if _automatic and self._stop.is_set():
+                            stopped = True
+                            break
+                        with self._delivery_commit(ignore_stop=not _automatic) as accepted:
+                            if not accepted:
+                                stopped = True
+                                break
+                            artwork.commit_actor_thumbs(root, thumbs, pending_actor_thumbs)
+                            artwork.write_metadata_files(
+                                lib_dir, stems, candidate, code, thumbs, root=root,
+                                profile=profile, episode_map=episode_map)
+                            stamp = int(self.clock())
+
+                            def commit_title(state, _key=key, _meta=candidate,
+                                             _stamp=stamp,
+                                             _title=title_changed,
+                                             _credit_stamp=credit_stamp,
+                                             _credit_status=credit_status):
+                                current = (state.get("items") or {}).get(_key)
+                                if not isinstance(current, dict):
+                                    return False
+                                current["meta"] = copy.deepcopy(_meta)
+                                if _title:
+                                    current["title"] = str(
+                                        _meta.get("title") or current.get("title") or "")
+                                elif not current.get("title"):
+                                    current["title"] = str(_meta.get("title") or "")
+                                current["actors"] = list(_meta.get("actors") or [])
+                                current["tags"] = list(_meta.get("tags") or [])
+                                if _title:
+                                    current["title_localized_at"] = _stamp
+                                if _credit_stamp:
+                                    current["credits_localized_at"] = _credit_stamp
+                                    current["credits_localize_status"] = _credit_status
+                                    current["credits_localize_revision"] = 2
+                                return True
+
+                            if not self.store.mutate(commit_title):
+                                raise EngineError("刮削记录在标题本地化期间已删除")
+                        updated += 1
+                        result_status = ("title_localized" if title_changed
+                                         else "metadata_localized")
+                        results.append({"key": key, "name": name, "success": True,
+                                        "status": result_status,
+                                        "message": ("标题已本地化并重写 NFO"
+                                                    if title_changed else
+                                                    "演员/标签已翻译并重写 NFO")})
+                        continue
                     if not raw:
                         stamp = int(self.clock())
                         if cache_error is not None:
@@ -2234,10 +2664,9 @@ class ScrapeEngine:
                                         "status": "no_source",
                                     "message": cache_note or "各来源均无简介"})
                         continue
-                    # Prepare a temporary candidate first.  The stored record
-                    # and its NFO must not change until the candidate is
-                    # known to be usable (Chinese or properly translated).
-                    candidate = copy.deepcopy(old_meta)
+                    # `candidate` was prepared above with localized title,
+                    # actors and tags.  Keep those translations; only the
+                    # synopsis is filled in on this path.
                     candidate["plot"] = raw
                     candidate_ok = self._prepare_plot(candidate, code)
                     candidate_plot = clean_plot(candidate.get("plot") or "")
@@ -2303,14 +2732,38 @@ class ScrapeEngine:
                             profile=profile, episode_map=episode_map)
                         status = ("translation_failed" if not translated_ok
                                   and needs_translation(final_plot) else "translated")
+                        if title_changed and raw == old_plot and old_plot_ready \
+                                and not force:
+                            status = "title_localized"
+                        elif credit_changed and final_plot == old_plot \
+                                and old_plot_ready and not force:
+                            status = "credits_localized"
                         stamp = int(self.clock())
 
                         def commit(state, _key=key, _meta=meta, _stamp=stamp,
-                                   _status=status):
+                                   _status=status, _title=title_changed,
+                                   _credit_stamp=credit_stamp,
+                                   _credit_status=credit_status):
                             current = (state.get("items") or {}).get(_key)
                             if not isinstance(current, dict):
                                 return False
                             current["meta"] = copy.deepcopy(_meta)
+                            # 状态页直接读取记录顶层的 title，不能只更新
+                            # meta；否则 NFO 已经是中文标题，刮削页面仍会
+                            # 一直显示刷新前的英文/外文标题。
+                            if _title:
+                                current["title"] = str(
+                                    _meta.get("title") or current.get("title") or "")
+                            elif not current.get("title"):
+                                current["title"] = str(_meta.get("title") or "")
+                            current["actors"] = list(_meta.get("actors") or [])
+                            current["tags"] = list(_meta.get("tags") or [])
+                            if _title:
+                                current["title_localized_at"] = _stamp
+                            if _credit_stamp:
+                                current["credits_localized_at"] = _credit_stamp
+                                current["credits_localize_status"] = _credit_status
+                                current["credits_localize_revision"] = 2
                             current["summary_enriched_at"] = _stamp
                             current["summary_enrich_status"] = _status
                             current.pop("summary_enrich_error", None)
@@ -2323,6 +2776,16 @@ class ScrapeEngine:
                         results.append({"key": key, "name": name,
                                         "success": False, "status": status,
                                         "message": "简介翻译失败，已保留清洗后的原文"})
+                    elif status == "title_localized":
+                        updated += 1
+                        results.append({"key": key, "name": name,
+                                        "success": True, "status": status,
+                                        "message": "标题已本地化并重写 NFO"})
+                    elif status == "credits_localized":
+                        updated += 1
+                        results.append({"key": key, "name": name,
+                                        "success": True, "status": status,
+                                        "message": "演员/标签已翻译并重写 NFO"})
                     else:
                         updated += 1
                         results.append({"key": key, "name": name,

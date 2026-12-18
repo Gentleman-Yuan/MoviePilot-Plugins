@@ -97,15 +97,16 @@ class PlaceMetatubeCoverTest(TempDirCase):
         poster = jpeg_bytes((300, 430), (200, 180, 170))
         requester = object()
         with mock.patch.object(artwork, "fetch_cover", return_value=cover) as fetch, \
-                mock.patch.object(artwork, "detect_faces", return_value=[(0.1, 0.1, 0.2, 0.2, 0.9)]), \
-                mock.patch.object(artwork, "proportion_poster",
-                                  return_value=(poster, {"reason": "ok"})):
+                mock.patch.object(artwork, "detect_faces") as faces, \
+                mock.patch.object(artwork, "proportion_poster") as proportion:
             source = artwork.place_metatube_cover(
                 requester, lib_dir, [stem1, stem2], self.root, "emby",
                 cover_url="https://pics.dmm.co.jp/digital/video/abc.jpg",
                 previews=["https://pics.dmm.co.jp/never-used.jpg"],
                 code="ABC-123", name="ABC-123")
-        self.assertEqual(source, "prop")
+        self.assertEqual(source, "original")
+        faces.assert_not_called()
+        proportion.assert_not_called()
         fetch.assert_called_once_with(
             "https://pics.dmm.co.jp/digital/video/abc.jpg", requester)
         # Both stems get poster + jacket; later stems are hard links.
@@ -113,7 +114,7 @@ class PlaceMetatubeCoverTest(TempDirCase):
         # same-name fanart alias, so it is checked through the aliases below.
         for stem in (stem1, stem2):
             with open(stem + "-poster.jpg", "rb") as fh:
-                self.assertEqual(fh.read(), poster)
+                self.assertEqual(fh.read(), cover)
         with open(stem2 + "-fanart.jpg", "rb") as fh:
             self.assertEqual(fh.read(), cover)
         self.assertEqual(os.stat(stem1 + "-poster.jpg").st_ino,
@@ -142,14 +143,16 @@ class PlaceMetatubeCoverTest(TempDirCase):
         cover = jpeg_bytes((800, 438))
         poster = jpeg_bytes((300, 430), (10, 20, 30))
         with mock.patch.object(artwork, "fetch_cover", return_value=cover), \
-                mock.patch.object(artwork, "detect_faces", return_value=None), \
-                mock.patch.object(artwork, "proportion_poster",
-                                  return_value=(poster, {"reason": "ok"})):
+                mock.patch.object(artwork, "detect_faces") as faces, \
+                mock.patch.object(artwork, "proportion_poster") as proportion:
             source = artwork.place_metatube_cover(
                 None, lib_dir, [stem], self.root, "feiniu",
                 cover_url="https://pics.dmm.co.jp/a.jpg", code="ABC-123")
-        self.assertEqual(source, "prop")
-        self.assertTrue(os.path.isfile(stem + "-poster.jpg"))
+        self.assertEqual(source, "original")
+        faces.assert_not_called()
+        proportion.assert_not_called()
+        with open(stem + "-poster.jpg", "rb") as fh:
+            self.assertEqual(fh.read(), cover)
         self.assertTrue(os.path.isfile(stem + ".jpg"))
         self.assertFalse(os.path.lexists(os.path.join(lib_dir, "folder.jpg")))
         for alias in ("poster.jpg", "backdrop.jpg", "ABC-123-fanart.jpg"):
@@ -170,7 +173,7 @@ class PlaceMetatubeCoverTest(TempDirCase):
             source = artwork.place_metatube_cover(
                 None, lib_dir, [stem], self.root, "feiniu",
                 cover_url="https://pics.dmm.co.jp/a.jpg")
-        self.assertEqual(source, "prop")
+        self.assertEqual(source, "original")
         with open(poster_target, "rb") as fh:
             self.assertEqual(fh.read(), b"keep-existing-poster")
         with open(stem + ".jpg", "rb") as fh:
@@ -350,59 +353,36 @@ class PlaceMetatubeCoverTest(TempDirCase):
                 "feiniu", cover_url=None, previews=["https://pics.dmm.co.jp/p.jpg"]))
         fetch.assert_not_called()
 
-    def test_low_quality_faceless_cover_uses_face_bearing_preview(self):
+    def test_faceless_cover_is_kept_as_official_artwork(self):
         lib_dir = self.make_lib()
         stem = os.path.join(lib_dir, "FC2-PPV-123")
         cover = jpeg_bytes((800, 438), (20, 20, 20))
-        preview_bad = jpeg_bytes((800, 450), (30, 30, 30))
-        preview_good = jpeg_bytes((800, 450), (180, 160, 150))
-        preview_poster = jpeg_bytes((300, 430), (90, 80, 70))
-        urls = {
-            "https://pics.dmm.co.jp/cover.jpg": preview_good,
-            "https://pics.dmm.co.jp/p1.jpg": preview_bad,
-            "https://pics.dmm.co.jp/p2.jpg": preview_good,
-        }
         calls = []
 
         def fetch(url, requester):
             calls.append(url)
-            if url.endswith("cover.jpg"):
-                return cover
-            return urls[url]
-
-        def faces(data):
-            if data == preview_good or data == preview_poster:
-                return [(0.4, 0.2, 0.2, 0.2, 0.9)]
-            return []
-
-        def build(data, code=None, faces=None):
-            if data == preview_good:
-                return preview_poster, "face", {"source_size": [800, 450]}
-            return cover, "original", {"source_size": [800, 438]}
+            return cover
 
         with mock.patch.object(artwork, "fetch_cover", side_effect=fetch), \
-                mock.patch.object(artwork, "detect_faces", side_effect=faces), \
-                mock.patch.object(artwork, "proportion_poster",
-                                  return_value=(None, {"reason": "ratio_reject"})), \
-                mock.patch.object(artwork, "build_poster_detail", side_effect=build):
+                mock.patch.object(artwork, "detect_faces") as faces, \
+                mock.patch.object(artwork, "proportion_poster") as proportion, \
+                mock.patch.object(artwork, "build_poster_detail") as detail:
             source = artwork.place_metatube_cover(
                 None, lib_dir, [stem], self.root, "feiniu",
                 cover_url="https://pics.dmm.co.jp/cover.jpg",
                 previews=["https://pics.dmm.co.jp/p1.jpg",
                           "https://pics.dmm.co.jp/p2.jpg"],
                 code="FC2-PPV-123")
-        self.assertEqual(source, "face-preview")
-        self.assertEqual(calls, [
-            "https://pics.dmm.co.jp/cover.jpg",
-            "https://pics.dmm.co.jp/p1.jpg",
-            "https://pics.dmm.co.jp/p2.jpg",
-        ])
-        with open(stem + "-poster.jpg", "rb") as fh:
-            self.assertEqual(fh.read(), preview_poster)
-        with open(stem + ".jpg", "rb") as fh:
-            self.assertEqual(fh.read(), cover)
+        self.assertEqual(source, "original")
+        self.assertEqual(calls, ["https://pics.dmm.co.jp/cover.jpg"])
+        faces.assert_not_called()
+        proportion.assert_not_called()
+        detail.assert_not_called()
+        for suffix in ("-poster.jpg", ".jpg"):
+            with open(stem + suffix, "rb") as fh:
+                self.assertEqual(fh.read(), cover)
 
-    def test_faceless_cover_without_preview_uses_explicit_source_frame(self):
+    def test_unavailable_official_cover_does_not_extract_local_frame(self):
         lib_dir = self.make_lib()
         stem = os.path.join(lib_dir, "FC2-PPV-123")
         cover = jpeg_bytes((800, 438), (10, 10, 10))
@@ -420,11 +400,12 @@ class PlaceMetatubeCoverTest(TempDirCase):
                 None, lib_dir, [stem], self.root, "feiniu",
                 cover_url="https://pics.dmm.co.jp/cover.jpg",
                 code="FC2-PPV-123", source_video="/downloads/source.mp4")
-        self.assertEqual(source, "frame")
-        frame_mock.assert_called_once()
-        for suffix in ("-poster.jpg", ".jpg"):
-            with open(stem + suffix, "rb") as fh:
-                self.assertEqual(fh.read(), frame)
+        self.assertEqual(source, "original")
+        frame_mock.assert_not_called()
+        with open(stem + "-poster.jpg", "rb") as fh:
+            self.assertEqual(fh.read(), cover)
+        with open(stem + ".jpg", "rb") as fh:
+            self.assertEqual(fh.read(), cover)
 
     def test_faceless_usable_cover_is_not_replaced_by_frame(self):
         """Square/portrait or jacket-cropped covers are already posters."""
@@ -453,7 +434,7 @@ class PlaceMetatubeCoverTest(TempDirCase):
                         previews=["https://pics.dmm.co.jp/preview.jpg"],
                         code="FC2-PPV-123",
                         source_video="/downloads/source.mp4")
-                self.assertEqual(source, kind)
+                self.assertEqual(source, "original")
                 preview_mock.assert_not_called()
                 frame_mock.assert_not_called()
                 for suffix in ("-poster.jpg", ".jpg"):
@@ -539,15 +520,20 @@ class FrameExtractionTest(TempDirCase):
         self.assertEqual(result, {"face": True})
         # First candidate carried a face: one probe + one full-size grab.
         self.assertEqual(len(ffmpeg_calls), 2)
-        for alias in ("poster.jpg", "folder.jpg", "backdrop.jpg",
-                      "ABC-123-fanart.jpg"):
+        for alias in ("poster.jpg", "folder.jpg"):
+            path = os.path.join(lib_dir, alias)
+            self.assertTrue(os.path.isfile(path), alias)
+            with Image.open(path) as poster:
+                self.assertEqual(poster.size, (504, 720), alias)
+        for alias in ("backdrop.jpg", "ABC-123-fanart.jpg"):
             path = os.path.join(lib_dir, alias)
             self.assertTrue(os.path.isfile(path), alias)
             with open(path, "rb") as fh:
                 self.assertEqual(fh.read(), full)
         # Emby keeps the native -poster.jpg but renames the jacket away.
         self.assertFalse(os.path.lexists(stem + ".jpg"))
-        self.assertTrue(os.path.isfile(stem + "-poster.jpg"))
+        with Image.open(stem + "-poster.jpg") as poster:
+            self.assertEqual(poster.size, (504, 720))
 
     def test_no_face_uses_first_non_black_probe_and_marks_face_false(self):
         lib_dir = self.make_lib()
@@ -581,11 +567,32 @@ class FrameExtractionTest(TempDirCase):
                 tool_runner=runner)
         self.assertEqual(result, {"face": False})
         self.assertEqual(full_grabs, ["300.00"])
-        with open(stem + "-poster.jpg", "rb") as fh:
-            self.assertEqual(fh.read(), full)
+        with Image.open(stem + "-poster.jpg") as poster:
+            self.assertEqual(poster.size, (252, 360))
         with open(stem + ".jpg", "rb") as fh:
             self.assertEqual(fh.read(), full)
         self.assertFalse(os.path.lexists(os.path.join(lib_dir, "poster.jpg")))
+
+    def test_frame_poster_centres_faces_or_falls_back_to_middle(self):
+        frame = jpeg_bytes((1000, 500), (120, 130, 140))
+        # Union width 400 exceeds the 350 px poster window, and the right
+        # edge is not at the frame border, so the largest face wins.
+        faces = [(0.10, 0.20, 0.10, 0.10, 0.9),
+                 (0.70, 0.20, 0.10, 0.10, 0.8)]
+        with mock.patch.object(artwork, "detect_faces", return_value=faces):
+            poster, fanart, has_face = artwork._frame_poster_images(
+                frame, faces)
+        self.assertTrue(has_face)
+        self.assertEqual(fanart, frame)
+        with Image.open(io.BytesIO(poster)) as cropped:
+            self.assertEqual(cropped.size, (350, 500))
+        # No reported faces: still produce a portrait poster rather than
+        # putting the full landscape frame into the poster slot.
+        poster, fanart, has_face = artwork._frame_poster_images(frame, None)
+        self.assertFalse(has_face)
+        self.assertEqual(fanart, frame)
+        with Image.open(io.BytesIO(poster)) as cropped:
+            self.assertEqual(cropped.size, (350, 500))
 
     def test_extract_does_not_overwrite_existing_poster(self):
         lib_dir = self.make_lib()

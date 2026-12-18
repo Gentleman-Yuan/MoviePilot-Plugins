@@ -527,85 +527,22 @@ def place_metatube_cover(requester, lib_dir, stems, root, profile="feiniu",
         return None
     cover_url = cover_url.strip()
     try:
-        crop_bytes = fetch_cover(cover_url, requester)
+        cover_bytes = fetch_cover(cover_url, requester)
     except Exception as exc:
         logger.warning("MetaTube 封面下载失败 (%s): %s",
                        type(exc).__name__, exc)
         return None
-    if not crop_bytes:
+    if not cover_bytes:
         return None
 
-    cover_bytes = crop_bytes
-    faces = detect_faces(crop_bytes)
-    poster_try, detail = proportion_poster(crop_bytes)
-    if poster_try is not None:
-        poster_bytes, source = poster_try, "prop"
-        build_detail = detail
-    else:
-        poster_bytes, kind, build_detail = build_poster_detail(
-            crop_bytes, code, faces)
-        source = kind
-    backdrop_bytes = backdrop or crop_bytes
-    if source == "nocrop":
-        # Nothing could be positively established: ship the cover untouched.
-        poster_bytes, source = crop_bytes, "original"
-
-    # Horizontal-cover reuse: a landscape still / jacket-less wide cover
-    # ships whole rather than being cut into a guessed window.
-    reuse_horizontal = False
-    if source not in ("prop", "original", "asis") and build_detail:
-        size = build_detail.get("source_size") or [0, 0]
-        ratio = size[0] / size[1] if size[1] else 0
-        reuse_horizontal = (
-            build_detail.get("image_class") == "still"
-            or (not build_detail.get("layout")
-                and not build_detail.get("panel_confident")
-                and ratio >= 1.65))
-    if reuse_horizontal:
-        poster_bytes, source = crop_bytes, "original"
-        build_detail = dict(build_detail, window=None)
-    else:
-        if faces and source in ("face", "face-wide", "wrap"):
-            poster_faces = detect_faces(poster_bytes)
-            if poster_faces is not None and not poster_faces:
-                first_outcome = (source, tuple(
-                    (build_detail or {}).get("window") or ()))
-                poster_bytes, kind, build_detail = build_poster_detail(
-                    crop_bytes, code, None)
-                source = kind + "-redo"
-                if (kind, tuple((build_detail or {}).get(
-                        "window") or ())) == first_outcome:
-                    frame = (_frame_poster_bytes(source_video, tool_runner)
-                             if source_video else None)
-                    if frame is not None:
-                        poster_bytes = backdrop_bytes = frame
-                        source = "frame"
-                    else:
-                        poster_bytes = crop_bytes
-                        source = "original"
-                elif kind == "center":
-                    frame = (_frame_poster_bytes(source_video, tool_runner)
-                             if source_video else None)
-                    if frame is not None:
-                        poster_bytes = backdrop_bytes = frame
-                        source = "frame"
-        # Only an un-cropped horizontal cover (the "original" fallback) needs a
-        # face-bearing preview or a video frame when no face is detected.  An
-        # already usable poster -- square/portrait "asis", a jacket "panel",
-        # a centered "center"/"wrap" crop or a "prop" -- must stay as it is;
-        # replacing it with a random 16:9 frame is what made FC2 posters ugly.
-        if (cover_bytes is not None and faces is not None and not faces
-                and source == "original"):
-            preview = (_preview_poster(previews, code, requester)
-                       if previews else None)
-            if preview is not None:
-                poster_bytes, source, build_detail = preview
-            else:
-                frame = (_frame_poster_bytes(source_video, tool_runner)
-                         if source_video else None)
-                if frame is not None:
-                    poster_bytes = backdrop_bytes = frame
-                    source = "frame"
+    # A provider cover is already finished artwork.  Ship it untouched in both
+    # slots instead of guessing a crop/face window.  In particular, do not
+    # replace it with a video frame just because it is landscape or has no
+    # detected face: primary 404 and poster extraction are separate failures.
+    # Only when the caller receives None (no official artwork at all) may the
+    # engine fall back to a local frame crop.
+    poster_bytes, source = cover_bytes, "original"
+    backdrop_bytes = backdrop or cover_bytes
 
     # Place <stem>-poster.jpg and <stem>.jpg without replacing existing files,
     # unless this is the explicit repair path for previously placed artwork.
@@ -709,18 +646,86 @@ def _frame_probe_faces(data):
 
 
 def _frame_poster_images(frame, faces=None):
-    """``(poster, fanart, has_face)`` for one extracted frame; no crop."""
+    """``(poster, fanart, has_face)`` for one extracted frame.
+
+    ``fanart`` stays the complete landscape frame for backdrops.  The
+    poster is a portrait crop: centre the detected face union when it
+    fits the classic poster window, otherwise follow the largest face;
+    a faceless frame falls back to the centre window.  The frame is
+    never shipped landscape inside the portrait poster slot because
+    MoviePilot/Emby renders it with large empty bars.
+
+    ``faces`` are normalised ``(x, y, w, h, score)`` fractions from the
+    probe frame.  A bare bool (legacy callers) means only that a face
+    was reported and still gets the safe centre crop.
+    """
     try:
         from PIL import Image
         with Image.open(io.BytesIO(frame)) as image:
             image.verify()
     except Exception:
         return None
-    return frame, frame, bool(faces)
+    has_face = bool(faces)
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(frame)) as image:
+            image.load()
+            width, height = image.size
+            if width <= height:
+                return frame, frame, has_face
+            rgb = image.convert("RGB")
+            target = round(height * _metadata.POSTER_WINDOW_RATIO)
+            faces_px = []
+            if isinstance(faces, (list, tuple)):
+                for face in faces:
+                    if not isinstance(face, (list, tuple)) or len(face) < 4:
+                        continue
+                    try:
+                        x, y, fw, fh = (float(v) for v in face[:4])
+                        score = float(face[4]) if len(face) > 4 else 1.0
+                    except (TypeError, ValueError):
+                        continue
+                    if fw <= 0 or fh <= 0:
+                        continue
+                    faces_px.append((x * width, y * height,
+                                     fw * width, fh * height, score))
+            window = None
+            if faces_px:
+                window = _metadata.face_window(
+                    width, height, faces_px, zone=False)
+                # A face-wide escape keeps more horizontal scenery, but a
+                # landscape result would reintroduce the portrait bars.
+                if window is not None and window[1] - window[0] != target:
+                    window = None
+                if window is None:
+                    largest = max(faces_px, key=lambda f: f[2] * f[3])
+                    centre = largest[0] + largest[2] / 2
+                    x0 = min(max(round(centre - target / 2), 0),
+                             width - target)
+                    window = (x0, x0 + target)
+            else:
+                x0 = max(0, (width - target) // 2)
+                window = (x0, x0 + target)
+            x0, x1 = window
+            out = io.BytesIO()
+            rgb.crop((x0, 0, x1, height)).save(
+                out, "JPEG", quality=88)
+            poster = out.getvalue()
+            with Image.open(io.BytesIO(poster)) as check:
+                check.verify()
+            return poster, frame, has_face
+    except Exception as exc:
+        logger.warning("抽帧海报裁切失败 (%s): %s",
+                       type(exc).__name__, exc)
+        return None
 
 
 def _extract_frame_bytes(ffmpeg, ffprobe, video, tool_runner=None):
-    """``(frame_bytes, has_face)`` for one programme frame, or None."""
+    """``(frame_bytes, normalised_faces)`` for one frame, or None.
+
+    ``normalised_faces`` is the probe's list of face boxes as image
+    fractions, or None when the selected frame had no reported face.
+    """
     duration = _probe_duration(ffprobe, video, tool_runner) if ffprobe else None
     probes = []
     face_hit = None
@@ -765,11 +770,11 @@ def _extract_frame_bytes(ffmpeg, ffprobe, video, tool_runner=None):
                     break
             else:
                 data = probes[0][1]
-        return data, normalised is not None
+        return data, normalised
 
 
 def _frame_poster_bytes(source_video, tool_runner=None):
-    """Face-bearing frame bytes of the explicit source video, or None."""
+    """Portrait face-bearing frame poster of the source video, or None."""
     try:
         if not source_video:
             return None
@@ -782,10 +787,10 @@ def _frame_poster_bytes(source_video, tool_runner=None):
             ffmpeg, shutil.which("ffprobe"), str(source_video), tool_runner)
         if not extracted:
             return None
-        frame, has_face = extracted
-        if not has_face:
+        frame, faces = extracted
+        if not faces:
             return None
-        built = _frame_poster_images(frame, True)
+        built = _frame_poster_images(frame, faces)
         if not built:
             return None
         return built[0]
@@ -799,10 +804,11 @@ def extract_frame_poster(source_video, lib_dir, stems, root, profile="feiniu",
     """Extract a frame from an explicit source video and write its artwork.
 
     The caller passes the download-side source path, so this works even
-    before the library hard link exists.  The frame ships uncropped as
-    both poster and jacket; face detection only selects the frame.  Returns
-    ``{"face": bool}`` or None.  Every failure is a warning and None so a
-    frame problem never blocks metadata delivery.
+    before the library hard link exists.  The portrait poster is cropped
+    around faces (or the centre when none were reported); the fanart keeps
+    the complete landscape frame.  Returns ``{"face": bool}`` or None.
+    Every failure is a warning and None so a frame problem never blocks
+    metadata delivery.
     """
     stems = _primary_version_first(stems)
     try:
@@ -817,8 +823,8 @@ def extract_frame_poster(source_video, lib_dir, stems, root, profile="feiniu",
             ffmpeg, shutil.which("ffprobe"), str(source_video), tool_runner)
         if not extracted:
             return None
-        frame, has_face = extracted
-        built = _frame_poster_images(frame, has_face)
+        frame, faces = extracted
+        built = _frame_poster_images(frame, faces)
         if not built:
             return None
         poster, fanart, has_face = built
