@@ -129,6 +129,7 @@ class PluginActionContractsTest(unittest.TestCase):
             self.retry_calls = []
             self.stop_calls = []
             self.repair_calls = []
+            self.delete_orphan_calls = []
 
         def retry_and_start(self, keys):
             self.retry_calls.append(keys)
@@ -142,6 +143,12 @@ class PluginActionContractsTest(unittest.TestCase):
             self.repair_calls.append((list(codes), action))
             return {"success": True, "changed": len(codes), "items": [],
                     "message": "已移入恢复区，可随时从恢复区找回"}
+
+        def delete_orphans(self, codes):
+            self.delete_orphan_calls.append(list(codes))
+            return {"success": True, "changed": len(codes),
+                    "items": [{"code": code, "action": "deleted"} for code in codes],
+                    "message": "已永久删除未登记残留目录"}
 
     def _plugin(self, running=False):
         plugin = object.__new__(plugin_mod.RaccoonAdult)
@@ -184,11 +191,36 @@ class PluginActionContractsTest(unittest.TestCase):
         plugin = self._plugin()
         routes = {row["path"]: row["summary"] for row in plugin.get_api()}
         self.assertIn("磁盘产物不能恢复为正常刮削记录", routes["/orphans/repair"])
+        self.assertIn("永久删除", routes["/orphans/delete"])
+        self.assertIn("不可恢复", routes["/orphans/delete"])
 
-    def test_dashboard_offers_only_quarantine_for_orphans(self):
+    def test_orphan_delete_rejects_malformed_codes_without_calling_engine(self):
+        plugin = self._plugin()
+        for bad in (None, {}, {"codes": []}, {"codes": "CLA-285"},
+                    {"codes": [1]}, {"codes": ["  "]}, {"codes": ["CLA-285", ""]}):
+            result = plugin.api_delete_orphans(bad)
+            self.assertFalse(result["success"], repr(bad))
+            self.assertEqual(result["changed"], 0)
+            self.assertEqual(result["items"], [])
+        self.assertEqual(plugin._engine.delete_orphan_calls, [])
+
+    def test_orphan_delete_forwards_explicit_directory_names_to_engine(self):
+        plugin = self._plugin()
+        result = plugin.api_delete_orphans({"codes": ["CLA-285"]})
+        self.assertTrue(result["success"])
+        self.assertIn("永久删除", result["message"])
+        self.assertEqual(plugin._engine.delete_orphan_calls, [["CLA-285"]])
+        self.assertEqual(plugin._engine.repair_calls, [])
+
+    def test_dashboard_offers_quarantine_and_explicit_permanent_delete_for_orphans(self):
         dashboard = (PLUGIN_DIR / "src" / "components" / "ScrapeDashboard.vue").read_text(
             encoding="utf-8")
         self.assertIn("codes: [item.code], action: 'quarantine'", dashboard)
+        self.assertIn("`${base.value}/orphans/delete`", dashboard)
+        self.assertIn("codes: [item.code],", dashboard)
+        self.assertIn("永久删除", dashboard)
+        self.assertIn("确认永久删除", dashboard)
+        self.assertIn("此操作不可恢复", dashboard)
         self.assertIn("未登记的媒体库残留目录", dashboard)
         self.assertIn("磁盘产物不能恢复成正常刮削记录", (PLUGIN_DIR / "README.md").read_text(
             encoding="utf-8"))
@@ -339,7 +371,7 @@ class PluginIdentityTest(unittest.TestCase):
         repo_readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
         self.assertEqual(plugin.plugin_name, "浣熊成人刮削增强版")
-        self.assertEqual(plugin.plugin_version, "0.3.22")
+        self.assertEqual(plugin.plugin_version, "0.3.23")
         self.assertEqual(registry["name"], plugin.plugin_name)
         self.assertEqual(registry["version"], plugin.plugin_version)
         self.assertEqual(package["version"], plugin.plugin_version)

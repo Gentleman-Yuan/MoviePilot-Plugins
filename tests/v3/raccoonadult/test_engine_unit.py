@@ -734,6 +734,77 @@ class EngineCase(unittest.TestCase):
         self.assertEqual(ledger[-1]["recovery_path"], path)
         self.assertEqual(fresh.library_orphans()["total"], 0)
 
+    def test_explicit_orphan_delete_removes_only_selected_folder_and_records_audit(self):
+        lib = self._orphan_emby_work("CLA-285")
+        other = self._orphan_emby_work("KEEP-001")
+        fresh = self.engine(FakeClient([]))
+        listed = {item["code"]: item for item in fresh.library_orphans()["items"]}
+        expected_count = listed["CLA-285"]["file_count"]
+        before_items = fresh.store.snapshot()["items"]
+
+        result = fresh.delete_orphans(["CLA-285"])
+
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["changed"], 1)
+        self.assertEqual(result["problems"], [])
+        self.assertEqual(result["items"][0]["action"], "deleted")
+        self.assertEqual(result["items"][0]["file_count"], expected_count)
+        self.assertFalse(lib.exists())
+        self.assertTrue((other / "tvshow.nfo").is_file())
+        state = fresh.store.snapshot()
+        self.assertEqual(state["items"], before_items)
+        self.assertEqual(len(state["orphan_deletions"]), 1)
+        record = state["orphan_deletions"][0]
+        self.assertEqual((record["code"], record["binding_id"], record["reason"]),
+                         ("CLA-285", "anime", "explicit_orphan_delete"))
+        self.assertEqual((record["lib_dir"], record["file_count"]),
+                         (str(lib), expected_count))
+        self.assertEqual(record["at"], 10000)
+        self.assertIn("永久删除", state["logs"][-1]["message"])
+        self.assertEqual([item["code"] for item in fresh.library_orphans()["items"]],
+                         ["KEEP-001"])
+
+    def test_orphan_delete_rejects_bad_or_ambiguous_selection_without_touching_files(self):
+        lib = self._orphan_emby_work("CLA-285")
+        fresh = self.engine(FakeClient([]))
+        for bad in (None, [], "CLA-285", [1], ["  "], ["CLA-285", ""]):
+            result = fresh.delete_orphans(bad)
+            self.assertFalse(result["success"], repr(bad))
+            self.assertEqual(result["changed"], 0)
+        result = fresh.delete_orphans(["../CLA-285", "CLA-285.bak"])
+        self.assertFalse(result["success"])
+        self.assertEqual(result["changed"], 0)
+        self.assertTrue((lib / "tvshow.nfo").is_file())
+        self.assertNotIn("orphan_deletions", fresh.store.snapshot())
+
+    def test_orphan_delete_never_touches_a_referenced_library_folder(self):
+        lib = self._orphan_emby_work("CLA-285")
+        fresh = self.engine(FakeClient([]))
+        fresh.store.mutate(lambda state: state["items"].__setitem__(
+            "anime:CLA-285", {"lib_dir": str(lib), "status": "done"}) or True)
+        self.assertEqual(fresh.library_orphans()["total"], 0)
+        result = fresh.delete_orphans(["CLA-285"])
+        self.assertFalse(result["success"])
+        self.assertEqual(result["changed"], 0)
+        self.assertTrue((lib / "tvshow.nfo").is_file())
+        self.assertIn("anime:CLA-285", fresh.store.snapshot()["items"])
+        self.assertNotIn("orphan_deletions", fresh.store.snapshot())
+
+    def test_orphan_delete_refuses_symlink_inside_folder_and_keeps_all_files(self):
+        lib = self._orphan_emby_work("CLA-285")
+        outside = self.root / "outside.txt"
+        outside.write_bytes(b"must survive")
+        (lib / "escape-link").symlink_to(outside)
+        fresh = self.engine(FakeClient([]))
+        result = fresh.delete_orphans(["CLA-285"])
+        self.assertFalse(result["success"])
+        self.assertEqual(result["changed"], 0)
+        self.assertTrue(result["problems"])
+        self.assertTrue((lib / "tvshow.nfo").is_file())
+        self.assertTrue((lib / "CLA-285 S01E01.mp4").is_file())
+        self.assertEqual(outside.read_bytes(), b"must survive")
+        self.assertNotIn("orphan_deletions", fresh.store.snapshot())
+
     def test_orphan_migration_conflict_leaves_every_old_file_untouched(self):
         lib = self._orphan_emby_work()
         conflict = lib / "SSIS-001 - 版本2.mp4"

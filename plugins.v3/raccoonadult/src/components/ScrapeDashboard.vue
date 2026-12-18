@@ -49,6 +49,7 @@ const orphans = ref([])
 const orphanLoading = ref(false)
 const orphanBusy = ref('')
 const orphanConfirm = ref(null)
+const orphanDeleteConfirm = ref(null)
 
 const matchOpen = ref(false)
 const matchTarget = ref(null)
@@ -390,6 +391,28 @@ async function repairOrphan(item) {
 function askOrphan(item) {
   if (orphanBusy.value) return
   orphanConfirm.value = item
+}
+async function deleteOrphan(item) {
+  if (!item || orphanBusy.value) return
+  orphanBusy.value = 'delete:' + item.code
+  try {
+    const res = unwrap(await props.api.post(`${base.value}/orphans/delete`, {
+      codes: [item.code],
+    }))
+    if (res?.success === false) throw new Error(res?.message || '删除未完成')
+    notify(res?.message || '已永久删除残留目录')
+    orphanDeleteConfirm.value = null
+    await Promise.all([load(true), loadOrphans()])
+  } catch (e) {
+    notify('删除未完成：' + errorText(e), 'error')
+    await loadOrphans()
+  } finally {
+    orphanBusy.value = ''
+  }
+}
+function askOrphanDelete(item) {
+  if (orphanBusy.value || running.value) return
+  orphanDeleteConfirm.value = item
 }
 function scheduleLoad(delay) {
   const timer = setTimeout(() => {
@@ -888,7 +911,7 @@ onBeforeUnmount(() => {
         <div>
           <div class="font-weight-medium">发现 {{ orphans.length }} 个未登记的媒体库残留目录</div>
           <div class="text-caption text-medium-emphasis">
-            磁盘上有产物，但当前没有正常的刮削记录。磁盘产物不能恢复成正常刮削记录，它们不会计入成功，也不会自动入库；可确认后把整个目录移入恢复区，文件不会删除。
+            磁盘上有产物，但当前没有正常的刮削记录。磁盘产物不能恢复成正常刮削记录，它们不会计入成功，也不会自动入库；可确认后把整个目录移入恢复区，文件不会删除；也可二次确认后永久删除该目录。
           </div>
         </div>
         <v-progress-circular v-if="orphanLoading" size="18" width="2" indeterminate />
@@ -910,6 +933,16 @@ onBeforeUnmount(() => {
             title="把整个目录移出媒体库到可恢复区，不删除文件"
             @click="askOrphan(item)"
           >移入恢复区</v-btn>
+          <v-btn
+            size="small"
+            variant="tonal"
+            color="error"
+            prepend-icon="mdi-delete-forever-outline"
+            :loading="orphanBusy === 'delete:' + item.code"
+            :disabled="Boolean(orphanBusy) || running"
+            title="永久删除该媒体库残留目录及其中的文件，不可恢复"
+            @click="askOrphanDelete(item)"
+          >永久删除</v-btn>
         </div>
       </div>
     </v-card>
@@ -1289,6 +1322,29 @@ onBeforeUnmount(() => {
             :loading="orphanBusy === 'quarantine:' + orphanConfirm.code"
             @click="repairOrphan(orphanConfirm)"
           >移入恢复区</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+
+    <v-dialog :model-value="Boolean(orphanDeleteConfirm)" max-width="580" :persistent="Boolean(orphanBusy)" @update:model-value="v => { if (!v) orphanDeleteConfirm = null }">
+      <v-card v-if="orphanDeleteConfirm" rounded="lg">
+        <v-card-title class="text-subtitle-1 font-weight-bold">永久删除这个未登记残留目录？</v-card-title>
+        <v-card-text>
+          <p class="mb-2">{{ orphanDeleteConfirm.binding_name }} / {{ orphanDeleteConfirm.name }}（{{ orphanDeleteConfirm.video_count }} 个视频 / {{ orphanDeleteConfirm.file_count }} 个文件）将从磁盘永久删除。</p>
+          <div class="text-caption text-medium-emphasis mb-2 ra-orphan-path" :title="orphanDeleteConfirm.lib_dir">{{ orphanDeleteConfirm.lib_dir }}</div>
+          <p class="text-error mb-2">此操作不可恢复，不会移入恢复区。只删除该媒体库残留目录，不改动下载源、Transmission 任务、其他媒体库目录或刮削记录。</p>
+        </v-card-text>
+        <v-card-actions class="pa-4 pt-0">
+          <v-spacer />
+          <v-btn variant="text" :disabled="Boolean(orphanBusy)" @click="orphanDeleteConfirm = null">取消</v-btn>
+          <v-btn
+            color="error"
+            variant="flat"
+            prepend-icon="mdi-delete-forever-outline"
+            :loading="orphanBusy === 'delete:' + orphanDeleteConfirm.code"
+            :disabled="Boolean(orphanBusy)"
+            @click="deleteOrphan(orphanDeleteConfirm)"
+          >确认永久删除</v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>

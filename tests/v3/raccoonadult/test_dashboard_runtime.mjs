@@ -20,9 +20,13 @@ test('成功信封解出 data；原始对象和空值保持兼容', () => {
   assert.equal(unwrapDashboardResponse(null), undefined)
 })
 
-test('未登记残留目录请求只能移入恢复区，界面不再提供磁盘恢复或入库入口', async () => {
+test('未登记残留目录提供移入恢复区与显式永久删除，不提供磁盘恢复或入库入口', async () => {
   const source = await readFile(new URL('../../../plugins.v3/raccoonadult/src/components/ScrapeDashboard.vue', import.meta.url), 'utf8')
   assert.match(source, /codes:\s*\[item\.code\],\s*action:\s*'quarantine'/)
+  assert.match(source, /\/orphans\/delete/)
+  assert.match(source, /永久删除/)
+  assert.match(source, /确认永久删除/)
+  assert.match(source, /此操作不可恢复/)
   assert.match(source, /未登记的媒体库残留目录/)
   assert.match(source, /磁盘产物不能恢复成正常刮削记录/)
   assert.doesNotMatch(source, /item\.recoverable|restoreLabel/)

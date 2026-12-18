@@ -2629,6 +2629,94 @@ class ScrapeEngine:
             "problems": problems,
         }
 
+    def delete_orphans(self, codes: List[str]) -> Dict[str, Any]:
+        """Permanently delete explicitly selected, untracked library folders.
+
+        The selection is resolved again from the live inventory: only direct
+        children of a configured library root which have no state reference,
+        contain at least one video, and map unambiguously to a requested code
+        are eligible.  ``remove_path`` refuses symlinks and special files.
+        Download sources, other library folders and scrape history are never
+        modified.  This is irreversible; it never falls back to quarantine.
+        """
+        if (not isinstance(codes, list) or not codes
+                or not all(isinstance(code, str) and code.strip() for code in codes)):
+            return {"success": False, "changed": 0, "items": [],
+                    "message": "codes 必须是非空的孤立目录名称列表"}
+        wanted = set(code.strip() for code in codes)
+        if not self._acquire_sync():
+            return {"success": False, "changed": 0, "items": [],
+                    "message": "正在整理或匹配，请稍后再处理孤立目录"}
+        done = []
+        problems = []
+        try:
+            compiled, _errors = self._binding_view()
+            findings = self._orphan_findings(self.store.snapshot(), compiled)
+            by_code = {info["code"]: (info, entry, recovery)
+                       for info, entry, recovery in findings}
+            # Overlapping bindings can expose the same code more than once.
+            # Never pick a folder arbitrarily when the target is ambiguous.
+            for info, _entry, _recovery in findings:
+                if sum(1 for item, _, _ in findings if item["code"] == info["code"]) > 1:
+                    by_code.pop(info["code"], None)
+            for code in sorted(wanted):
+                found = by_code.get(code)
+                if not found:
+                    problems.append(f"{code}：目录已变化、不存在或目标不唯一")
+                    continue
+                info, entry, _recovery = found
+                try:
+                    existed = remove_path(entry.path, entry.binding.library_root)
+                except SafetyError as exc:
+                    problems.append(f"{code}：{exc}")
+                    continue
+                except OSError as exc:
+                    problems.append(f"{code}：删除失败（{type(exc).__name__}）")
+                    continue
+                if not existed:
+                    problems.append(f"{code}：目录已不存在")
+                    continue
+                record = {
+                    "code": code, "name": entry.name,
+                    "binding_id": entry.binding.id, "lib_dir": entry.path,
+                    "file_count": info.get("file_count", 0),
+                    "reason": "explicit_orphan_delete", "at": int(self.clock()),
+                }
+
+                def commit_deletion(state, item=record):
+                    ledger = state.get("orphan_deletions")
+                    if not isinstance(ledger, list):
+                        ledger = []
+                        state["orphan_deletions"] = ledger
+                    ledger.append(dict(item))
+                    del ledger[:-200]
+                    return True
+
+                done.append({"code": code, "action": "deleted",
+                             "lib_dir": entry.path,
+                             "file_count": info.get("file_count", 0)})
+                try:
+                    self.store.mutate(commit_deletion)
+                except Exception as exc:
+                    # The filesystem deletion already happened.  Report it
+                    # truthfully and do not claim that it was rolled back.
+                    problems.append(
+                        f"{code}：目录已永久删除，但审计记录写入失败（{type(exc).__name__}）")
+                    self.logger.error(f"[浣熊] {code} 永久删除后审计记录写入失败: {exc}")
+                    continue
+                self._log(
+                    f"{code}：未登记残留目录已永久删除（{entry.path}，"
+                    f"{info.get('file_count', 0)} 个文件）", "info")
+        finally:
+            self._active.release()
+        return {
+            "success": bool(done) and not problems,
+            "changed": len(done), "items": done,
+            "message": ("；".join(problems) if problems else
+                         f"已永久删除未登记残留目录 {len(done)} 个"),
+            "problems": problems,
+        }
+
     def _record(self, entry: DownloadEntry, *, status: str, stage: str = "",
                 reason: str = "", code: str = "", meta: Optional[Dict[str, Any]] = None,
                 manifest: str = "", lib_dir: str = "", poster: str = "",
