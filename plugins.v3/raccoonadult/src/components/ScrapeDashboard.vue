@@ -42,8 +42,13 @@ const deleteSubmitLabel = computed(() => {
   if (deleteSource.value && deleteDestination.value) return '删除记录和文件'
   if (deleteSource.value) return '删除记录和源文件'
   if (deleteDestination.value) return '删除记录和媒体库文件'
-  return '仅删除记录'
+  return '删除记录并移出独占目录'
 })
+// 无状态行的媒体库目录只在显式请求下改变；检查本身严格只读。
+const orphans = ref([])
+const orphanLoading = ref(false)
+const orphanBusy = ref('')
+const orphanConfirm = ref(null)
 
 const matchOpen = ref(false)
 const matchTarget = ref(null)
@@ -355,6 +360,45 @@ async function load(silent = false) {
     if (!disposed && loadGate.isCurrent(token)) loading.value = false
   }
 }
+async function loadOrphans() {
+  if (!props.api?.get || orphanLoading.value) return
+  orphanLoading.value = true
+  try {
+    const res = unwrap(await props.api.get(`${base.value}/orphans`))
+    if (disposed) return
+    if (res?.success === false) throw new Error(res?.message || '读取无记录目录失败')
+    orphans.value = Array.isArray(res?.items) ? res.items : []
+  } catch (e) {
+    if (!disposed) notify('检查无记录目录失败：' + errorText(e), 'error')
+  } finally {
+    if (!disposed) orphanLoading.value = false
+  }
+}
+async function repairOrphan(item, action) {
+  if (!item || orphanBusy.value) return
+  orphanBusy.value = action + ':' + item.code
+  try {
+    const res = unwrap(await props.api.post(`${base.value}/orphans/repair`, {
+      codes: [item.code], action,
+    }))
+    if (res?.success === false) throw new Error(res?.message || '处理未完成')
+    notify(res?.message || (action === 'adopt' ? '已恢复刮削记录' : '已移入恢复区'))
+    orphanConfirm.value = null
+    await Promise.all([load(true), loadOrphans()])
+  } catch (e) {
+    notify('处理未完成：' + errorText(e), 'error')
+  } finally {
+    orphanBusy.value = ''
+  }
+}
+function askOrphan(item, action) {
+  if (orphanBusy.value) return
+  if (action === 'quarantine') {
+    orphanConfirm.value = item
+    return
+  }
+  repairOrphan(item, action)
+}
 function scheduleLoad(delay) {
   const timer = setTimeout(() => {
     loadTimers.delete(timer)
@@ -368,6 +412,9 @@ function clearLoadTimers() {
 }
 async function post(path, payload = {}) {
   return unwrap(await props.api.post(`${base.value}${path}`, payload))
+}
+async function refreshDashboard() {
+  await Promise.all([load(), loadOrphans()])
 }
 async function runNow() {
   if (action.value || retrying.value || manualPending.value) return
@@ -516,6 +563,7 @@ async function confirmDelete() {
     invalidatePosters([removedKey])
     notify(result.message || '已删除刮削记录')
     await load(true)
+    await loadOrphans()
   } catch (e) {
     notify('删除失败：' + errorText(e), 'error')
   } finally {
@@ -642,6 +690,7 @@ let pollTimer = null
 onMounted(() => {
   disposed = false
   load()
+  loadOrphans()
   watch(visibleItems, loadVisiblePosters, { immediate: true })
   pollTimer = setInterval(() => {
     if (!document.hidden && !matchOpen.value) load(true)
@@ -824,7 +873,7 @@ onBeforeUnmount(() => {
           :disabled="Boolean(action)"
           title="刷新刮削记录"
           aria-label="刷新刮削记录"
-          @click="load()"
+          @click="refreshDashboard"
         >
           <v-icon icon="mdi-refresh" />
         </v-btn>
@@ -840,6 +889,49 @@ onBeforeUnmount(() => {
       <div class="font-weight-medium">当前配置有 {{ problems.length }} 项需要处理</div>
       <div v-for="(p, i) in problems" :key="i" class="text-caption">{{ p }}</div>
     </v-alert>
+
+    <v-card v-if="orphans.length" variant="outlined" rounded="lg" class="ra-orphans">
+      <div class="ra-orphans-head">
+        <v-icon icon="mdi-folder-alert-outline" color="warning" />
+        <div>
+          <div class="font-weight-medium">发现 {{ orphans.length }} 个没有刮削记录的媒体库目录</div>
+          <div class="text-caption text-medium-emphasis">
+            磁盘上有视频，但状态里没有对应记录。检查不会改动文件；可明确操作，避免出现无法管理的孤立产物。
+          </div>
+        </div>
+        <v-progress-circular v-if="orphanLoading" size="18" width="2" indeterminate />
+      </div>
+      <div v-for="item in orphans" :key="item.binding_id + ':' + item.lib_dir" class="ra-orphan-row">
+        <div class="ra-orphan-info">
+          <div class="font-weight-medium">{{ item.title || item.name }} <span class="text-medium-emphasis">· {{ item.code }}</span></div>
+          <div class="text-caption text-medium-emphasis">{{ item.binding_name }} · {{ item.video_count }} 个视频 / {{ item.file_count }} 个文件</div>
+          <div class="text-caption text-medium-emphasis ra-orphan-path" :title="item.lib_dir">{{ item.lib_dir }}</div>
+        </div>
+        <div class="ra-orphan-actions">
+          <v-btn
+            v-if="item.recoverable"
+            size="small"
+            variant="tonal"
+            color="primary"
+            prepend-icon="mdi-file-restore-outline"
+            :loading="orphanBusy === 'adopt:' + item.code"
+            :disabled="Boolean(orphanBusy) || running"
+            title="仅在 NFO 可由当前插件格式精确复现且文件校验通过时恢复记录"
+            @click="askOrphan(item, 'adopt')"
+          >恢复记录</v-btn>
+          <v-btn
+            size="small"
+            variant="tonal"
+            color="warning"
+            prepend-icon="mdi-folder-move-outline"
+            :loading="orphanBusy === 'quarantine:' + item.code"
+            :disabled="Boolean(orphanBusy) || running"
+            title="把整个目录移出媒体库到可恢复区，不删除文件"
+            @click="askOrphan(item, 'quarantine')"
+          >移入恢复区</v-btn>
+        </div>
+      </div>
+    </v-card>
 
     <v-table v-if="!status && loading" class="ra-history-table ra-history-table--loading">
       <div class="ra-loading"><v-progress-circular indeterminate color="primary" size="34" /><span>正在读取刮削记录…</span></div>
@@ -1146,7 +1238,7 @@ onBeforeUnmount(() => {
         <v-divider />
         <v-card-text>
           <v-alert type="warning" variant="tonal" density="compact" class="mb-4">
-            删除后无法恢复。请选择是否同时删除下载源和媒体库文件；未勾选的文件会保留。
+            请选择是否同时删除下载源和媒体库文件。不勾选“删除媒体库文件”时，独占的作品目录会从媒体库移入恢复区，不会被销毁；仍被其他记录引用的目录会保留。
           </v-alert>
           <div class="ra-delete-option">
             <v-checkbox
@@ -1181,7 +1273,7 @@ onBeforeUnmount(() => {
             <div v-if="deleteTarget.lib_dir" class="ra-delete-path" :title="deleteTarget.lib_dir">{{ deleteTarget.lib_dir }}</div>
           </div>
           <div class="text-caption text-medium-emphasis mt-3">
-            不勾选任何文件时只删除这条记录，下载文件与媒体库文件都会保留。
+            不勾选任何文件时，下载源不动；独占的媒体库目录会移入同级的隐藏目录 <code>.raccoonadult-recovery</code>，不再出现在 Emby/飞牛媒体库中。恢复区文件目前需要从磁盘手动取回。
           </div>
         </v-card-text>
         <v-card-actions class="pa-4 pt-0">
@@ -1195,6 +1287,27 @@ onBeforeUnmount(() => {
             :loading="deleteSubmitting"
             @click="confirmDelete"
           >{{ deleteSubmitLabel }}</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+
+    <v-dialog :model-value="Boolean(orphanConfirm)" max-width="560" @update:model-value="v => { if (!v) orphanConfirm = null }">
+      <v-card v-if="orphanConfirm" rounded="lg">
+        <v-card-title class="text-subtitle-1 font-weight-bold">把孤立目录移入恢复区？</v-card-title>
+        <v-card-text>
+          <p class="mb-2">{{ orphanConfirm.binding_name }} / {{ orphanConfirm.name }}（{{ orphanConfirm.file_count }} 个文件）会从媒体库移出，不再出现在 Emby/飞牛中。</p>
+          <p class="text-medium-emphasis mb-0">文件不会被删除，可在媒体库根目录同级的 <code>.raccoonadult-recovery</code> 中取回。本操作不会改动下载源或其他记录。</p>
+        </v-card-text>
+        <v-card-actions class="pa-4 pt-0">
+          <v-spacer />
+          <v-btn variant="text" :disabled="Boolean(orphanBusy)" @click="orphanConfirm = null">取消</v-btn>
+          <v-btn
+            color="warning"
+            variant="flat"
+            prepend-icon="mdi-folder-move-outline"
+            :loading="orphanBusy === 'quarantine:' + orphanConfirm.code"
+            @click="repairOrphan(orphanConfirm, 'quarantine')"
+          >移入恢复区</v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>
@@ -1312,6 +1425,15 @@ onBeforeUnmount(() => {
   .ra-page .ra-record-row--nested .ra-record{padding-inline-start:1.75rem}
   .ra-folder-stats{margin-inline-start:0;inline-size:100%}
 }
+/* 无记录目录是待判断的异常，不伪装成普通历史记录或完成项。 */
+.ra-orphans{margin:0 0 12px;border-color:rgba(var(--v-theme-warning),.38);background:rgba(var(--v-theme-warning),.045)}
+.ra-orphans-head{display:flex;align-items:flex-start;gap:10px;padding:12px 14px;border-bottom:1px solid rgba(var(--v-theme-warning),.16)}
+.ra-orphans-head>div{flex:1 1 auto;min-inline-size:0}
+.ra-orphan-row{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 14px;padding:11px 14px}
+.ra-orphan-row+.ra-orphan-row{border-top:1px solid rgba(var(--v-theme-on-surface),.08)}
+.ra-orphan-info{flex:1 1 210px;min-inline-size:0}
+.ra-orphan-path{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ra-orphan-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
 @media (max-width:520px){
   .ra-poster-frame{flex-basis:2.25rem;inline-size:2.25rem;block-size:3.375rem;max-inline-size:2.25rem;max-block-size:3.375rem;min-inline-size:2.25rem;min-block-size:3.375rem}
   .ra-identity strong{font-size:.92rem}

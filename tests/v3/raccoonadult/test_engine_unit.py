@@ -591,75 +591,96 @@ class EngineCase(unittest.TestCase):
             os.link(source, lib / alias)
         return lib
 
-    def test_orphan_tv_form_folder_is_merged_without_any_state_row(self):
-        lib = self._orphan_emby_work("CLA-285")
-        self.assertEqual(len(self.engine(FakeClient([])).store.snapshot()["items"]), 0)
-        video1 = lib / "CLA-285 S01E01.mp4"
-        video2 = lib / "CLA-285 S01E02.mp4"
-        inodes = [video1.stat().st_ino, video2.stat().st_ino]
-        poster1 = lib / "CLA-285 S01E01-poster.jpg"
-        poster_inode = poster1.stat().st_ino
-        fresh = self.engine(FakeClient([]))
-        run = fresh.run_once()
-        self.assertEqual(run["migrated_versions"], 1)
-        self.assertEqual((run["processed"], run["failed"]), (0, 0))
-        first = lib / "CLA-285 - 版本1.mp4"
-        second = lib / "CLA-285 - 版本2.mp4"
-        self.assertEqual([first.stat().st_ino, second.stat().st_ino], inodes)
-        self.assertEqual(first.read_bytes(), b"orphan-video\x01")
-        self.assertEqual(second.read_bytes(), b"orphan-video\x02")
-        self.assertFalse((lib / "CLA-285 S01E01.mp4").exists())
-        self.assertFalse((lib / "CLA-285 S01E02.mp4").exists())
-        for old in ("CLA-285 S01E01.nfo", "CLA-285 S01E02.nfo", "tvshow.nfo",
-                    "CLA-285 S01E01-poster.jpg", "CLA-285 S01E02-fanart.jpg"):
-            self.assertFalse((lib / old).exists(), old)
-        self.assertEqual((lib / "CLA-285 - 版本1.chs.srt").read_text(encoding="utf-8"),
-                         "subtitle")
-        self.assertEqual((lib / "CLA-285 - 版本1-poster.jpg").stat().st_ino,
-                         poster_inode)
-        for alias in ("poster.jpg", "folder.jpg"):
-            self.assertEqual((lib / alias).stat().st_ino, poster_inode)
-        fanart = lib / "CLA-285 - 版本1-fanart.jpg"
-        self.assertEqual((lib / "backdrop.jpg").stat().st_ino, fanart.stat().st_ino)
-        movie_nfo = lib / "movie.nfo"
-        version_nfo = lib / "CLA-285 - 版本1.nfo"
-        self.assertEqual(movie_nfo.stat().st_ino, version_nfo.stat().st_ino)
-        nfo = movie_nfo.read_text(encoding="utf-8")
-        self.assertIn("<movie>", nfo)
-        self.assertIn("无记录旧作品", nfo)
-        self.assertIn("<actor><name>演员甲</name>", nfo)
-        self.assertNotIn("<episode>", nfo)
-        # Migration is a filesystem repair, not a new scrape: no duplicate
-        # catalog row or invented metadata is stored.
-        self.assertEqual(fresh.store.snapshot()["items"], {})
-        again = fresh.run_once()
-        self.assertEqual(again["migrated_versions"], 0)
-        self.assertEqual([first.stat().st_ino, second.stat().st_ino], inodes)
-        self.assertEqual((lib / "poster.jpg").stat().st_ino, poster_inode)
+    def _recoverable_orphan_work(self, code="FC2-PPV-1234567"):
+        """A plugin movie-form product whose state row was lost."""
+        lib = self.root / "library" / code
+        lib.mkdir()
+        stem = str(lib / code)
+        Path(stem + ".mp4").write_bytes(b"recoverable-video")
+        artwork.write_metadata_files(
+            str(lib), [stem],
+            {"title": "可还原的作品", "plot": "磁盘上已有的完整简介",
+             "date": "2024-05-01", "maker": "片商", "actors": ["演员乙"],
+             "tags": ["剧情", "高清"], "source": "metatube",
+             "metatube_id": "abc123", "metatube_provider": "javbus"},
+            code, [], root=str(self.root / "library"), profile="emby")
+        return lib
 
-    def test_orphan_migration_resumes_after_video_rename_before_nfo_rewrite(self):
-        lib = self._orphan_emby_work()
-        # Simulate a crash after artwork and the first video were moved but
-        # before the second video, NFOs, aliases and cleanup were finished.
-        (lib / "SSIS-001 S01E01-poster.jpg").rename(
-            lib / "SSIS-001 - 版本1-poster.jpg")
-        (lib / "SSIS-001 S01E01-fanart.jpg").rename(
-            lib / "SSIS-001 - 版本1-fanart.jpg")
-        (lib / "SSIS-001 S01E01.chs.srt").rename(
-            lib / "SSIS-001 - 版本1.chs.srt")
-        (lib / "SSIS-001 S01E01.mp4").rename(lib / "SSIS-001 - 版本1.mp4")
-        poster_inode = (lib / "SSIS-001 - 版本1-poster.jpg").stat().st_ino
+    def test_orphans_are_visible_read_only_and_never_rewritten_by_scan(self):
+        lib = self._orphan_emby_work("CLA-285")
         fresh = self.engine(FakeClient([]))
+        before = {p.name: (p.stat().st_ino, p.read_bytes()) for p in lib.iterdir()}
         run = fresh.run_once()
-        self.assertEqual(run["migrated_versions"], 1)
-        self.assertTrue((lib / "SSIS-001 - 版本1.mp4").is_file())
-        self.assertTrue((lib / "SSIS-001 - 版本2.mp4").is_file())
-        self.assertFalse((lib / "SSIS-001 S01E02.mp4").exists())
-        self.assertFalse((lib / "tvshow.nfo").exists())
-        self.assertFalse((lib / "SSIS-001 S01E01.nfo").exists())
-        self.assertEqual((lib / "poster.jpg").stat().st_ino, poster_inode)
-        self.assertEqual((lib / "SSIS-001 - 版本2.chs.srt").exists(), False)
-        self.assertTrue((lib / "SSIS-001 - 版本2-poster.jpg").is_file())
+        self.assertEqual((run["migrated_versions"], run["processed"], run["failed"]),
+                         (0, 0, 0))
+        self.assertEqual(fresh.store.snapshot()["items"], {})
+        listed = fresh.library_orphans()
+        self.assertTrue(listed["success"])
+        self.assertEqual(listed["total"], 1)
+        info = listed["items"][0]
+        self.assertEqual((info["code"], info["name"], info["video_count"]),
+                         ("CLA-285", "CLA-285", 2))
+        # 旧 TV 形态的 NFO 无法由当前 movie 序列化器精确重放：只能提示
+        # 人工选择恢复区，不能猜测着为它补一条“完成”记录。
+        self.assertFalse(info["recoverable"])
+        self.assertEqual({p.name: (p.stat().st_ino, p.read_bytes())
+                          for p in lib.iterdir()}, before)
+        # 只读巡检不能把无记录目录当普通历史记录，也不能再次修改其文件。
+        self.assertEqual(fresh.status()["items"], [])
+
+    def test_explicit_orphan_adopt_restores_real_row_without_changing_files(self):
+        lib = self._recoverable_orphan_work("FC2-PPV-1234567")
+        (lib / ".DS_Store").write_bytes(b"nas-hidden-metadata")
+        links_before = {p.name: (p.stat().st_ino, p.stat().st_nlink)
+                        for p in lib.iterdir() if p.name != ".DS_Store"}
+        fresh = self.engine(FakeClient([]))
+        result = fresh.repair_orphans(["FC2-PPV-1234567"], "adopt")
+        self.assertTrue(result["success"], result)
+        self.assertEqual((result["changed"], result["problems"]), (1, []))
+        key = "anime:FC2-PPV-1234567"
+        row = fresh.store.snapshot()["items"][key]
+        self.assertEqual((row["binding_id"], row["name"], row["code"], row["status"]),
+                         ("anime", "FC2-PPV-1234567", "FC2-PPV-1234567", "done"))
+        self.assertEqual(row["lib_dir"], str(lib))
+        self.assertEqual(set(row["files"]), set(links_before))
+        self.assertEqual(row["files"], {name: name for name in links_before})
+        self.assertEqual((lib / ".DS_Store").read_bytes(), b"nas-hidden-metadata")
+        self.assertEqual(fresh.library_orphans()["total"], 0)
+        self.assertEqual({p.name: (p.stat().st_ino, p.stat().st_nlink)
+                          for p in lib.iterdir() if p.name != ".DS_Store"}, links_before)
+        # 再有扫描不应重复入库或改写已恢复的记录。
+        self.assertEqual(fresh.run_once()["processed"], 0)
+        self.assertEqual(len(fresh.store.snapshot()["items"]), 1)
+
+    def test_orphan_adopt_refuses_foreign_or_incomplete_nfo(self):
+        lib = self._orphan_emby_work("CLA-285")
+        (lib / "movie.nfo").write_text("<movie><title>别的来源</title></movie>", encoding="utf-8")
+        fresh = self.engine(FakeClient([]))
+        listed = fresh.library_orphans()
+        self.assertFalse(listed["items"][0]["recoverable"])
+        result = fresh.repair_orphans(["CLA-285"], "adopt")
+        self.assertFalse(result["success"])
+        self.assertEqual(result["changed"], 0)
+        self.assertIn("不能无歧义", result["message"])
+        self.assertEqual(fresh.store.snapshot()["items"], {})
+        self.assertTrue(lib.is_dir())
+
+    def test_explicit_orphan_quarantine_moves_only_folder_and_records_path(self):
+        lib = self._orphan_emby_work("CLA-285")
+        expected = {p.name: p.read_bytes() for p in lib.iterdir()}
+        fresh = self.engine(FakeClient([]))
+        result = fresh.repair_orphans(["CLA-285"], "quarantine")
+        self.assertTrue(result["success"], result)
+        path = result["items"][0]["recovery_path"]
+        moved = Path(path)
+        self.assertFalse(lib.exists())
+        self.assertTrue(moved.is_dir())
+        self.assertEqual(os.path.dirname(moved), str(self.root / ".raccoonadult-recovery"))
+        self.assertEqual({p.name: p.read_bytes() for p in moved.iterdir()}, expected)
+        ledger = fresh.store.snapshot()["quarantine"]
+        self.assertEqual(ledger[-1]["reason"], "orphan")
+        self.assertEqual(ledger[-1]["recovery_path"], path)
+        self.assertEqual(fresh.library_orphans()["total"], 0)
 
     def test_orphan_migration_conflict_leaves_every_old_file_untouched(self):
         lib = self._orphan_emby_work()
@@ -1041,17 +1062,43 @@ class EngineCase(unittest.TestCase):
         self.assertFalse(engine.running)
         self.assertTrue(engine.status()["last_run"]["finished_at"])
 
-    def test_delete_record_only_keeps_source_and_library(self):
+    def test_delete_record_only_quarantines_exclusive_library_folder(self):
         engine, folder, key, lib = self.complete()
+        video = lib / "SSIS-001.mp4"
+        source_inode = (folder / "movie.mp4").stat().st_ino
+        video_before = video.read_bytes()
         result = engine.delete(key)
-        self.assertTrue(result["success"])
-        self.assertEqual(result["history"], "deleted")
-        self.assertEqual(result["source"], "not_requested")
-        self.assertEqual(result["destination"], "not_requested")
-        self.assertIn("未删除文件", result["message"])
-        self.assertTrue((folder / "movie.mp4").is_file())
-        self.assertTrue((lib / "SSIS-001.mp4").is_file())
+        self.assertTrue(result["success"], result)
+        self.assertEqual((result["history"], result["source"], result["destination"]),
+                         ("deleted", "not_requested", "quarantined"))
+        self.assertNotIn("_quarantine_path", result)
+        self.assertIn(".raccoonadult-recovery", result["message"])
+        self.assertTrue(folder.is_dir() and (folder / "movie.mp4").is_file())
+        self.assertEqual((folder / "movie.mp4").stat().st_ino, source_inode)
+        self.assertFalse(lib.exists())
+        ledger = engine.store.snapshot()["quarantine"]
+        self.assertEqual(len(ledger), 1)
+        moved = Path(ledger[0]["recovery_path"])
+        self.assertEqual(os.path.dirname(moved), str(self.root / ".raccoonadult-recovery"))
+        self.assertEqual((moved / "SSIS-001.mp4").read_bytes(), video_before)
         self.assertEqual(engine.status()["items"], [])
+
+    def test_delete_record_only_keeps_library_shared_by_another_row(self):
+        engine, folder, key, lib = self.complete("SSIS-001")
+        snapshot = engine.store.snapshot()
+        row = snapshot["items"][key]
+        shared_key = "anime:共享版本"
+        shared = copy.deepcopy(row)
+        shared.update(name="共享版本", updated_at=row["updated_at"] + 1)
+        snapshot["items"][shared_key] = shared
+        self.assertTrue(engine.store.mutate(lambda state: state.update(snapshot) or True))
+        result = engine.delete(key)
+        self.assertTrue(result["success"], result)
+        self.assertEqual((result["history"], result["destination"]), ("deleted", "shared"))
+        self.assertIn("文件保留", result["message"])
+        self.assertTrue((lib / "SSIS-001.mp4").is_file())
+        self.assertEqual(list(engine.store.snapshot()["items"]), [shared_key])
+        self.assertNotIn("quarantine", engine.store.snapshot())
 
     def test_delete_source_and_library_tree_together(self):
         engine, folder, key, lib = self.complete()
@@ -1589,7 +1636,7 @@ class CoverRefreshTest(EngineCase):
         self.assertTrue(skipped["results"][0]["skipped"])
         place.assert_not_called()
 
-    def test_legacy_binding_row_uses_matching_configured_root_for_cover(self):
+    def test_legacy_binding_row_is_rebound_and_uses_matching_root_for_cover(self):
         engine, _folder, key, library_dir = self.complete()
         legacy_id = "legacy-adult-wuma"
         legacy_key = legacy_id + ":" + key.split(":", 1)[1]
@@ -1608,14 +1655,18 @@ class CoverRefreshTest(EngineCase):
             return True
 
         self.assertTrue(engine.store.mutate(migrate))
-        target = library_dir / "SSIS-001-poster.jpg"
-        target.write_bytes(b"\xff\xd8\xff\xe0old")
-        self.assertEqual(engine.poster_path(legacy_key), str(target))
+        # 已完成的历史产物属于与当时目录完全一致的当前唯一绑定，不能继续
+        # 挂在已移除的 legacy binding 或分到“未绑定”历史组。
         client = OfficialClient(self.PRIMARY, self.BACKDROP)
         engine = self.engine(client)
+        self.assertEqual(len(engine.status()["items"]), 1)
+        self.assertEqual(engine.status()["items"][0]["binding_id"], "anime")
+        target = library_dir / "SSIS-001-poster.jpg"
+        target.write_bytes(b"\xff\xd8\xff\xe0old")
+        self.assertEqual(engine.poster_path(key), str(target))
         with patch.object(artwork, "place_metatube_cover",
                           return_value="primary") as place:
-            result = engine.refresh_covers(keys=[legacy_key])
+            result = engine.refresh_covers(keys=[key])
         self.assertTrue(result["success"])
         self.assertEqual((result["updated"], result["failed"]), (1, 0))
         self.assertEqual(client.calls, [
@@ -1624,8 +1675,8 @@ class CoverRefreshTest(EngineCase):
         ])
         self.assertEqual(place.call_args.args[4], "emby")
         self.assertTrue(place.call_args.kwargs["refresh_existing"])
-        row = engine.store.snapshot()["items"][legacy_key]
-        self.assertEqual(row["binding_id"], legacy_id)
+        row = engine.store.snapshot()["items"][key]
+        self.assertEqual(row["binding_id"], "anime")
         self.assertEqual(row["poster"], "primary")
 
     def test_removed_binding_row_cannot_use_unconfigured_root_for_cover(self):

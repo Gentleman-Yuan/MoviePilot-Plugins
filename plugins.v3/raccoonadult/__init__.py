@@ -37,7 +37,7 @@ class RaccoonAdult(_PluginBase):
     plugin_name = "浣熊成人刮削增强版"
     plugin_desc = "JavDB / MetaTube / ThePornDB 多源刮削，多下载/媒体库目录绑定，硬链接入库"
     plugin_icon = "raccoonadult.png"
-    plugin_version = "0.3.20"
+    plugin_version = "0.3.21"
     plugin_author = "feng & Muse"
     author_url = "https://github.com/amufeng/MoviePilot-Plugins"
     plugin_config_prefix = "raccoonadult_"
@@ -286,7 +286,11 @@ class RaccoonAdult(_PluginBase):
             {"path": "/retry", "endpoint": self.api_retry, "methods": ["POST"],
              "auth": "bear", "summary": "重试失败条目"},
             {"path": "/items", "endpoint": self.api_delete, "methods": ["DELETE"],
-             "auth": "bear", "summary": "删除刮削记录及可选的源文件或媒体库文件"},
+             "auth": "bear", "summary": "删除刮削记录；独占媒体库目录默认移入恢复区"},
+            {"path": "/orphans", "endpoint": self.api_orphans, "methods": ["GET"],
+             "auth": "bear", "summary": "只读检查无刮削记录的媒体库目录"},
+            {"path": "/orphans/repair", "endpoint": self.api_repair_orphans, "methods": ["POST"],
+             "auth": "bear", "summary": "显式恢复可证明的产物记录或隔离孤立目录"},
             {"path": "/search", "endpoint": self.api_search, "methods": ["POST"],
              "auth": "bear", "summary": "搜索多源候选影片"},
             {"path": "/manual_match", "endpoint": self.api_manual_match, "methods": ["POST"],
@@ -378,6 +382,35 @@ class RaccoonAdult(_PluginBase):
         if not self.get_state():
             status["problems"] = list(status.get("problems") or []) + ["插件未启用"]
         return status
+
+    def api_orphans(self) -> Dict[str, Any]:
+        if self._engine is None:
+            return {"success": False, "items": [], "total": 0,
+                    "message": "引擎尚未初始化"}
+        if not self.get_state():
+            return {"success": False, "items": [], "total": 0,
+                    "message": "插件未启用"}
+        return self._engine.library_orphans()
+
+    def api_repair_orphans(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        if self._engine is None:
+            return {"success": False, "changed": 0, "items": [],
+                    "message": "引擎尚未初始化"}
+        if not self.get_state():
+            return {"success": False, "changed": 0, "items": [],
+                    "message": "插件未启用"}
+        body = payload if isinstance(payload, dict) else {}
+        action = body.get("action")
+        codes = body.get("codes")
+        if action not in ("adopt", "quarantine") or not isinstance(codes, list) \
+                or not codes or not all(
+                    isinstance(code, str) and code.strip() for code in codes):
+            return {"success": False, "changed": 0, "items": [],
+                    "message": "action 必须是 adopt 或 quarantine，codes 必须是非空目录名称列表"}
+        result = self._engine.repair_orphans(codes, action)
+        return {"success": bool(result.get("success")),
+                "message": str(result.get("message") or ""),
+                "data": result}
 
     def api_run(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if self._engine is None:

@@ -85,6 +85,157 @@ class DestinationPlan:
     first_source: str
 
 
+_RECOVERABLE_UID_SOURCES = {
+    "javdb": "javdb", "metatube": "metatube",
+    "theporndb": "theporndb", "javrate": "javrate",
+    "pornhub": "pornhub", "faphouse": "faphouse",
+    "myfans": "myfans", "filename": "filename",
+}
+
+
+def _xml_tree(value):
+    """Comparable XML shape, independent of entity spelling/whitespace."""
+    return (value.tag, tuple(sorted(value.attrib.items())),
+            (value.text or "").strip(),
+            tuple(_xml_tree(child) for child in list(value)))
+
+
+def recover_movie_nfo(lib_dir: str, code: str) -> Optional[Dict[str, Any]]:
+    """Rebuild metadata only when the on-disk NFO is exactly our movie format.
+
+    This is deliberately narrower than a generic Kodi importer.  A folder
+    with no state row is untrusted; recovering an arbitrary hand-written
+    NFO would silently bless it as plugin-owned.  We therefore parse only
+    evidenced fields, reserialize with this plugin's own writer, and require
+    the XML tree to be structurally identical.  No network or file writes.
+    """
+    if (not isinstance(code, str) or not code
+            or code != os.path.basename(code) or "\x00" in code):
+        return None
+    path = os.path.join(lib_dir, "movie.nfo")
+    try:
+        mode = os.lstat(path)
+        if (not stat.S_ISREG(mode.st_mode) or stat.S_ISLNK(mode.st_mode)
+                or mode.st_size > 2 * 1024 * 1024):
+            return None
+        with open(path, "rb") as stream:
+            raw = stream.read(2 * 1024 * 1024 + 1)
+        if len(raw) > 2 * 1024 * 1024:
+            return None
+        original_tree = ET.fromstring(raw.decode("utf-8-sig"))
+        if original_tree.tag != "movie":
+            return None
+        def texts(tag):
+            return [str(node.text or "").strip() for node in
+                    list(original_tree) if node.tag == tag]
+        def first(tag):
+            values = texts(tag)
+            return values[0] if values and values[0] else ""
+        title = first("title")
+        uid = original_tree.find("uniqueid")
+        if not title or uid is None:
+            return None
+        identity = str(uid.text or "").strip()
+        source = _RECOVERABLE_UID_SOURCES.get(str(uid.get("type") or ""))
+        if source is None or not identity:
+            return None
+        meta: Dict[str, Any] = {"source": source}
+        if source == "metatube":
+            meta["metatube_id"] = identity
+        elif source == "theporndb":
+            meta["tpdb_id"] = identity
+        elif source == "javrate":
+            meta["javrate_id"] = identity
+        elif source in ("pornhub", "faphouse"):
+            meta["site_id"] = identity
+        elif source == "myfans":
+            meta["myfans_id"] = identity
+        original = first("originaltitle")
+        if original:
+            meta.update(title_zh=title, original_title=original, title=original)
+        else:
+            meta["title"] = title
+        for tag, key in (("tagline", "tagline"), ("plot", "plot"),
+                         ("trailer", "trailer"),
+                         ("premiered", "date"), ("studio", "maker"),
+                         ("set", "series")):
+            value = first(tag)
+            if value:
+                meta[key] = value
+        if texts("plot") and texts("outline") and first("plot") != first("outline"):
+            return None
+        directors = list(dict.fromkeys(filter(None, texts("director"))))
+        if directors:
+            meta["director"] = directors
+        rating = first("rating")
+        if rating:
+            nested = original_tree.find("ratings/rating")
+            provider = str(nested.get("name") or "") if nested is not None else ""
+            try:
+                number = float(rating)
+                if not (number > 0):
+                    return None
+            except ValueError:
+                return None
+            if provider == "metatube":
+                meta["metatube_rating"] = number
+            else:
+                meta["score"] = number
+        actors: List[str] = []
+        actor_thumbs: Dict[str, str] = {}
+        for actor in original_tree.findall("actor"):
+            name = str(actor.findtext("name") or "").strip()
+            if not name:
+                continue
+            actors.append(name)
+            thumb = str(actor.findtext("thumb") or "").strip()
+            if thumb:
+                actor_thumbs[name] = thumb
+        if actors:
+            meta["actors"] = actors
+        tags = list(filter(None, texts("genre")))
+        if tags:
+            meta["tags"] = tags
+        try:
+            replay = adult.serialize_nfo(meta, code, actor_thumbs)
+            if _xml_tree(ET.fromstring(replay)) != _xml_tree(original_tree):
+                return None
+        except (ET.ParseError, TypeError, ValueError, AttributeError):
+            return None
+        return {"meta": meta, "source": source, "title": title}
+    except (OSError, UnicodeError, ET.ParseError):
+        return None
+
+
+def _scan_library_entry(binding: Binding, name: str) -> Optional[DownloadEntry]:
+    """Read one direct child of a library root without following links."""
+    root = binding.library_root
+    path = os.path.join(root, name)
+    try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return None
+        validate_path(path, root, include_root=False)
+        files: List[str] = []
+        for directory, dirs, filenames in os.walk(path, followlinks=False):
+            validate_path(directory, root, include_root=False)
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".")
+                             and not os.path.islink(os.path.join(directory, d)))
+            for filename in sorted(filenames):
+                if _is_ignored(filename):
+                    continue
+                child = os.path.join(directory, filename)
+                mode = os.lstat(child).st_mode
+                if stat.S_ISREG(mode) and not stat.S_ISLNK(mode):
+                    validate_path(child, root, include_root=False)
+                    files.append(child)
+        return DownloadEntry(binding=binding, name=name, path=path,
+                             is_dir=True, files=tuple(files),
+                             key=binding.id + ":" + name)
+    except (OSError, SafetyError):
+        return None
+
+
 def _one_line(value: Any, limit: int = 240) -> str:
     text = " ".join(str(value or "").split())
     return text[:limit]
@@ -522,8 +673,11 @@ class ScrapeEngine:
         binding's row for the same work folder.  A legacy completion was
         also sometimes left beside a newer failed row (for example after a
         renewed token), making a healthy library file look like a failure.
-        A lone legacy row is left untouched: it is still a valid, refreshable
-        mapping for older releases that intentionally kept that id.
+        A lone completed row is rebound to the one active binding that owns
+        its direct-child library folder.  Leaving it under the retired id
+        would make a real, finished work look like unattached history and
+        would also prevent later deletion from retiring its folder safely.
+        Rows whose folder is outside every current root are left alone.
         This is a metadata-only reconciliation: source and library files
         are never renamed or removed here.
         """
@@ -611,6 +765,32 @@ class ScrapeEngine:
                     done_dirs.setdefault(location, set()).add(pending_key)
                     changes["adopted"] += 1
                     continue
+                # A lone finished legacy row is not history: the work still
+                # lives directly under this active binding.  Rebind it (and
+                # canonicalise its key when free) so it is listed normally
+                # and future scans/deletes reach the same row.
+                if not code or os.path.basename(location) != code:
+                    continue
+                name = row.get("name")
+                if not isinstance(name, str) or not name:
+                    name = code
+                canonical = binding.id + ":" + name
+                if canonical != key and canonical in items:
+                    continue
+                rebound = copy.deepcopy(row)
+                rebound.update({
+                    "binding_id": binding.id,
+                    "binding_name": binding.name,
+                    "name": name,
+                })
+                if canonical != key:
+                    items.pop(key, None)
+                    items[canonical] = rebound
+                    done_dirs.setdefault(location, set()).discard(key)
+                else:
+                    items[key] = rebound
+                done_dirs.setdefault(location, set()).add(canonical)
+                changes["rebound"] = changes.get("rebound", 0) + 1
             return changes
 
         changes = self.store.mutate(mutate, save=False)
@@ -2060,9 +2240,12 @@ class ScrapeEngine:
         Only one path is ever deleted per side: the recorded download entry
         (``download_root/name``) and the recorded work directory
         (``lib_dir``).  Both are revalidated against their configured roots.
-        A failed file deletion keeps the history row so no orphan is left
-        untracked; a missing path counts as already deleted.  The engine lock
-        is held for the whole operation, so scans/matches cannot race it.
+        A failed file deletion keeps the history row. A missing path counts
+        as already deleted. With neither file checkbox, an exclusive library
+        folder is atomically moved to a hidden recovery area outside Emby's
+        library: deleting history must not leave an untracked, playable
+        folder. A folder shared by another row is never moved. The engine
+        lock is held for the whole operation, so nothing can race it.
         """
         result = {
             "success": False, "message": "", "history": "retained",
@@ -2075,6 +2258,7 @@ class ScrapeEngine:
             result["message"] = "正在整理或匹配，请稍后再删除"
             return result
         try:
+            self._quarantine_path = ""
             snapshot = self.store.snapshot()
             items = snapshot.get("items") or {}
             row = items.get(key)
@@ -2094,13 +2278,32 @@ class ScrapeEngine:
                     snapshot, key, row, binding)
                 if problem:
                     problems.append(f"媒体库：{problem}")
+            elif not problems:
+                result["destination"], problem = self._quarantine_destination(
+                    snapshot, key, row, binding)
+                if self._quarantine_path:
+                    result["_quarantine_path"] = self._quarantine_path
+                if problem:
+                    problems.append(f"媒体库：{problem}")
             if problems:
                 result["message"] = "；".join(problems) + "。刮削记录已保留"
                 self._log(f"删除未完成（已保留记录）：{result['message']}", "warning")
                 return result
 
+            recovered_to = result.pop("_quarantine_path", "")
             def mutate(state):
                 (state.get("items") or {}).pop(key, None)
+                if recovered_to:
+                    ledger = state.setdefault("quarantine", [])
+                    if isinstance(ledger, list):
+                        ledger.append({
+                            "key": key, "code": str(row.get("code") or ""),
+                            "name": str(row.get("name") or ""),
+                            "binding_id": str(row.get("binding_id") or ""),
+                            "original_path": str(row.get("lib_dir") or ""),
+                            "recovery_path": recovered_to, "at": int(self.clock()),
+                        })
+                        del ledger[:-200]
                 return True
 
             self.store.mutate(mutate)
@@ -2111,10 +2314,16 @@ class ScrapeEngine:
             if delete_destination:
                 parts.append("媒体库目录已删除" if result["destination"] == "deleted"
                              else "媒体库目录已不存在")
+            elif result["destination"] == "quarantined":
+                parts.append(f"媒体库目录已移入恢复区（恢复路径：{recovered_to}）")
+            elif result["destination"] == "shared":
+                parts.append("媒体库目录仍由其他刮削记录引用，文件保留")
+            elif result["destination"] == "already_missing":
+                parts.append("媒体库目录已不存在")
             result["success"] = True
             result["history"] = "deleted"
             result["message"] = ("；".join(parts) + "，已删除刮削记录"
-                                 if parts else "已删除刮削记录（未删除文件）")
+                                 if parts else "已删除刮削记录")
             self._log(f"{result['message']}：{_one_line(row.get('name'), 120)}")
             return result
         finally:
@@ -2166,6 +2375,254 @@ class ScrapeEngine:
         except OSError as exc:
             return "failed", f"无法删除媒体库目录（{type(exc).__name__}）"
         return ("deleted" if existed else "already_missing"), ""
+
+    def _quarantine_destination(self, snapshot: Dict[str, Any], key: str,
+                                row: Dict[str, Any],
+                                binding: Optional[Binding]) -> Tuple[str, str]:
+        """Retire an exclusive library folder without destroying its bytes."""
+        lib_dir = row.get("lib_dir")
+        if not isinstance(lib_dir, str) or not lib_dir.strip():
+            return "already_missing", ""
+        if binding is None:
+            return "failed", "所属目录绑定已移除或停用，无法验证媒体库目录"
+        root = binding.library_root
+        target = os.path.abspath(lib_dir)
+        if os.path.dirname(target) != os.path.abspath(root):
+            return "failed", "登记的媒体库目录不是该绑定下的作品目录，拒绝移动"
+        for other_key, other in (snapshot.get("items") or {}).items():
+            if other_key == key or not isinstance(other, dict):
+                continue
+            other_dir = other.get("lib_dir")
+            if (isinstance(other_dir, str) and other_dir
+                    and os.path.normcase(os.path.abspath(other_dir))
+                    == os.path.normcase(target)):
+                return "shared", ""
+        try:
+            mode = os.lstat(target)
+        except FileNotFoundError:
+            return "already_missing", ""
+        except OSError as exc:
+            return "failed", f"无法检查媒体库目录（{type(exc).__name__}）"
+        if stat.S_ISLNK(mode.st_mode) or not stat.S_ISDIR(mode.st_mode):
+            return "failed", "登记的媒体库路径不是普通作品目录，拒绝移动"
+        try:
+            validate_path(target, root, include_root=False)
+            parent = os.path.dirname(os.path.abspath(root))
+            recovery_root = os.path.join(parent, ".raccoonadult-recovery")
+            try:
+                os.mkdir(recovery_root, 0o700)
+            except FileExistsError:
+                pass
+            recovered_mode = os.lstat(recovery_root)
+            if (stat.S_ISLNK(recovered_mode.st_mode)
+                    or not stat.S_ISDIR(recovered_mode.st_mode)):
+                return "failed", "恢复区不是普通目录，拒绝移动"
+            validate_path(recovery_root, parent, include_root=False)
+            label = re.sub(r"[^A-Za-z0-9_-]+", "_", str(row.get("code") or ""))[:48]
+            label = label or "work"
+            destination = os.path.join(
+                recovery_root,
+                f"{int(self.clock())}-{label}-{uuid.uuid4().hex[:8]}")
+            if os.path.lexists(destination):
+                return "failed", "恢复区目标名称冲突，未移动媒体库目录"
+            os.rename(target, destination)
+        except SafetyError as exc:
+            return "failed", str(exc)
+        except OSError as exc:
+            return "failed", f"无法移动媒体库目录到恢复区（{type(exc).__name__}）"
+        self._quarantine_path = destination
+        return "quarantined", ""
+
+    def _orphan_findings(self, snapshot: Dict[str, Any],
+                         compiled: BindingSet) -> List[Tuple[Dict[str, Any], DownloadEntry,
+                                                              Optional[Dict[str, Any]]]]:
+        """Read-only inventory of library folders not referenced by any row."""
+        managed = set()
+        for row in (snapshot.get("items") or {}).values():
+            if isinstance(row, dict) and isinstance(row.get("lib_dir"), str) \
+                    and row["lib_dir"].strip():
+                managed.add(os.path.normcase(os.path.abspath(row["lib_dir"])))
+        findings = []
+        seen_paths = set()
+        for binding in compiled.bindings:
+            root = binding.library_root
+            try:
+                if os.path.islink(root) or not os.path.isdir(root):
+                    continue
+                names = sorted(os.listdir(root))
+            except OSError:
+                continue
+            for name in names:
+                if _is_ignored(name):
+                    continue
+                path = os.path.join(root, name)
+                normalized = os.path.normcase(os.path.abspath(path))
+                if normalized in managed or normalized in seen_paths:
+                    continue
+                entry = _scan_library_entry(binding, name)
+                if entry is None or not entry.files:
+                    continue
+                seen_paths.add(normalized)
+                videos = [item for item in entry.files
+                          if os.path.splitext(item)[1].lower() in VIDEO_EXTS]
+                if not videos:
+                    continue
+                code = entry_code(name)
+                recovery = None
+                try:
+                    manifest = manifest_of(entry)
+                except (OSError, EngineError, SafetyError):
+                    manifest = ""
+                if code and manifest and adult_code_conflict(name) is None:
+                    recovery = recover_movie_nfo(entry.path, code)
+                info = {
+                    "code": code or name, "name": name, "title": (
+                        recovery["title"] if recovery else ""),
+                    "binding_id": binding.id, "binding_name": binding.name,
+                    "lib_dir": entry.path, "video_count": len(videos),
+                    "file_count": len(entry.files),
+                    "recoverable": recovery is not None,
+                    "source": recovery["source"] if recovery else "",
+                }
+                findings.append((info, entry, recovery))
+        return findings
+
+    def library_orphans(self) -> Dict[str, Any]:
+        """List, but never modify, direct library folders absent from state."""
+        snapshot = self.store.snapshot()
+        compiled, _errors = self._binding_view()
+        findings = self._orphan_findings(snapshot, compiled)
+        items = [item[0] for item in findings]
+        return {"success": True, "items": items, "total": len(items),
+                "recoverable": sum(1 for item in items if item["recoverable"]),
+                "message": (f"发现 {len(items)} 个无刮削记录的媒体库目录"
+                            if items else "没有发现无刮削记录的媒体库目录")}
+
+    def repair_orphans(self, codes: List[str], action: str) -> Dict[str, Any]:
+        """Explicitly recover unambiguous plugin output or retire a folder.
+
+        Nothing here runs as a side effect of scheduled scans.  ``adopt``
+        only rebuilds state when the NFO is structurally reproducible by
+        this plugin's serializer and current folder bytes revalidate.
+        ``quarantine`` moves the folder to the same recoverable area used
+        by history deletion.  Other rows and files are never touched.
+        """
+        if action not in ("adopt", "quarantine"):
+            return {"success": False, "changed": 0, "items": [],
+                    "message": "action 必须是 adopt 或 quarantine"}
+        if (not isinstance(codes, list) or not codes
+                or not all(isinstance(code, str) and code.strip() for code in codes)):
+            return {"success": False, "changed": 0, "items": [],
+                    "message": "codes 必须是非空的孤立目录名称列表"}
+        wanted = set(code.strip() for code in codes)
+        if not self._acquire_sync():
+            return {"success": False, "changed": 0, "items": [],
+                    "message": "正在整理或匹配，请稍后再处理孤立目录"}
+        done = []
+        problems = []
+        try:
+            compiled, _errors = self._binding_view()
+            findings = self._orphan_findings(self.store.snapshot(), compiled)
+            by_code = {info["code"]: (info, entry, recovery)
+                       for info, entry, recovery in findings}
+            # A folder can repeat across two overlapping roots; refuse an
+            # ambiguous repair instead of choosing one root arbitrarily.
+            for info, _entry, _recovery in findings:
+                if sum(1 for item, _, _ in findings if item["code"] == info["code"]) > 1:
+                    by_code.pop(info["code"], None)
+            for code in sorted(wanted):
+                found = by_code.get(code)
+                if not found:
+                    problems.append(f"{code}：目录已变化、不存在或目标不唯一")
+                    continue
+                info, entry, recovery = found
+                if action == "adopt":
+                    if recovery is None:
+                        problems.append(f"{code}：NFO 不能无歧义还原为本插件格式，未入库")
+                        continue
+                    code_value = info["code"]
+                    key = entry.binding.id + ":" + entry.name
+                    before = self.store.snapshot()
+                    if key in (before.get("items") or {}):
+                        problems.append(f"{code}：记录键已存在，未覆盖")
+                        continue
+                    try:
+                        manifest = manifest_of(entry)
+                        if not manifest or manifest != manifest_of(entry):
+                            raise EngineError("目录内容检查期间发生变化")
+                        relative = {
+                            os.path.relpath(path, entry.path): os.path.relpath(path, entry.path)
+                            for path in entry.files
+                        }
+                        now = int(self.clock())
+                        meta = copy.deepcopy(recovery["meta"])
+                        row = {
+                            "binding_id": entry.binding.id,
+                            "binding_name": entry.binding.name,
+                            "name": entry.name, "code": code_value,
+                            "status": "done", "stage": "历史产物恢复",
+                            "reason": "", "attempts": 0, "next_retry": 0,
+                            "updated_at": now, "manifest": manifest,
+                            "retry_manifest": "", "lib_dir": entry.path,
+                            "files": relative, "recovered_at": now,
+                            "title": meta.get("title") or code_value,
+                            "providers": _provider_list(meta),
+                            "actors": list(meta.get("actors") or []),
+                            "tags": list(meta.get("tags") or []),
+                            "meta": meta,
+                        }
+
+                        def commit(state):
+                            items = state.setdefault("items", {})
+                            if key in items:
+                                raise EngineError("记录键已存在，未覆盖")
+                            items[key] = row
+                            return True
+
+                        self.store.mutate(commit)
+                        done.append({"code": code_value, "key": key,
+                                     "action": "adopted", "title": row["title"]})
+                        self._log(f"{code_value}：已从磁盘产物恢复刮削记录（{len(entry.files)} 个文件）",
+                                  "info")
+                    except (OSError, EngineError, SafetyError, ValueError) as exc:
+                        problems.append(f"{code}：{_one_line(exc, 120)}")
+                else:
+                    self._quarantine_path = ""
+                    fake = {"lib_dir": entry.path, "code": code, "name": entry.name}
+                    status, problem = self._quarantine_destination(
+                        {"items": {}}, "__orphan__", fake, entry.binding)
+                    if status != "quarantined" or problem:
+                        problems.append(f"{code}：{problem or '目录未移动'}")
+                        continue
+                    recovery_path = self._quarantine_path
+
+                    def commit_quarantine(state):
+                        ledger = state.setdefault("quarantine", [])
+                        if isinstance(ledger, list):
+                            ledger.append({
+                                "key": "", "code": code, "name": entry.name,
+                                "binding_id": entry.binding.id,
+                                "original_path": entry.path,
+                                "recovery_path": recovery_path,
+                                "reason": "orphan", "at": int(self.clock()),
+                            })
+                            del ledger[:-200]
+                        return True
+
+                    self.store.mutate(commit_quarantine)
+                    done.append({"code": code, "action": "quarantined",
+                                 "recovery_path": recovery_path})
+                    self._log(f"{code}：孤立目录已移入恢复区（{recovery_path}）", "info")
+        finally:
+            self._active.release()
+        return {
+            "success": bool(done) and not problems,
+            "changed": len(done), "items": done,
+            "message": ("；".join(problems) if problems else
+                        ("已恢复刮削记录" if action == "adopt" else "已隔离孤立目录")
+                        + f" {len(done)} 个"),
+            "problems": problems,
+        }
 
     def _record(self, entry: DownloadEntry, *, status: str, stage: str = "",
                 reason: str = "", code: str = "", meta: Optional[Dict[str, Any]] = None,
@@ -2415,11 +2872,6 @@ class ScrapeEngine:
         except Exception as exc:
             migrated_versions = 0
             self._log(f"旧多集目录升级中止（{type(exc).__name__}），下次扫描将继续",
-                      "warning")
-        try:
-            migrated_versions += self._migrate_orphan_emby_versions(compiled)
-        except Exception as exc:
-            self._log(f"无记录旧多集目录升级中止（{type(exc).__name__}），下次扫描将继续",
                       "warning")
         try:
             repaired_artwork = self._repair_emby_folder_artwork(compiled)
@@ -3008,57 +3460,15 @@ class ScrapeEngine:
         return meta, actor_thumbs
 
     def _migrate_orphan_emby_versions(self, compiled) -> int:
-        """Upgrade legacy SxxExx folders even when their state row is gone.
+        """Retained compatibility shim: scheduled scans never rewrite orphans.
 
-        Deleting a scrape record without its destination (or an interrupted
-        cleanup) leaves a valid old TV-form folder that the catalogued
-        migration can no longer see.  Emby then lists every episode as a
-        separate movie.  Discover those folders by the plugin's own NFO
-        marker inside currently configured Emby library roots.  Rows that
-        still exist remain owned by :meth:`_migrate_emby_versions`.
+        A folder with no state row is not proof of plugin ownership or of a
+        safe conversion target.  Silently rewriting it left an Emby-playable
+        product that was still absent from history and impossible to manage.
+        Untracked folders are surfaced read-only by :meth:`library_orphans`
+        and change only through an explicit repair request.
         """
-        compiled_bindings = [
-            binding for binding in compiled.bindings
-            if binding.media_profile == "emby"
-        ]
-        if not compiled_bindings:
-            return 0
-        snapshot = self.store.snapshot()
-        managed = set()
-        for row in (snapshot.get("items") or {}).values():
-            if isinstance(row, dict) and isinstance(row.get("lib_dir"), str):
-                managed.add(os.path.normpath(row["lib_dir"]))
-        migrated = 0
-        for binding in compiled_bindings:
-            root = binding.library_root
-            try:
-                validate_path(root, root, include_root=True)
-                if os.path.islink(root) or not os.path.isdir(root):
-                    continue
-                entries = sorted(os.scandir(root), key=lambda entry: entry.name)
-            except (OSError, SafetyError):
-                continue
-            for entry in entries:
-                if entry.name.startswith(".") \
-                        or not entry.is_dir(follow_symlinks=False):
-                    continue
-                lib_dir = os.path.normpath(entry.path)
-                if lib_dir in managed:
-                    continue
-                try:
-                    validate_path(lib_dir, root, include_root=False)
-                    changed = self._migrate_orphan_emby_folder(lib_dir, binding)
-                except (OSError, SafetyError, ValueError) as exc:
-                    self._log(
-                        f"{entry.name}：无记录旧多集目录升级失败"
-                        f"（{type(exc).__name__}），下次扫描将继续", "warning")
-                    continue
-                if changed:
-                    migrated += 1
-                    self._log(
-                        f"{entry.name}：已把无记录的旧 SxxExx 分集目录"
-                        "无损升级为 Emby 同一电影多版本")
-        return migrated
+        return 0
 
     def _migrate_orphan_emby_folder(self, lib_dir: str, binding) -> bool:
         """In-place, idempotent conversion of one uncatalogued TV-form work."""
