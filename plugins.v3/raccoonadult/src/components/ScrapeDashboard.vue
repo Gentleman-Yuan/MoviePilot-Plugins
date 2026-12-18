@@ -17,6 +17,7 @@ const loading = ref(true)
 const loadError = ref('')
 const action = ref('')
 const retrying = ref('')
+const choiceBusy = ref('')
 const filter = ref('all')
 const keyword = ref('')
 const page = ref(1)
@@ -78,6 +79,8 @@ const STATUS = {
   done: { label: '成功', color: 'success', icon: 'mdi-check-circle-outline' },
   failed: { label: '失败', color: 'error', icon: 'mdi-alert-circle-outline' },
   pending: { label: '待处理', color: 'info', icon: 'mdi-clock-outline' },
+  choice_required: { label: '待选择', color: 'warning', icon: 'mdi-source-branch' },
+  skipped: { label: '已跳过', color: 'grey', icon: 'mdi-skip-next-circle-outline' },
   unsupported: { label: '无法识别', color: 'warning', icon: 'mdi-help-circle-outline' },
 }
 const FILTERS = [
@@ -85,6 +88,8 @@ const FILTERS = [
   { value: 'done', label: '成功', icon: 'mdi-check-circle', color: 'success' },
   { value: 'failed', label: '失败', icon: 'mdi-alert-circle', color: 'error' },
   { value: 'pending', label: '待处理', icon: 'mdi-clock-outline', color: 'info' },
+  { value: 'choice_required', label: '待选择', icon: 'mdi-source-branch', color: 'warning' },
+  { value: 'skipped', label: '已跳过', icon: 'mdi-skip-next-circle-outline', color: 'grey' },
   { value: 'unsupported', label: '无法识别', icon: 'mdi-help-circle-outline', color: 'warning' },
 ]
 const SORT_OPTIONS = [
@@ -95,7 +100,7 @@ const SORT_OPTIONS = [
   { title: '时间', value: 'updated_at' },
   { title: '处理次数', value: 'attempts' },
 ]
-const STATUS_SORT_ORDER = { failed: 0, unsupported: 1, pending: 2, done: 3 }
+const STATUS_SORT_ORDER = { failed: 0, choice_required: 1, unsupported: 2, pending: 3, skipped: 4, done: 5 }
 
 function errorText(e) {
   const d = e?.response?.data || {}
@@ -248,7 +253,7 @@ const rangeText = computed(() => {
   const end = Math.min(page.value * pageSize.value, sorted.value.length)
   return `显示 ${start}–${end} / 共 ${sorted.value.length} 条`
 })
-const FOLDER_STATUS_KEYS = ['failed', 'unsupported', 'pending', 'done', 'unknown']
+const FOLDER_STATUS_KEYS = ['failed', 'choice_required', 'unsupported', 'pending', 'skipped', 'done', 'unknown']
 function folderStats(group) {
   return FOLDER_STATUS_KEYS.map(status => {
     const info = STATUS[status] || { label: '未知', color: 'grey', icon: 'mdi-help-circle-outline' }
@@ -321,6 +326,13 @@ function sourcePath(item) {
 }
 function hasError(item) {
   return ['failed', 'unsupported'].includes(item?.status)
+}
+function fileIssues(item) {
+  return Array.isArray(item?.file_issues) ? item.file_issues : []
+}
+function choiceOf(item) {
+  return item?.status === 'choice_required' && item?.choice && typeof item.choice === 'object'
+    ? item.choice : null
 }
 function destinationText(item) {
   const row = bindingFor(item)
@@ -490,6 +502,24 @@ async function retryRows(keys) {
     notify('重试失败：' + errorText(e), 'error')
   } finally {
     retrying.value = ''
+  }
+}
+async function submitChoice(item, option) {
+  const value = String(option?.value || '')
+  if (!item?.key || !value || choiceBusy.value || running.value || action.value || retrying.value || deleteSubmitting.value) return
+  choiceBusy.value = item.key + ':' + value
+  try {
+    const res = unwrap(await post('/choice', { key: item.key, action: value }))
+    if (res?.success === false) {
+      notify(res?.message || '保存选择失败', 'error')
+    } else {
+      notify(res?.message || '已保存选择')
+    }
+    await load(true)
+  } catch (e) {
+    notify('保存选择失败：' + errorText(e), 'error')
+  } finally {
+    choiceBusy.value = ''
   }
 }
 function forgetPoster(key) {
@@ -1044,6 +1074,66 @@ onBeforeUnmount(() => {
                     <span class="ra-path-text">{{ destinationText(row.item) }}</span>
                   </div>
                 </div>
+                <div v-if="choiceOf(row.item)" class="ra-choice">
+                  <div class="ra-choice-title">
+                    <v-icon icon="mdi-source-branch" size="18" color="warning" />
+                    需要你选择保留哪个版本
+                  </div>
+                  <div class="ra-choice-reason">{{ row.item.reason || choiceOf(row.item).reason }}</div>
+                  <div class="ra-choice-grid">
+                    <div>
+                      <strong>媒体库现有视频</strong>
+                      <template v-if="choiceOf(row.item).existing?.length">
+                        <div v-for="file in choiceOf(row.item).existing" :key="file.path" class="ra-choice-file">
+                          {{ file.name }} · {{ file.size }} 字节
+                          <small>{{ file.path }}</small>
+                        </div>
+                      </template>
+                      <div v-else class="text-caption text-medium-emphasis">媒体库暂无现有视频，选择使用下载源即可入库。</div>
+                    </div>
+                    <div>
+                      <strong>此下载源视频</strong>
+                      <div v-for="file in choiceOf(row.item).incoming || []" :key="file.path" class="ra-choice-file">
+                        {{ file.name }} · {{ file.size }} 字节
+                        <small>{{ file.path }}</small>
+                      </div>
+                    </div>
+                  </div>
+                  <div v-if="choiceOf(row.item).peers?.length" class="ra-choice-peers">
+                    <strong>同时发现的其他待选下载源</strong>
+                    <div v-for="peer in choiceOf(row.item).peers" :key="peer.key" class="ra-choice-file">
+                      {{ peer.name }}：{{ (peer.videos || []).map(v => `${v.name}（${v.size} 字节）`).join('、') || '无视频信息' }}
+                    </div>
+                  </div>
+                  <div class="ra-choice-actions">
+                    <v-btn
+                      v-for="option in choiceOf(row.item).options || []"
+                      :key="option.value"
+                      size="small"
+                      variant="tonal"
+                      :color="option.value === 'use_source' ? 'warning' : 'primary'"
+                      :loading="choiceBusy === row.item.key + ':' + option.value"
+                      :disabled="Boolean(choiceBusy) || running || Boolean(action) || Boolean(retrying) || deleteSubmitting"
+                      :title="option.description"
+                      @click="submitChoice(row.item, option)"
+                    >{{ option.label }}</v-btn>
+                  </div>
+                  <div class="text-caption text-medium-emphasis">
+                    使用此下载源时，旧媒体库作品目录会完整移入恢复区，不会删除源文件；保留媒体库则跳过本次下载，不修改现有文件。
+                  </div>
+                </div>
+                <div v-if="row.item.status === 'done' && fileIssues(row.item).length" class="ra-integrity">
+                  <div class="ra-integrity-title">
+                    <v-icon icon="mdi-link-variant-off" size="18" color="warning" />
+                    发现 {{ fileIssues(row.item).length }} 个文件异常，需要检查源文件或硬链接
+                  </div>
+                  <div v-for="(issue, idx) in fileIssues(row.item)" :key="idx" class="ra-integrity-row">
+                    {{ issue.message }}
+                  </div>
+                  <div class="text-caption text-medium-emphasis">
+                    如果源文件已删除或移走，请恢复原下载文件；如果媒体库硬链接丢失，可在源文件恢复后重新刮削或手动匹配此条以重新建立硬链接。
+                  </div>
+                </div>
                 <div class="ra-facts">
                   <div class="ra-status">
                     <v-chip :color="statusInfo(row.item).color" size="small" variant="tonal">{{ statusInfo(row.item).label }}</v-chip>
@@ -1411,8 +1501,8 @@ onBeforeUnmount(() => {
 .ra-page .ra-record:hover{background:var(--mp-list-row-hover,rgba(var(--v-theme-on-surface),.04))}
 .ra-page .ra-record-row--nested .ra-record{padding-inline-start:3rem;background:rgba(var(--v-theme-on-surface),.012)}
 .ra-page .ra-record-row--nested .ra-record:hover{background:var(--mp-list-row-hover,rgba(var(--v-theme-on-surface),.04))}
-.ra-row-state{display:flex;align-items:center;justify-content:center;min-block-size:36px}
-.ra-cell{display:flex;align-items:center;gap:.625rem;min-inline-size:0;padding-block:.375rem}
+.ra-row-state{grid-column:1;grid-row:1;display:flex;align-items:center;justify-content:center;min-block-size:36px}
+.ra-cell{grid-column:2;grid-row:1;display:flex;align-items:center;gap:.625rem;min-inline-size:0;padding-block:.375rem}
 .ra-poster-frame{overflow:hidden;flex:0 0 2.625rem;inline-size:2.625rem;block-size:3.9375rem;max-inline-size:2.625rem;max-block-size:3.9375rem;min-inline-size:2.625rem;min-block-size:3.9375rem;background:rgba(var(--v-theme-on-surface),.08)}
 .ra-poster-image{display:block;inline-size:100%;block-size:100%;object-fit:cover;object-position:center;user-select:none}
 .ra-poster-placeholder{display:flex;align-items:center;justify-content:center;inline-size:100%;block-size:100%;color:rgba(var(--v-theme-on-surface),.5);background:linear-gradient(145deg,rgba(var(--v-theme-primary),.24),rgba(var(--v-theme-primary),.05))}
@@ -1420,7 +1510,7 @@ onBeforeUnmount(() => {
 .ra-identity strong,.ra-identity small{overflow:hidden;text-overflow:ellipsis}
 .ra-page .ra-identity strong{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow-wrap:anywhere;white-space:normal;font-size:var(--mp-text-title,1rem);line-height:1.35}
 .ra-identity small{white-space:nowrap;color:rgba(var(--v-theme-on-surface),var(--v-medium-emphasis-opacity))}
-.ra-paths{display:grid;grid-template-columns:.75rem max-content minmax(0,1fr);column-gap:.625rem;row-gap:10px;align-content:center;min-inline-size:0;--ra-node-offset:calc(.675rem - 4.5px);--ra-path-gap:10px}
+.ra-paths{grid-column:3;grid-row:1;display:grid;grid-template-columns:.75rem max-content minmax(0,1fr);column-gap:.625rem;row-gap:10px;align-content:center;min-inline-size:0;--ra-node-offset:calc(.675rem - 4.5px);--ra-path-gap:10px}
 .ra-path{display:contents;font-size:var(--mp-text-body,.875rem)}
 .ra-path-node{position:relative;align-self:stretch;justify-self:center;inline-size:.5625rem}
 .ra-path-node::before{position:absolute;box-sizing:border-box;border:1.5px solid rgba(var(--v-theme-on-surface),var(--v-medium-emphasis-opacity));border-radius:50%;block-size:.5625rem;content:'';inline-size:.5625rem;inset-block-start:var(--ra-node-offset);inset-inline-start:0}
@@ -1430,7 +1520,20 @@ onBeforeUnmount(() => {
 .ra-path-text{min-inline-size:0;color:rgba(var(--v-theme-on-surface),var(--v-medium-emphasis-opacity));white-space:normal;overflow-wrap:anywhere;line-height:1.5}
 .ra-path--error .ra-storage{color:rgb(var(--v-theme-error))}
 .ra-path--error .ra-path-text{color:rgba(var(--v-theme-error),.9)}
-.ra-facts{display:flex;flex-direction:column;gap:.5rem;min-inline-size:0}
+.ra-choice{grid-column:1 / -1;display:flex;flex-direction:column;gap:.5rem;padding:.65rem .75rem;border:1px solid rgba(var(--v-theme-warning),.35);border-radius:10px;background:rgba(var(--v-theme-warning),.06);min-inline-size:0}
+.ra-choice-title{display:flex;align-items:center;gap:.35rem;font-size:.86rem;font-weight:650;color:rgba(var(--v-theme-on-surface),.92)}
+.ra-choice-reason{font-size:.8rem;line-height:1.55;color:rgba(var(--v-theme-on-surface),.8);overflow-wrap:anywhere}
+.ra-choice-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(14rem,1fr));gap:.5rem .9rem;min-inline-size:0}
+.ra-choice-grid>div,.ra-choice-peers{display:flex;flex-direction:column;gap:.25rem;min-inline-size:0}
+.ra-choice-grid strong,.ra-choice-peers strong{font-size:.76rem;color:rgba(var(--v-theme-on-surface),.72)}
+.ra-choice-file{font-size:.78rem;line-height:1.45;overflow-wrap:anywhere;color:rgba(var(--v-theme-on-surface),.86)}
+.ra-choice-file small{display:block;font-size:.7rem;color:rgba(var(--v-theme-on-surface),.58);word-break:break-all}
+.ra-choice-actions{display:flex;flex-wrap:wrap;gap:.4rem;margin-block-start:.15rem}
+.ra-choice-actions .v-btn{text-transform:none;letter-spacing:0}
+.ra-integrity{grid-column:1 / -1;display:flex;flex-direction:column;gap:.35rem;padding:.6rem .75rem;border:1px solid rgba(var(--v-theme-warning),.3);border-radius:10px;background:rgba(var(--v-theme-warning),.05);min-inline-size:0}
+.ra-integrity-title{display:flex;align-items:center;gap:.35rem;font-size:.83rem;font-weight:650;color:rgba(var(--v-theme-on-surface),.92)}
+.ra-integrity-row{font-size:.78rem;line-height:1.5;color:rgba(var(--v-theme-on-surface),.82);overflow-wrap:anywhere;word-break:break-word}
+.ra-facts{grid-column:4;grid-row:1;display:flex;flex-direction:column;gap:.5rem;min-inline-size:0}
 .ra-status{display:flex;align-items:center;justify-content:space-between;gap:.5rem}
 .ra-metadata{display:grid;grid-template-columns:max-content max-content minmax(0,1fr);align-items:center;gap:.5rem;min-inline-size:0;font-size:var(--mp-text-subbody,.82rem);color:rgba(var(--v-theme-on-surface),var(--v-medium-emphasis-opacity))}
 .ra-metadata time{grid-column:3;min-inline-size:max-content;text-align:end;white-space:nowrap}

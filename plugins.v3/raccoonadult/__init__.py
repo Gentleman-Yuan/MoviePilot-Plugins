@@ -37,7 +37,7 @@ class RaccoonAdult(_PluginBase):
     plugin_name = "浣熊成人刮削增强版"
     plugin_desc = "JavDB / MetaTube / ThePornDB 多源刮削，多下载/媒体库目录绑定，硬链接入库"
     plugin_icon = "raccoonadult.png"
-    plugin_version = "0.3.23"
+    plugin_version = "0.3.24"
     plugin_author = "feng & Muse"
     author_url = "https://github.com/amufeng/MoviePilot-Plugins"
     plugin_config_prefix = "raccoonadult_"
@@ -285,6 +285,8 @@ class RaccoonAdult(_PluginBase):
              "auth": "bear", "summary": "停止当前整理"},
             {"path": "/retry", "endpoint": self.api_retry, "methods": ["POST"],
              "auth": "bear", "summary": "重试失败条目"},
+            {"path": "/choice", "endpoint": self.api_choice, "methods": ["POST"],
+             "auth": "bear", "summary": "处理同番号待选择记录：使用下载源或保留媒体库"},
             {"path": "/items", "endpoint": self.api_delete, "methods": ["DELETE"],
              "auth": "bear", "summary": "删除刮削记录；独占媒体库目录默认移入恢复区"},
             {"path": "/orphans", "endpoint": self.api_orphans, "methods": ["GET"],
@@ -470,6 +472,16 @@ class RaccoonAdult(_PluginBase):
             return {"success": False, "changed": 0, "started": False,
                     "message": "keys 必须是由非空字符串组成的记录键列表"}
         return self._engine.retry_and_start(keys)
+
+    def api_choice(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        if self._engine is None:
+            return {"success": False, "message": "引擎尚未初始化"}
+        if not self.get_state():
+            return {"success": False, "message": "插件未启用"}
+        if not isinstance(payload, dict):
+            return {"success": False, "message": "请选择要处理的记录与处理方式"}
+        return self._engine.choose(
+            str(payload.get("key") or ""), str(payload.get("action") or ""))
 
     def api_delete(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         def fail(message: str) -> Dict[str, Any]:

@@ -998,15 +998,6 @@ class EngineCase(unittest.TestCase):
 
     def test_transport_failure_is_not_cached_as_not_found(self):
         self.download("SSIS-001")
-        self.download("SSIS-001-copy")
-        # Both directory names map to the same unique code only if the extra
-        # text is not a second code; use two bindings instead would be overkill.
-        # Rename second to a same-code alias that resolves equal.
-        (self.root / "downloads" / "SSIS-001-copy").rename(self.root / "downloads" / "SSIS-001 副本")
-        # "副本" has no code letters, so both resolve SSIS-001.
-        binding = compile_bindings(self.config["bindings"]).bindings[0]
-        self.assertEqual([code_for_entry(e) for e in discover_downloads(binding)[0]],
-                         ["SSIS-001", "SSIS-001"])
         from raccoonadult.metatube import MetatubeNetworkError
         client = FakeClient([MetatubeNetworkError(), FOUND])
         engine = self.engine(client)
@@ -1016,12 +1007,15 @@ class EngineCase(unittest.TestCase):
              patch.object(artwork, "write_metadata_files"):
             run = engine.run_once()
             self.assertEqual(run["failed"], 1)
-            self.assertEqual(run["done"], 1)
+            self.assertEqual(len(client.calls), 1)
+            status = engine.status()
+            failed = [r for r in status["items"] if r["status"] == "failed"]
+            self.assertEqual(len(failed), 1)
+            self.assertNotIn("未找到", failed[0]["reason"])
+            self.now += 301
+            second = engine.run_once()
+            self.assertEqual(second["done"], 1)
             self.assertEqual(len(client.calls), 2)
-        status = engine.status()
-        failed = [r for r in status["items"] if r["status"] == "failed"]
-        self.assertEqual(len(failed), 1)
-        self.assertNotIn("未找到", failed[0]["reason"])
 
     def test_auth_failure_aborts_remaining_entries(self):
         self.download("ABP-123")
@@ -1057,7 +1051,7 @@ class EngineCase(unittest.TestCase):
         self.assertEqual(row["reason"], refusal.user_message())
         self.assertNotIn("令牌被拒绝", row["reason"])
 
-    def test_existing_different_library_file_is_not_overwritten(self):
+    def test_existing_different_library_file_waits_for_choice(self):
         folder = self.download("SSIS-001")
         lib = self.root / "library" / "SSIS-001"
         lib.mkdir(parents=True)
@@ -1069,8 +1063,15 @@ class EngineCase(unittest.TestCase):
              patch.object(artwork, "extract_frame_poster") as extract, \
              patch.object(artwork, "write_metadata_files") as write:
             run = engine.run_once()
-            self.assertEqual(run["failed"], 1)
-            self.assertIn("已存在不同文件", engine.status()["items"][0]["reason"])
+            self.assertEqual(run["failed"], 0)
+            self.assertEqual(run["waiting"], 1)
+            row = engine.status()["items"][0]
+            self.assertEqual(row["status"], "choice_required")
+            self.assertIn("无法自动判断", row["reason"])
+            self.assertEqual([o["value"] for o in row["choice"]["options"]],
+                             ["use_source", "keep_library"])
+            self.assertEqual(row["choice"]["existing"][0]["size"], len(b"another version"))
+            self.assertEqual(client.calls, [])
             self.assertEqual(existing.read_bytes(), b"another version")
             self.assertEqual((folder / "movie.mp4").read_bytes(), b"video-movie.mp4")
             place.assert_not_called(); extract.assert_not_called(); write.assert_not_called()
@@ -2448,6 +2449,88 @@ class SummaryEnrichmentTest(EngineCase):
         final = engine.store.snapshot()["items"][key]
         self.assertEqual(final["summary_enrich_status"], "no_source")
         self.assertEqual(final["summary_enriched_at"], 10000 + 7 * 86400)
+
+
+class ChoiceFlowTest(unittest.TestCase):
+    setUp = EngineCase.setUp
+    tearDown = EngineCase.tearDown
+    engine = EngineCase.engine
+    download = EngineCase.download
+    complete = EngineCase.complete
+
+    def _artwork(self):
+        return (
+            patch.object(artwork, "place_metatube_cover", return_value=None),
+            patch.object(artwork, "extract_frame_poster", return_value=None),
+            patch.object(artwork, "actor_thumbs", return_value={}),
+            patch.object(artwork, "write_metadata_files"),
+        )
+
+    def _replace_source(self, folder, payload):
+        shutil.rmtree(folder)
+        folder.mkdir(parents=True)
+        (folder / "movie.mp4").write_bytes(payload)
+
+    def test_keep_library_skips_new_source_without_touching_files(self):
+        engine, folder, key, lib = self.complete()
+        old_library = (lib / "SSIS-001.mp4").read_bytes()
+        self._replace_source(folder, b"new-version-bytes")
+        run = engine.run_once()
+        self.assertEqual((run["waiting"], run["done"]), (1, 0))
+        row = next(r for r in engine.status()["items"] if r["key"] == key)
+        self.assertEqual(row["status"], "choice_required")
+        self.assertIn("无法自动判断", row["reason"])
+        with patch.object(engine, "start_run", return_value={"started": False}):
+            chosen = engine.choose(key, "keep_library")
+        self.assertTrue(chosen["success"])
+        self.assertTrue(chosen["saved"])
+        with patch.object(engine, "start_run", return_value={"started": False}):
+            result = engine.run_once()
+        row = next(r for r in engine.status()["items"] if r["key"] == key)
+        self.assertEqual(result["done"], 0)
+        self.assertEqual(row["status"], "skipped")
+        self.assertIn("已选择", row["reason"])
+        self.assertEqual((lib / "SSIS-001.mp4").read_bytes(), old_library)
+        self.assertEqual((folder / "movie.mp4").read_bytes(), b"new-version-bytes")
+
+    def test_use_source_quarantines_old_library_and_delivers_new_hardlink(self):
+        engine, folder, key, lib = self.complete()
+        old_library = (lib / "SSIS-001.mp4").read_bytes()
+        self._replace_source(folder, b"new-version-bytes-longer")
+        engine.run_once()
+        with patch.object(engine, "start_run", return_value={"started": False}):
+            chosen = engine.choose(key, "use_source")
+        self.assertTrue(chosen["success"])
+        patches = self._artwork()
+        with patches[0], patches[1], patches[2], patches[3]:
+            result = engine.run_once()
+        row = next(r for r in engine.status()["items"] if r["key"] == key)
+        self.assertEqual(result["done"], 1)
+        self.assertEqual(row["status"], "done")
+        self.assertEqual((lib / "SSIS-001.mp4").read_bytes(), b"new-version-bytes-longer")
+        self.assertEqual(os.stat(folder / "movie.mp4").st_ino,
+                         os.stat(lib / "SSIS-001.mp4").st_ino)
+        recovery = self.root / ".raccoonadult-recovery"
+        recovered = list(recovery.glob("*-SSIS-001-*"))
+        self.assertEqual(len(recovered), 1)
+        self.assertEqual((recovered[0] / "SSIS-001.mp4").read_bytes(), old_library)
+
+    def test_same_code_multiple_sources_wait_before_network_or_write(self):
+        first = self.download("SSIS-001", "movie.mp4")
+        second = self.download("SSIS-001 副本", "movie.mp4")
+        (first / "movie.mp4").write_bytes(b"first-source")
+        (second / "movie.mp4").write_bytes(b"second-source-is-longer")
+        client = FakeClient([FOUND])
+        engine = self.engine(client)
+        run = engine.run_once()
+        self.assertEqual((run["waiting"], run["done"], run["failed"]), (2, 0, 0))
+        self.assertEqual(client.calls, [])
+        rows = engine.status()["items"]
+        self.assertEqual({r["status"] for r in rows}, {"choice_required"})
+        self.assertTrue(all([o["value"] for o in r["choice"]["options"]] == ["use_source"]
+                            for r in rows))
+        self.assertTrue(all(len(r["choice"]["peers"]) == 1 for r in rows))
+        self.assertFalse((self.root / "library" / "SSIS-001").exists())
 
 
 if __name__ == "__main__":

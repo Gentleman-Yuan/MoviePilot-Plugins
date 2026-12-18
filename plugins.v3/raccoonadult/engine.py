@@ -470,6 +470,175 @@ def manifest_of(entry: DownloadEntry) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _safe_relative_file(value: Any) -> Optional[str]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    normal = os.path.normpath(value)
+    if (os.path.isabs(normal) or normal in (".", "..")
+            or normal.startswith(".." + os.sep)):
+        return None
+    return normal
+
+
+def _row_source_paths(binding: Binding, row: Dict[str, Any],
+                      files: Dict[str, Any]) -> Tuple[Dict[str, str], str]:
+    """Resolve historical source paths without trusting arbitrary row paths."""
+    name = row.get("name")
+    if not isinstance(name, str) or not name or name in (".", "..") \
+            or os.path.basename(name) != name:
+        return {}, "下载条目名称无效，无法定位源文件"
+    source_is_dir = row.get("source_is_dir")
+    if not isinstance(source_is_dir, bool):
+        # Older rows did not persist the entry type.  A single-file entry's
+        # relative map key is exactly its top-level name; otherwise the
+        # historical entry was a download directory.
+        source_is_dir = not (len(files) == 1 and name in files)
+    source_root = (os.path.join(binding.download_root, name)
+                   if source_is_dir else binding.download_root)
+    try:
+        validate_path(source_root, binding.download_root,
+                      include_root=not source_is_dir)
+    except (SafetyError, ValueError):
+        return {}, "登记的下载路径越出当前下载目录，无法定位源文件"
+    resolved: Dict[str, str] = {}
+    for relative in files:
+        normal = _safe_relative_file(relative)
+        if normal is None:
+            continue
+        candidate = os.path.join(source_root, normal)
+        try:
+            validate_path(candidate, binding.download_root, include_root=False)
+        except (SafetyError, ValueError):
+            continue
+        resolved[relative] = candidate
+    return resolved, ""
+
+
+def _regular_file_identity(path: str) -> Tuple[str, Any]:
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return "missing", None
+    except OSError as exc:
+        return "unreadable", type(exc).__name__
+    if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+        return "invalid", None
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return "missing", None
+    except OSError as exc:
+        return "unreadable", type(exc).__name__
+    return "ok", (info.st_dev, info.st_ino)
+
+
+def _row_file_issues(row: Dict[str, Any], binding: Optional[Binding]) -> List[Dict[str, str]]:
+    """Read-only source/hard-link integrity report for a completed delivery."""
+    files = row.get("files")
+    if not isinstance(files, dict) or not files:
+        return [{"kind": "unknown", "path": "",
+                 "message": "历史记录没有保存交付文件清单，无法核验源文件与媒体库硬链接"}]
+    issues: List[Dict[str, str]] = []
+    source_paths: Dict[str, str] = {}
+    if binding is None:
+        issues.append({"kind": "binding_missing", "path": str(row.get("name") or ""),
+                       "message": "下载目录绑定已移除或停用，无法核验源文件位置"})
+    else:
+        source_paths, problem = _row_source_paths(binding, row, files)
+        if problem:
+            issues.append({"kind": "source_unknown", "path": str(row.get("name") or ""),
+                           "message": problem})
+    lib_dir = row.get("lib_dir")
+    if not isinstance(lib_dir, str) or not lib_dir:
+        issues.append({"kind": "library_unknown", "path": "",
+                       "message": "历史记录没有保存媒体库目录，无法核验硬链接位置"})
+    for source_rel, dest_rel in sorted(files.items()):
+        source_state, source_id = "unknown", None
+        source_path = source_paths.get(source_rel)
+        if source_path:
+            source_state, source_id = _regular_file_identity(source_path)
+            if source_state == "missing":
+                issues.append({
+                    "kind": "source_missing", "path": source_path,
+                    "message": f"源文件已删除或已移走：{source_path}",
+                })
+            elif source_state == "invalid":
+                issues.append({
+                    "kind": "source_invalid", "path": source_path,
+                    "message": f"源路径已不是普通文件：{source_path}",
+                })
+            elif source_state == "unreadable":
+                issues.append({
+                    "kind": "source_unreadable", "path": source_path,
+                    "message": f"无法读取源文件状态：{source_path}",
+                })
+        normal = _safe_relative_file(dest_rel)
+        if not isinstance(lib_dir, str) or not lib_dir or normal is None:
+            issues.append({
+                "kind": "library_invalid", "path": str(dest_rel),
+                "message": f"媒体库相对路径无效，无法核验：{dest_rel}",
+            })
+            continue
+        dest_path = os.path.join(lib_dir, normal)
+        dest_state, dest_id = _regular_file_identity(dest_path)
+        if dest_state == "missing":
+            issues.append({
+                "kind": "library_missing", "path": dest_path,
+                "message": f"媒体库硬链接已删除或已移走：{dest_path}",
+            })
+        elif dest_state == "invalid":
+            issues.append({
+                "kind": "library_invalid", "path": dest_path,
+                "message": f"媒体库路径已不是普通文件：{dest_path}",
+            })
+        elif dest_state == "unreadable":
+            issues.append({
+                "kind": "library_unreadable", "path": dest_path,
+                "message": f"无法读取媒体库文件状态：{dest_path}",
+            })
+        elif source_state == "ok" and source_id != dest_id:
+            issues.append({
+                "kind": "link_broken", "path": dest_path,
+                "message": f"媒体库文件已不是原源文件的硬链接（可能被替换或重新生成）：{dest_path}",
+            })
+    return issues
+
+
+def _entry_video_signature(entry: DownloadEntry) -> Tuple[Tuple[str, int], ...]:
+    rows = []
+    base = entry.path if entry.is_dir else os.path.dirname(entry.path)
+    for path in sorted(entry.files):
+        if os.path.splitext(path)[1].lower() not in VIDEO_EXTS:
+            continue
+        try:
+            info = os.lstat(path)
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+            rows.append((os.path.relpath(path, base).replace(os.sep, "/"),
+                         int(info.st_size)))
+    return tuple(rows)
+
+
+def _library_videos(lib_dir: str) -> List[Tuple[str, int]]:
+    found: List[Tuple[str, int]] = []
+    try:
+        names = sorted(os.listdir(lib_dir))
+    except OSError:
+        return found
+    for name in names:
+        if os.path.splitext(name)[1].lower() not in VIDEO_EXTS:
+            continue
+        path = os.path.join(lib_dir, name)
+        try:
+            info = os.lstat(path)
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+            found.append((path, int(info.st_size)))
+    return found
+
+
 def code_for_entry(entry: DownloadEntry) -> str:
     """Resolve exactly one catalogue code; never guess between conflicting codes."""
     conflict = adult_code_conflict(entry.name)
@@ -1603,6 +1772,10 @@ class ScrapeEngine:
             status = str(row.get("status") or "pending")
             counts[status] = counts.get(status, 0) + 1
             if include_items:
+                file_issues: List[Dict[str, str]] = []
+                if status == "done":
+                    binding = self._binding_for_row(compiled, row)
+                    file_issues = _row_file_issues(row, binding)
                 items.append({
                     "key": key, "binding_id": row.get("binding_id", ""),
                     "binding_name": row.get("binding_name", ""),
@@ -1618,6 +1791,11 @@ class ScrapeEngine:
                     "providers": row.get("providers", []),
                     "actors": row.get("actors", []),
                     "tags": row.get("tags", []),
+                    "files": row.get("files", {}),
+                    "file_issues": file_issues,
+                    "integrity": ("warning" if file_issues else "ok") if status == "done" else "",
+                    "choice": row.get("choice") if isinstance(row.get("choice"), dict) else {},
+                    "decision": row.get("decision") if isinstance(row.get("decision"), dict) else {},
                 })
         items.sort(key=lambda row: (-float(row["updated_at"] or 0), row["name"]))
         problems = self._config_problems() + list(binding_errors)
@@ -2721,7 +2899,8 @@ class ScrapeEngine:
                 reason: str = "", code: str = "", meta: Optional[Dict[str, Any]] = None,
                 manifest: str = "", lib_dir: str = "", poster: str = "",
                 attempts: int = 0, next_retry: float = 0, files: Optional[Dict[str, str]] = None,
-                summary_cache_error: str = "") -> None:
+                summary_cache_error: str = "",
+                extra: Optional[Dict[str, Any]] = None) -> None:
         now = self.clock()
 
         def mutate(state):
@@ -2735,6 +2914,7 @@ class ScrapeEngine:
                 "updated_at": int(now), "manifest": manifest,
                 "retry_manifest": manifest if status == "failed" else "",
                 "lib_dir": lib_dir or old.get("lib_dir", ""), "poster": poster or old.get("poster", ""),
+                "source_is_dir": bool(entry.is_dir),
             }
             if meta is not None:
                 row.update({
@@ -2785,6 +2965,8 @@ class ScrapeEngine:
                           "summary_enrich_error"):
                 if field in old and field not in row:
                     row[field] = copy.deepcopy(old[field])
+            if extra:
+                row.update(copy.deepcopy(extra))
             items[entry.key] = row
 
         self.store.mutate(mutate)
@@ -2796,6 +2978,189 @@ class ScrapeEngine:
                      next_retry=self.clock() + delay, code=code, manifest=manifest,
                      lib_dir=lib_dir, meta=meta)
         self._log(f"{entry.label} 失败（{stage}）：{_one_line(reason)}", "warning")
+
+    @staticmethod
+    def _entry_video_rows(entry: DownloadEntry) -> List[Dict[str, Any]]:
+        base = entry.path if entry.is_dir else os.path.dirname(entry.path)
+        rows: List[Dict[str, Any]] = []
+        for path in sorted(entry.files):
+            if os.path.splitext(path)[1].lower() not in VIDEO_EXTS:
+                continue
+            try:
+                info = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+                rows.append({
+                    "name": os.path.relpath(path, base).replace(os.sep, "/"),
+                    "path": path,
+                    "size": int(info.st_size),
+                    "identity": (info.st_dev, info.st_ino, int(info.st_size)),
+                })
+        return rows
+
+    def _build_choice(self, entry: DownloadEntry, code: str,
+                      items: Dict[str, Any], peers: List[DownloadEntry]
+                      ) -> Tuple[Optional[Dict[str, Any]], Optional[DestinationPlan], str]:
+        """Describe an ambiguous same-code delivery without choosing for the user."""
+        try:
+            plan = plan_destination(entry.binding, entry, code)
+        except Exception:
+            return None, None, ""
+        target = os.path.abspath(plan.lib_dir)
+        target_key = os.path.normcase(target)
+        incoming = self._entry_video_rows(entry)
+        if not incoming:
+            return None, plan, ""
+        incoming_ids = sorted(row["identity"] for row in incoming)
+        existing_rows = []
+        for key, row in items.items():
+            if not isinstance(row, dict) or row.get("status") != "done":
+                continue
+            if str(row.get("code") or "") != code:
+                continue
+            lib_dir = row.get("lib_dir")
+            if not isinstance(lib_dir, str) or not lib_dir:
+                continue
+            if os.path.normcase(os.path.abspath(lib_dir)) == target_key:
+                existing_rows.append((key, row))
+        existing: List[Dict[str, Any]] = []
+        existing_ids = []
+        for path, size in _library_videos(target):
+            try:
+                info = os.lstat(path)
+            except OSError:
+                continue
+            existing.append({"name": os.path.basename(path), "path": path, "size": size})
+            existing_ids.append((info.st_dev, info.st_ino, int(info.st_size)))
+        same_identity = bool(existing_ids) and sorted(existing_ids) == incoming_ids
+        active_peers = [peer for peer in peers if peer.key != entry.key]
+        if not existing and not active_peers:
+            return None, plan, ""
+        if existing and same_identity and not active_peers:
+            return None, plan, ""
+        options: List[Dict[str, str]] = [{
+            "value": "use_source",
+            "label": "使用此下载源替换媒体库",
+            "description": "将当前媒体库作品目录完整移入恢复区后，用此下载源重新生成硬链接和刮削文件；源文件不会被删除。",
+        }]
+        if existing:
+            options.append({
+                "value": "keep_library",
+                "label": "保留媒体库现有版本（跳过此下载）",
+                "description": "不修改媒体库现有文件，将本条下载标记为已跳过。",
+            })
+        incoming_sizes = "、".join(f"{row['name']}（{row['size']} 字节）" for row in incoming)
+        if existing:
+            existing_sizes = "、".join(f"{row['name']}（{row['size']} 字节）" for row in existing)
+            reason = (f"番号 {code} 的媒体库已有视频：{existing_sizes}；"
+                      f"新下载源为：{incoming_sizes}。文件大小或文件身份不同，"
+                      "无法自动判断应保留哪一个，请选择“使用此下载源替换媒体库”或“保留媒体库现有版本”。")
+        else:
+            peer_names = "、".join(peer.name for peer in active_peers)
+            reason = (f"番号 {code} 同时发现多个下载源（{entry.name}、{peer_names}），"
+                      f"当前下载源视频为：{incoming_sizes}。文件大小可能不同，"
+                      "无法自动判断应使用哪一个，请选择要使用此下载源或保留其他来源。")
+        choice = {
+            "code": code,
+            "lib_dir": target,
+            "reason": reason,
+            "incoming": [{key: row[key] for key in ("name", "path", "size")}
+                         for row in incoming],
+            "existing": existing,
+            "existing_keys": [key for key, _row in existing_rows],
+            "peers": [{"key": peer.key, "name": peer.name,
+                       "videos": [{key: row[key] for key in ("name", "size")}
+                                  for row in self._entry_video_rows(peer)]}
+                      for peer in active_peers],
+            "options": options,
+        }
+        return choice, plan, reason
+
+    def _mark_choice(self, entry: DownloadEntry, manifest: str, code: str,
+                     choice: Dict[str, Any], reason: str) -> None:
+        self._record(entry, status="choice_required", stage="等待选择",
+                     reason=reason, code=code, manifest=manifest,
+                     extra={"choice": choice})
+
+    def choose(self, key: str, action: str) -> Dict[str, Any]:
+        """Persist a user's explicit choice for an ambiguous same-code delivery."""
+        result = {"success": False, "saved": False, "started": False, "message": ""}
+        if not isinstance(key, str) or not key:
+            result["message"] = "缺少要处理的刮削记录"
+            return result
+        if action not in ("use_source", "keep_library"):
+            result["message"] = "不支持的处理方式，请选择使用下载源或保留媒体库现有版本"
+            return result
+        if not self.config.get("enabled"):
+            result["message"] = "插件未启用"
+            return result
+        problem = self._config_problem()
+        if problem:
+            result["message"] = problem
+            return result
+        if not self._acquire_sync():
+            result["message"] = "正在整理或刮削，请稍后再选择处理方式"
+            return result
+        try:
+            snapshot = self.store.snapshot()
+            row = (snapshot.get("items") or {}).get(key)
+            if not isinstance(row, dict):
+                result["message"] = "刮削记录不存在，可能已被删除"
+                return result
+            if row.get("status") != "choice_required":
+                result["message"] = "该记录当前不在等待选择状态，请刷新后重试"
+                return result
+            choice = row.get("choice") if isinstance(row.get("choice"), dict) else {}
+            allowed = {item.get("value") for item in choice.get("options") or []
+                       if isinstance(item, dict)}
+            if action not in allowed:
+                result["message"] = "该处理方式当前不可用，请刷新后重试"
+                return result
+            if action == "keep_library":
+                lib_dir = choice.get("lib_dir") or row.get("lib_dir")
+                if not isinstance(lib_dir, str) or not _library_videos(lib_dir):
+                    result["message"] = "媒体库现有视频已不存在，不能再保留，请刷新后选择使用下载源"
+                    return result
+            decision = {
+                "action": action,
+                "manifest": str(row.get("manifest") or ""),
+                "code": str(row.get("code") or ""),
+                "at": int(self.clock()),
+            }
+
+            def commit(state):
+                items = state.setdefault("items", {})
+                current = items.get(key)
+                if not isinstance(current, dict) or current.get("status") != "choice_required":
+                    return False
+                if str(current.get("manifest") or "") != decision["manifest"]:
+                    return False
+                current["decision"] = decision
+                current["stage"] = "已选择，等待处理"
+                current["reason"] = (
+                    "已选择：使用此下载源替换媒体库，旧目录将移至恢复区"
+                    if action == "use_source"
+                    else "已选择：保留媒体库现有版本，跳过此下载"
+                )
+                current["updated_at"] = int(self.clock())
+                return True
+
+            if not self.store.mutate(commit):
+                result["message"] = "记录已变化，请刷新后重新选择"
+                return result
+            result["saved"] = True
+        finally:
+            self._active.release()
+        started = self.start_run()
+        result["success"] = True
+        result["started"] = bool(started.get("started"))
+        result["message"] = (
+            "已保存选择，正在按选择处理"
+            if result["started"]
+            else "已保存选择，但后台任务当前无法启动；下次扫描将按选择处理"
+        )
+        return result
 
     # ---------------------------- run loop ----------------------------
     def _client_for_config(self):
@@ -2981,19 +3346,76 @@ class ScrapeEngine:
         snapshot = self.store.snapshot()
         items = snapshot.get("items", {})
         now = self.clock()
-        todo = []
+        manifest_by_key: Dict[str, str] = {}
         for entry in entries:
             try:
-                manifest = manifest_of(entry)
+                manifest_by_key[entry.key] = manifest_of(entry)
             except Exception as exc:
                 self._log(f"{entry.label} 无法计算清单：{_one_line(exc)}", "warning")
+        active: Dict[str, Tuple[DownloadEntry, str, Dict[str, Any]]] = {}
+        for entry in entries:
+            manifest = manifest_by_key.get(entry.key)
+            if manifest is None:
                 continue
             old = items.get(entry.key) or {}
-            if not force and old.get("manifest") == manifest and old.get("status") in ("done", "unsupported"):
+            old_status = old.get("status")
+            if old.get("manifest") == manifest and old_status in (
+                    "done", "unsupported", "skipped"):
                 continue
             # Stored failed rows belong to an older manifest unless retry_manifest matches.
-            if not force and old.get("status") == "failed" and old.get("retry_manifest") == manifest \
+            if not force and old_status == "failed" and old.get("retry_manifest") == manifest \
                     and float(old.get("next_retry") or 0) > now:
+                continue
+            if old_status == "choice_required" and old.get("manifest") == manifest:
+                decision = old.get("decision") if isinstance(old.get("decision"), dict) else {}
+                if decision.get("manifest") == manifest and decision.get("action") == "keep_library":
+                    self._record(entry, status="skipped", stage="已跳过",
+                                 reason="已选择保留媒体库现有版本，跳过此下载源",
+                                 code=str(old.get("code") or ""), manifest=manifest,
+                                 extra={"decision": decision})
+                    continue
+            active[entry.key] = (entry, manifest, old)
+
+        # Detect same-code candidates before any network lookup or file write.
+        # Every ambiguous candidate stays in a distinct waiting state until
+        # the user explicitly picks a source or keeps the current library.
+        groups: Dict[Tuple[str, str], List[DownloadEntry]] = {}
+        for key, (entry, _manifest, _old) in active.items():
+            try:
+                code = code_for_entry(entry)
+                plan = plan_destination(entry.binding, entry, code)
+            except Exception:
+                continue
+            group_key = (os.path.normcase(os.path.abspath(plan.lib_dir)), code)
+            groups.setdefault(group_key, []).append(entry)
+
+        todo = []
+        waiting = 0
+        for key, (entry, manifest, old) in active.items():
+            try:
+                code = code_for_entry(entry)
+            except Exception:
+                # ThePornDB derives its synthetic code after metadata lookup;
+                # its conflict check runs again once the code is known.
+                todo.append((entry, manifest, old))
+                continue
+            decision = old.get("decision") if isinstance(old.get("decision"), dict) else {}
+            if old.get("status") == "choice_required" \
+                    and decision.get("manifest") == manifest \
+                    and decision.get("action") == "use_source":
+                todo.append((entry, manifest, old))
+                continue
+            try:
+                plan = plan_destination(entry.binding, entry, code)
+            except Exception:
+                todo.append((entry, manifest, old))
+                continue
+            group_key = (os.path.normcase(os.path.abspath(plan.lib_dir)), code)
+            peers = [peer for peer in groups.get(group_key, []) if peer.key != key]
+            choice, _plan, reason = self._build_choice(entry, code, items, peers)
+            if choice:
+                self._mark_choice(entry, manifest, code, choice, reason)
+                waiting += 1
                 continue
             todo.append((entry, manifest, old))
         todo.sort(key=lambda item: (float(item[2].get("next_retry") or 0)
@@ -3002,6 +3424,7 @@ class ScrapeEngine:
         batch = todo[:max_items]
         summary = {"processed": 0, "done": 0, "failed": 0, "unsupported": 0,
                    "not_found": 0, "scanned": len(entries), "busy": False,
+                   "waiting": waiting,
                    "migrated_versions": migrated_versions,
                    "repaired_artwork": repaired_artwork}
         lookup_cache: Dict[str, Any] = {}
@@ -3127,6 +3550,37 @@ class ScrapeEngine:
             with self._delivery_commit() as commit:
                 if not commit:
                     break
+                decision = old.get("decision") if isinstance(old.get("decision"), dict) else {}
+                replace_library = (
+                    old.get("status") == "choice_required"
+                    and decision.get("manifest") == manifest
+                    and decision.get("action") == "use_source"
+                )
+                if replace_library:
+                    target = os.path.abspath(plan.lib_dir)
+                    source_base = os.path.abspath(
+                        entry.path if entry.is_dir else os.path.dirname(entry.path))
+                    if source_base == target or source_base.startswith(target + os.sep):
+                        summary["failed"] += 1
+                        self._fail(entry, "替换媒体库",
+                                   "下载源位于媒体库作品目录内，不能将整个作品目录移入恢复区",
+                                   attempts, code=code, manifest=manifest, meta=meta,
+                                   lib_dir=plan.lib_dir)
+                        continue
+                    compiled_binding = next(
+                        (item for item in compiled.bindings
+                         if item.id == entry.binding.id), None)
+                    status, problem = self._quarantine_destination(
+                        snapshot, entry.key,
+                        {"lib_dir": plan.lib_dir, "code": code},
+                        compiled_binding)
+                    if status == "failed":
+                        summary["failed"] += 1
+                        self._fail(entry, "替换媒体库",
+                                   problem or "无法将旧作品目录移入恢复区",
+                                   attempts, code=code, manifest=manifest, meta=meta,
+                                   lib_dir=plan.lib_dir)
+                        continue
                 try:
                     poster = self._deliver(entry, plan, code, meta, attempts,
                                            manifest, owned_rels=old.get("files") or {})
