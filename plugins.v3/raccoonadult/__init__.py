@@ -37,7 +37,7 @@ class RaccoonAdult(_PluginBase):
     plugin_name = "浣熊成人刮削增强版"
     plugin_desc = "JavDB / MetaTube / ThePornDB 多源刮削，多下载/媒体库目录绑定，硬链接入库"
     plugin_icon = "raccoonadult.png"
-    plugin_version = "0.3.26"
+    plugin_version = "0.3.28"
     plugin_author = "Gentleman-Yuan"
     author_url = "https://github.com/Gentleman-Yuan/MoviePilot-Plugins"
     plugin_config_prefix = "raccoonadult_"
@@ -297,6 +297,8 @@ class RaccoonAdult(_PluginBase):
              "auth": "bear", "summary": "永久删除明确选中的未登记媒体库残留目录，不可恢复"},
             {"path": "/search", "endpoint": self.api_search, "methods": ["POST"],
              "auth": "bear", "summary": "搜索多源候选影片"},
+            {"path": "/candidate", "endpoint": self.api_candidate, "methods": ["POST"],
+             "auth": "bear", "summary": "只读获取候选影片详情以比较标题、简介和演员"},
             {"path": "/manual_match", "endpoint": self.api_manual_match, "methods": ["POST"],
              "auth": "bear", "summary": "按指定番号或候选条目重新匹配"},
             {"path": "/settings", "endpoint": self.api_settings, "methods": ["GET"],
@@ -513,6 +515,15 @@ class RaccoonAdult(_PluginBase):
         if not isinstance(query, str):
             return {"success": False, "items": [], "message": "请输入要搜索的番号或标题"}
         return self._engine.search_meta(query)
+
+    def api_candidate(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        if self._engine is None:
+            return {"success": False, "item": None, "message": "引擎尚未初始化"}
+        if not self.get_state():
+            return {"success": False, "item": None, "message": "插件未启用"}
+        body = payload if isinstance(payload, dict) else {}
+        return self._engine.candidate_detail(
+            body.get("provider"), body.get("movie_id"))
 
     def api_manual_match(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if self._engine is None:

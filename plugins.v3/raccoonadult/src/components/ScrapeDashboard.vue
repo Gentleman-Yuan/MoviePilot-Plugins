@@ -58,6 +58,7 @@ const matchTab = ref('code')
 const matchCode = ref('')
 const matchQuery = ref('')
 const candidates = ref([])
+const candidateCoverFailed = reactive({})
 const searching = ref(false)
 const searchAttempted = ref(false)
 const searchHint = ref('')
@@ -658,12 +659,26 @@ async function runSearch() {
     const res = unwrap(await props.api.post(`${base.value}/search`, { query: q }))
     if (seq !== searchSeq || !matchOpen.value) return
     candidates.value = Array.isArray(res?.items) ? res.items : []
+    candidates.value.forEach(c => {
+      c._detail = null
+      c._detailState = 'loading'
+      c._detailError = ''
+    })
     searchAttempted.value = true
     if (!res?.success) {
       searchError.value = res?.message || '搜索失败'
       candidates.value = []
     } else if (!candidates.value.length) {
       searchHint.value = res.message || '没有找到候选结果，可更换关键词或改用番号重试'
+    } else {
+      // 详情会按需翻译标题、简介、演员和标签。少量并发既能逐张显示结果，
+      // 又能避免一次搜索同时向翻译服务发出大量请求触发限流。
+      const queue = [...candidates.value]
+      await Promise.all(Array.from({ length: Math.min(3, queue.length) }, async () => {
+        while (queue.length && seq === searchSeq && matchOpen.value) {
+          await loadCandidateDetail(queue.shift(), seq)
+        }
+      }))
     }
   } catch (e) {
     if (seq !== searchSeq || !matchOpen.value) return
@@ -671,6 +686,36 @@ async function runSearch() {
     candidates.value = []
   } finally {
     if (seq === searchSeq) searching.value = false
+  }
+}
+function candidateCover(c) {
+  const url = String(c?._detail?.cover || c?.cover || '').trim()
+  if (!/^https?:\/\//i.test(url) || candidateCoverFailed[url]) return ''
+  return url
+}
+function candidateActors(c) {
+  return Array.isArray(c?._detail?.actors) && c._detail.actors.length
+    ? c._detail.actors : (Array.isArray(c?.actors) ? c.actors : [])
+}
+async function loadCandidateDetail(c, seq) {
+  c._detailState = 'loading'
+  c._detailError = ''
+  try {
+    const res = unwrap(await props.api.post(`${base.value}/candidate`, {
+      provider: c.provider, movie_id: c.movie_id,
+    }))
+    if (seq !== searchSeq || !matchOpen.value) return
+    if (!res?.success || !res.item) {
+      c._detailState = 'error'
+      c._detailError = res?.message || '未获取到候选详情'
+      return
+    }
+    c._detail = res.item
+    c._detailState = 'ready'
+  } catch (e) {
+    if (seq !== searchSeq || !matchOpen.value) return
+    c._detailState = 'error'
+    c._detailError = errorText(e)
   }
 }
 async function submitMatch(extra) {
@@ -1295,22 +1340,49 @@ onBeforeUnmount(() => {
                 <div class="text-caption mt-2">正在搜索 MetaTube…</div>
               </div>
               <template v-else-if="candidates.length">
-                <v-list variant="tonal" density="compact" rounded="lg" borders class="ra-candidates">
-                  <v-list-item v-for="c in candidates" :key="`${c.provider}:${c.movie_id}`">
-                    <template #prepend>
-                      <v-avatar color="primary" variant="tonal" rounded="lg" size="38">
-                        <v-icon icon="mdi-filmstrip" />
-                      </v-avatar>
-                    </template>
-                    <v-list-item-title class="font-weight-medium">{{ c.number || c.movie_id }} · {{ c.title }}</v-list-item-title>
-                    <v-list-item-subtitle>
-                      {{ c.provider }}<span v-if="c.date"> · {{ c.date }}</span><span v-if="c.actors?.length"> · {{ c.actors.slice(0, 4).join('、') }}</span>
-                    </v-list-item-subtitle>
-                    <template #append>
-                      <v-btn size="small" color="primary" variant="tonal" :loading="matchSubmitting" @click="chooseCandidate(c)">用此结果</v-btn>
-                    </template>
-                  </v-list-item>
-                </v-list>
+                <div class="ra-candidates">
+                  <article v-for="c in candidates" :key="`${c.provider}:${c.movie_id}`" class="ra-candidate-card">
+                    <div class="ra-candidate-cover">
+                      <img v-if="candidateCover(c)" :src="candidateCover(c)" alt="" loading="lazy" referrerpolicy="no-referrer" @error="candidateCoverFailed[candidateCover(c)] = true">
+                      <div v-else class="ra-candidate-cover-empty"><v-icon icon="mdi-filmstrip" size="36" /></div>
+                    </div>
+                    <div class="ra-candidate-body">
+                      <div class="ra-candidate-head">
+                        <h3 class="ra-candidate-title">{{ c._detail?.title || c.title || c.movie_id }}</h3>
+                        <v-btn size="small" color="primary" variant="tonal" :loading="matchSubmitting" @click="chooseCandidate(c)">用此结果</v-btn>
+                      </div>
+                      <div class="ra-candidate-facts">
+                        <span>番号：{{ c._detail?.movie_id || c.number || c.movie_id }}</span>
+                        <span>来源：{{ c.provider }}</span>
+                        <span v-if="c._detail?.date || c.date">日期：{{ c._detail?.date || c.date }}</span>
+                        <span v-if="c._detail?.duration">时长：{{ c._detail.duration }} 分钟</span>
+                        <span v-if="c._detail?.maker">片商：{{ c._detail.maker }}</span>
+                        <span v-if="c._detail?.label">厂牌：{{ c._detail.label }}</span>
+                        <span v-if="c._detail?.series">系列：{{ c._detail.series }}</span>
+                        <span v-if="c._detail?.director">导演：{{ c._detail.director }}</span>
+                      </div>
+                      <div v-if="c._detailState === 'loading'" class="ra-candidate-loading">
+                        <v-progress-circular indeterminate size="16" width="2" /> 正在读取并翻译标题、简介、演员和标签…
+                      </div>
+                      <template v-else-if="c._detailState === 'ready'">
+                        <p v-if="c._detail.plot" class="ra-candidate-plot">{{ c._detail.plot }}</p>
+                        <p v-else class="ra-candidate-muted">该来源未提供简介</p>
+                        <p v-if="candidateActors(c).length" class="ra-candidate-line"><b>演员：</b>{{ candidateActors(c).join('、') }}</p>
+                        <p v-else class="ra-candidate-muted">该来源未提供演员</p>
+                        <div v-if="c._detail.tags?.length" class="ra-candidate-tags">
+                          <span v-for="tag in c._detail.tags" :key="tag" class="ra-candidate-tag">{{ tag }}</span>
+                        </div>
+                        <p v-if="c._detail.localization === 'partial'" class="ra-candidate-muted">
+                          部分日文暂未翻译成功，重新打开此候选会重试。
+                        </p>
+                      </template>
+                      <div v-else-if="c._detailState === 'error'" class="ra-candidate-error">
+                        详情读取失败：{{ c._detailError }}
+                        <v-btn size="x-small" variant="text" color="primary" @click="loadCandidateDetail(c, searchSeq)">重试</v-btn>
+                      </div>
+                    </div>
+                  </article>
+                </div>
               </template>
               <div v-else-if="searchAttempted" class="text-center text-medium-emphasis py-8">
                 <v-icon size="40" color="grey-lighten-1" icon="mdi-movie-off-outline" />
@@ -1545,7 +1617,25 @@ onBeforeUnmount(() => {
 .ra-page-size :deep(.v-field){border:0!important;border-radius:9999px;background:rgba(var(--v-theme-surface-variant),.04)!important;box-shadow:none!important;min-block-size:2.625rem}
 .ra-page-size :deep(.v-field__outline),.ra-page-size :deep(.v-field__overlay){display:none}
 .ra-pagination-summary{font-size:.82rem;color:rgba(var(--v-theme-on-surface),.82)}
-.ra-candidates{max-height:320px;overflow:auto}
+.ra-candidates{display:grid;gap:.75rem;max-height:min(62vh,42rem);overflow:auto;padding:.125rem 2px .25rem}
+.ra-candidate-card{display:grid;grid-template-columns:7.5rem minmax(0,1fr);gap:1rem;padding:1rem;border-radius:.85rem;background:rgba(var(--v-theme-on-surface),.035);box-shadow:inset 0 0 0 1px rgba(var(--v-theme-on-surface),.1)}
+.ra-candidate-cover{aspect-ratio:3/4;align-self:start;overflow:hidden;border-radius:.6rem;background:rgba(var(--v-theme-on-surface),.07);box-shadow:0 2px 10px rgba(0,0,0,.13)}
+.ra-candidate-cover img{display:block;inline-size:100%;block-size:100%;object-fit:contain}
+.ra-candidate-cover-empty{display:flex;align-items:center;justify-content:center;inline-size:100%;block-size:100%;color:rgba(var(--v-theme-on-surface),.45)}
+.ra-candidate-body{display:flex;flex-direction:column;gap:.55rem;min-inline-size:0}
+.ra-candidate-head{display:flex;align-items:flex-start;gap:.75rem;justify-content:space-between}
+.ra-candidate-title{margin:0;font-size:1rem;font-weight:650;line-height:1.55;letter-spacing:0;white-space:normal;overflow-wrap:anywhere;color:rgba(var(--v-theme-on-surface),.92)}
+.ra-candidate-facts{display:flex;flex-wrap:wrap;gap:.25rem .85rem;font-size:.79rem;line-height:1.55;color:rgba(var(--v-theme-on-surface),.72)}
+.ra-candidate-loading{display:flex;align-items:center;gap:.45rem;font-size:.8rem;color:rgba(var(--v-theme-on-surface),.65)}
+.ra-candidate-plot,.ra-candidate-line,.ra-candidate-muted{margin:0;font-size:.86rem;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere;color:rgba(var(--v-theme-on-surface),.84)}
+.ra-candidate-muted{color:rgba(var(--v-theme-on-surface),.58)}
+.ra-candidate-tags{display:flex;flex-wrap:wrap;gap:.35rem}
+.ra-candidate-tag{padding:.12rem .5rem;border-radius:999px;font-size:.74rem;line-height:1.5;background:rgba(var(--v-theme-primary),.11);color:rgba(var(--v-theme-on-surface),.82)}
+.ra-candidate-error{font-size:.8rem;line-height:1.55;color:rgba(var(--v-theme-error),.9)}
+@media (max-width:600px){
+  .ra-candidate-card{grid-template-columns:5.25rem minmax(0,1fr);gap:.65rem;padding:.7rem}
+  .ra-candidate-head{flex-wrap:wrap;gap:.5rem}
+}
 @media (max-width:1100px){
   .ra-page .ra-record{grid-template-columns:32px minmax(12rem,32rem) minmax(0,1fr) minmax(14rem,19rem);gap:.625rem}
 }

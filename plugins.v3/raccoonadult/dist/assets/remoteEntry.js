@@ -5,8 +5,8 @@ const currentImports = {};
       dynamicLoadingCss(["__federation_expose_Page-JSot3P81.css","SettingsPanel-DXhthnrN.css"], false, './Page');
       return __federation_import('./__federation_expose_Page-DPZcC9An.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},
 "./AppPage":()=>{
-      dynamicLoadingCss(["__federation_expose_AppPage-DgbLBarW.css"], false, './AppPage');
-      return __federation_import('./__federation_expose_AppPage-bAbvyBGV.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},
+      dynamicLoadingCss(["__federation_expose_AppPage-Ca6eBxp0.css"], false, './AppPage');
+      return __federation_import('./__federation_expose_AppPage-y54ehVZp.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},
 "./Config":()=>{
       dynamicLoadingCss(["__federation_expose_Config-Dygg6laT.css","SettingsPanel-DXhthnrN.css"], false, './Config');
       return __federation_import('./__federation_expose_Config-CVyJhA2S.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},};

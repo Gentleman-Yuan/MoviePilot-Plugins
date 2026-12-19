@@ -1141,6 +1141,38 @@ class EngineCase(unittest.TestCase):
         linked = self.root / "library" / "MIDA-649" / "MIDA-649.mp4"
         self.assertEqual(os.stat(folder / "movie.mp4").st_ino, os.stat(linked).st_ino)
 
+    def test_candidate_detail_is_read_only_and_exposes_comparison_fields(self):
+        detail = MetatubeOutcome(MetatubeOutcomeKind.FOUND, {
+            "metatube_provider": "JavBus", "metatube_movie_id": "abc123",
+            "title": "完整的候选标题", "plot": "<p>第一行简介</p>第二行",
+            "cover": "https://example.com/cover.jpg", "date": "2026-12-18",
+            "duration": 172, "maker": "片商甲", "label": "厂牌甲",
+            "series": "系列甲", "director": "导演甲",
+            "actors": ["演员甲", "演员乙"], "tags": ["剧情", "独占"],
+        })
+        client = ManualClient([detail])
+        engine = self.engine(client)
+
+        result = engine.candidate_detail(" JavBus ", " abc123 ")
+
+        self.assertTrue(result["success"])
+        self.assertEqual(client.identity_calls, [("JavBus", "abc123")])
+        self.assertEqual(client.search_calls, [])
+        item = result["item"]
+        self.assertEqual(item["title"], "完整的候选标题")
+        self.assertEqual(item["plot"], "第一行简介 第二行")
+        self.assertEqual(item["actors"], ["演员甲", "演员乙"])
+        self.assertEqual(item["tags"], ["剧情", "独占"])
+        self.assertEqual(item["duration"], 172)
+        self.assertEqual(item["cover"], "https://example.com/cover.jpg")
+        self.assertEqual(item["provider"], "JavBus")
+        self.assertEqual(item["movie_id"], "abc123")
+        self.assertFalse(engine.status()["items"])
+
+        empty = engine.candidate_detail("", "abc123")
+        self.assertFalse(empty["success"])
+        self.assertEqual(len(client.identity_calls), 1)
+
     def test_unsupported_entries_are_reported_not_linked(self):
         self.download("SSIS-001 ABP-123")
         client = FakeClient([FOUND])
@@ -2520,6 +2552,98 @@ class TitleLocalizationTest(EngineCase):
         # The whole mixed sentence is deliberately never sent to the machine
         # translator: it turns the Japanese name into a different Chinese name.
         self.assertFalse(any(text == self.SNOS for text, _source in translator.calls))
+
+    def test_candidate_detail_localizes_all_display_fields_read_only(self):
+        class Translator:
+            def __init__(self):
+                self.calls = []
+                self.mapping = {
+                    "WELCOME BACK": "欢迎回来",
+                    "WELCOME BACK 吉高寧々": "欢迎回来 吉高宁宁",
+                    "吉高寧寧": "吉高宁宁",
+                    "吉高寧々": "吉高宁宁",
+                    "この作品は東京が舞台です。": "这部作品以东京为舞台。",
+                    "エスワン ナンバーワンスタイル": "S1 NO.1风格",
+                    "S1 NO.1 STYLE": "S1 NO.1 风格",
+                    "新人シリーズ": "新人系列",
+                    "監督テスト": "导演测试",
+                    "フェラ": "口交",
+                    "潮吹き": "潮吹",
+                    "独占配信": "独家发布",
+                }
+
+            def lookup_identity(self, provider, movie_id):
+                return MetatubeOutcome(MetatubeOutcomeKind.FOUND, {
+                    "metatube_provider": provider,
+                    "metatube_movie_id": movie_id,
+                    "title": "WELCOME BACK 吉高寧々",
+                    "plot": "この作品は東京が舞台です。",
+                    "cover": "https://example.com/cover.jpg",
+                    "date": "2026-12-18", "duration": 120,
+                    "maker": "エスワン ナンバーワンスタイル",
+                    "label": "S1 NO.1 STYLE",
+                    "series": "新人シリーズ",
+                    "director": "監督テスト",
+                    "actors": ["吉高寧々", "三上悠亚"],
+                    "tags": ["フェラ", "潮吹き", "独占配信", "4K"],
+                })
+
+            def translate(self, text, **kwargs):
+                self.calls.append((text, kwargs["source"]))
+                return self.mapping.get(text, text)
+
+        client = Translator()
+        self.config.update(translation_mode="both",
+                           translation_engine="googlefree")
+        engine = self.engine(client)
+        engine._client_for_config = lambda: client
+
+        result = engine.candidate_detail("JavBus", "abc123")
+
+        self.assertTrue(result["success"])
+        item = result["item"]
+        self.assertEqual(item["title"], "欢迎回来 吉高宁宁")
+        self.assertEqual(item["plot"], "这部作品以东京为舞台。")
+        self.assertEqual(item["maker"], "S1 NO.1风格")
+        self.assertEqual(item["label"], "S1 NO.1 风格")
+        self.assertEqual(item["series"], "新人系列")
+        self.assertEqual(item["director"], "导演测试")
+        self.assertEqual(item["actors"], ["吉高宁宁", "三上悠亚"])
+        self.assertEqual(item["tags"], ["口交", "潮吹", "独家发布", "4K"])
+        self.assertEqual(item["localization"], "complete")
+        self.assertNotIn("三上悠亚", [text for text, _source in client.calls])
+        self.assertNotIn("4K", [text for text, _source in client.calls])
+        self.assertFalse(engine.status()["items"])
+
+    def test_candidate_translation_failure_keeps_source_and_reports_partial(self):
+        class Translator:
+            def lookup_identity(self, provider, movie_id):
+                return MetatubeOutcome(MetatubeOutcomeKind.FOUND, {
+                    "metatube_provider": provider,
+                    "metatube_movie_id": movie_id,
+                    "title": "WELCOME BACK 吉高寧々",
+                    "plot": "この作品は東京が舞台です。",
+                    "maker": "エスワン ナンバーワンスタイル",
+                    "actors": ["吉高寧々"], "tags": ["フェラ"],
+                })
+
+            def translate(self, text, **kwargs):
+                raise MetatubeNetworkError("offline")
+
+        client = Translator()
+        self.config.update(translation_mode="both",
+                           translation_engine="googlefree")
+        engine = self.engine(client)
+        engine._client_for_config = lambda: client
+
+        item = engine.candidate_detail("JavBus", "abc123")["item"]
+
+        self.assertEqual(item["title"], "WELCOME BACK 吉高寧々")
+        self.assertEqual(item["plot"], "この作品は東京が舞台です。")
+        self.assertEqual(item["maker"], "エスワン ナンバーワンスタイル")
+        self.assertEqual(item["actors"], ["吉高寧々"])
+        self.assertEqual(item["tags"], ["フェラ"])
+        self.assertEqual(item["localization"], "partial")
 
     def test_repeated_latin_name_uses_translated_given_name_from_full_name(self):
         mapping = {

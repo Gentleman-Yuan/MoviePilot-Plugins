@@ -1200,6 +1200,87 @@ class ScrapeEngine:
                     "message": "" if items else "没有找到候选结果，可更换关键词或直接填写番号"}
         return {"success": False, "items": [], "message": message}
 
+    def candidate_detail(self, provider: str, movie_id: str) -> Dict[str, Any]:
+        """Read one selected candidate's full metadata without writing files.
+
+        Search intentionally keeps its small, fast card payload.  The picker
+        fills each card from this read-only endpoint so users can compare the
+        complete title, synopsis, performers and tags before choosing it.
+        Displayed metadata follows the same localisation switches as normal
+        matching so the picker reflects what a future scrape will write.  The
+        lookup stays read-only: nothing is committed to the store or disk.
+        """
+        provider_text = provider.strip() if isinstance(provider, str) else ""
+        id_text = movie_id.strip() if isinstance(movie_id, str) else ""
+        if not provider_text or not id_text or len(provider_text) > 128 \
+                or len(id_text) > 255:
+            return {"success": False, "item": None,
+                    "message": "候选缺少有效的来源或影片 ID"}
+        if not self.config.get("metatube_enabled"):
+            return {"success": False, "item": None,
+                    "message": "未启用 MetaTube 刮削源"}
+        if self.config.get("url_error") or not self.config.get("metatube_url"):
+            return {"success": False, "item": None,
+                    "message": self.config.get("url_error")
+                    or "尚未配置 MetaTube 服务地址"}
+        try:
+            outcome = self._client_for_config().lookup_identity(
+                provider_text, id_text)
+        except MetatubeAuthError as exc:
+            message = exc.user_message()
+        except MetatubeRateLimitError:
+            message = "MetaTube 限流，请稍后再试"
+        except MetatubeNetworkError:
+            message = "MetaTube 网络或服务异常"
+        except MetatubeProtocolError:
+            message = "MetaTube 返回了无法识别的数据"
+        except Exception as exc:
+            self._log(
+                f"候选详情异常：{type(exc).__name__}: {_one_line(exc)}",
+                "warning")
+            message = "MetaTube 查询异常"
+        else:
+            if outcome.kind is MetatubeOutcomeKind.NOT_FOUND:
+                return {"success": False, "item": None,
+                        "message": "该来源没有找到此候选的详情"}
+            meta = outcome.metadata if isinstance(outcome.metadata, dict) else {}
+
+            def text(key: str, limit: int) -> str:
+                value = meta.get(key)
+                return str(value).strip()[:limit] if value is not None else ""
+
+            def names(key: str) -> List[str]:
+                value = meta.get(key)
+                if not isinstance(value, (list, tuple)):
+                    return []
+                return [str(name).strip()[:120] for name in value
+                        if str(name or "").strip()][:40]
+
+            clean_summary = clean_plot(text("plot", 16000))[:12000]
+            try:
+                duration = max(0, int(meta.get("duration") or 0))
+            except (TypeError, ValueError):
+                duration = 0
+            item = {
+                "provider": text("metatube_provider", 128) or provider_text,
+                "movie_id": text("metatube_movie_id", 255) or id_text,
+                "title": text("title", 800),
+                "plot": clean_summary,
+                "cover": text("cover", 2048),
+                "date": text("date", 20),
+                "duration": duration,
+                "maker": text("maker", 200),
+                "label": text("label", 200),
+                "series": text("series", 200),
+                "director": text("director", 200),
+                "actors": names("actors"),
+                "tags": names("tags"),
+                "source": "metatube",
+            }
+            self._localize_candidate(item)
+            return {"success": True, "item": item, "message": ""}
+        return {"success": False, "item": None, "message": message}
+
     def start_manual(self, key: str, code: str, provider: str = "",
                      movie_id: str = "") -> Dict[str, Any]:
         """Queue one explicit human-selected match in the serialized worker."""
@@ -1767,6 +1848,144 @@ class ScrapeEngine:
             out["plot"] = cleaned_translation
             return True
         return False
+
+    @staticmethod
+    def _has_unlocalized_title_name(text: str) -> bool:
+        """Whether Han runs still contain characters outside simplified GB2312."""
+        for run in re.findall(r"[\u3400-\u9fff々]+", str(text or "")):
+            for char in run:
+                try:
+                    char.encode("gb2312")
+                except UnicodeEncodeError:
+                    return True
+        return False
+
+    def _localize_candidate_text(self, value: str, field: str,
+                                 code: str = "候选") -> str:
+        """Translate one display-only company/series/director field.
+
+        Brand names may legitimately keep Latin tokens (``S1 NO.1 风格``),
+        unlike tags where mixed foreign wording means an incomplete result.
+        A Chinese candidate without kana is therefore accepted here; failures
+        retain the original and are retried on the next candidate request.
+        """
+        text = " ".join(str(value or "").split())
+        if not text or not self._credit_needs_translation(text, is_actor=False):
+            return text
+        cache = getattr(self, "_candidate_translation_cache", None)
+        if cache is None:
+            cache = self._candidate_translation_cache = {}
+        has_kana = bool(re.search(
+            r"[\u3041-\u3096\u30a1-\u30fa\u30fd-\u30ff]", text))
+        source = "ja" if has_kana or re.search(
+            r"[\u3400-\u9fff]", text) else "en"
+        cache_key = (source, text)
+        if cache_key in cache:
+            return cache[cache_key]
+        try:
+            candidate = self._translate_text(text, source=source).strip()
+        except EngineError as exc:
+            self._log(f"{code}：候选{field}翻译失败，保留原文（{exc}）",
+                      "warning")
+            return text
+        candidate = candidate.strip(" \t\r\n\"“”『』「」")
+        candidate = re.sub(r"[ \t]{2,}", " ", candidate)
+        if (candidate and candidate != text
+                and re.search(r"[\u3400-\u9fff]", candidate)
+                and not re.search(
+                    r"[\u3041-\u3096\u30a1-\u30fa\u30fd-\u30ff]", candidate)):
+            cache[cache_key] = candidate
+            return candidate
+        return text
+
+    def _localize_candidate_title(self, text: str,
+                                  code: str = "候选") -> str:
+        """Localize a search-result title as a whole.
+
+        Mixed titles such as ``WELCOME BACK 吉高寧々`` contain an actor name
+        that is deliberately left alone by the library title helper.  A
+        candidate card is display-only, so it can safely ask for a complete
+        Japanese translation instead.  If that fails, the guarded library
+        path still localizes whatever Latin prose it can.
+        """
+        raw = " ".join(str(text or "").split())
+        if not raw:
+            return raw
+        kana = r"[\u3041-\u3096\u30a1-\u30fa\u30fd-\u30ff]"
+        japanese_han = bool(
+            re.search(kana, raw) or "々" in raw
+            or self._has_unlocalized_title_name(raw))
+        if not japanese_han:
+            return self._localize_title(raw)
+        for source in ("ja", "auto", "en"):
+            try:
+                candidate = self._translate_text(raw, source=source)
+            except EngineError:
+                continue
+            candidate = " ".join(str(candidate or "").split()).strip(
+                " \t\r\n\"“”『』「」")
+            if (not candidate or candidate == raw
+                    or not re.search(r"[\u3400-\u9fff]", candidate)
+                    or re.search(kana, candidate)):
+                continue
+            try:
+                return self._localize_title(candidate)
+            except EngineError:
+                return candidate
+        return self._localize_title(raw)
+
+    def _localize_candidate(self, item: Dict[str, Any],
+                            code: str = "候选") -> Dict[str, Any]:
+        """Localize display fields without committing or touching disk."""
+        features = normalize_features(self.config)
+        mode = features["translation_mode"]
+        if mode == "disabled":
+            item["localization"] = "disabled"
+            return item
+        pending = False
+        if mode in ("title", "both"):
+            title = str(item.get("title") or "").strip()
+            if title and self._title_needs_localization(title):
+                try:
+                    localized = self._localize_candidate_title(
+                        title, code).strip()
+                except EngineError as exc:
+                    self._log(f"{code}：候选标题翻译失败，保留原文（{exc}）",
+                              "warning")
+                else:
+                    if localized and not re.search(
+                            r"[\u3041-\u3096\u30a1-\u30fa\u30fd-\u30ff]",
+                            localized):
+                        item["title"] = localized
+                if (self._title_needs_localization(item.get("title") or "")
+                        or self._has_unlocalized_title_name(
+                            item.get("title") or "")):
+                    pending = True
+            for field, label in (("maker", "片商"), ("label", "厂牌"),
+                                 ("series", "系列"), ("director", "导演")):
+                original = str(item.get(field) or "").strip()
+                if not original or not self._credit_needs_translation(
+                        original, is_actor=False):
+                    continue
+                localized = self._localize_candidate_text(
+                    original, label, code)
+                item[field] = localized
+                if (localized == original
+                        or re.search(
+                            r"[\u3041-\u3096\u30a1-\u30fa\u30fd-\u30ff]",
+                            localized)
+                        or not re.search(r"[\u3400-\u9fff]", localized)):
+                    pending = True
+        if mode in ("summary", "both") and item.get("plot") \
+                and needs_translation(item.get("plot") or ""):
+            if not self._prepare_plot(item, code):
+                pending = True
+        if mode == "both":
+            stats = self._localize_credits(item, code)
+            if stats.get("unresolved"):
+                pending = True
+        item["localization"] = "partial" if pending else "complete"
+        return item
 
     def _prepare_meta(self, meta: Dict[str, Any], entry: DownloadEntry,
                       code: str, *,
