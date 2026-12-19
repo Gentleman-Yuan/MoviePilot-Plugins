@@ -263,6 +263,62 @@ class ClientLookupTest(unittest.TestCase):
         self.assertTrue(result.found)
         self.assertEqual(result.metadata["metatube_provider"], "JAV321")
 
+    def test_failed_live_provider_is_filled_from_lazy_cache_before_overwrite(self):
+        search = [search_item("AVE", "125978", "PT-186"),
+                  search_item("JAV321", "pt-186", "PT-186")]
+        sparse_live = detail_item(
+            "JAV321", "pt-186", number="PT-186",
+            title="Model Collection : 姫川ゆうな",
+            actors=[], genres=[], summary="")
+        rich_cache = detail_item(
+            "AVE", "125978", number="PT-186",
+            title="Model Collection : 姫川ゆうな",
+            actors=["姫川ゆうな"], genres=["店長推薦作品", "完全無修正"],
+            summary="来自缓存的完整简介")
+        req = QueueRequester(
+            FakeResponse(payload={"data": search}),
+            FakeResponse(status=500, payload={"error": {"code": 500}}),
+            FakeResponse(payload={"data": sparse_live}),
+            FakeResponse(payload={"data": rich_cache}),
+        )
+        result = make_client(req, max_retries=0).lookup("PT-186")
+        self.assertTrue(result.found)
+        meta = result.metadata
+        self.assertEqual(meta["actors"], ["姫川ゆうな"])
+        self.assertEqual(meta["tags"], ["店長推薦作品", "完全無修正"])
+        self.assertEqual(meta["plot"], "来自缓存的完整简介")
+        self.assertEqual(meta["metatube_providers"],
+                         ["JAV321:pt-186", "AVE:125978"])
+        self.assertEqual(req.calls[3][2]["params"], {"lazy": "true"})
+
+    def test_exact_candidates_union_genres_without_overwriting_richer_fields(self):
+        duga = detail_item(
+            "DUGA", "sodcreate-9375", number="START-538",
+            actors=["新川空"], genres=["アダルト", "女優"],
+            summary="DUGA 简介")
+        javbus = detail_item(
+            "JavBus", "START-538", number="START-538",
+            actors=["新川空"],
+            genres=["ハメ撮り", "カップル", "ドラマ", "顔射",
+                    "単体作品", "フルハイビジョン(FHD)"],
+            summary="")
+        req = QueueRequester(
+            FakeResponse(payload={"data": [
+                search_item("DUGA", "sodcreate-9375", "START-538"),
+                search_item("JavBus", "START-538", "START-538")]}),
+            FakeResponse(payload={"data": duga}),
+            FakeResponse(payload={"data": javbus}),
+        )
+        result = make_client(req).lookup("START-538")
+        self.assertTrue(result.found)
+        meta = result.metadata
+        self.assertEqual(meta["metatube_provider"], "DUGA")
+        self.assertEqual(meta["actors"], ["新川空"])
+        self.assertEqual(meta["plot"], "DUGA 简介")
+        self.assertEqual(meta["tags"], [
+            "アダルト", "女優", "ハメ撮り", "カップル", "ドラマ",
+            "顔射", "単体作品", "フルハイビジョン(FHD)"])
+
     def test_forbidden_detail_provider_is_skipped_when_another_succeeds(self):
         req = QueueRequester(
             FakeResponse(payload={"data": [

@@ -408,6 +408,19 @@ def _merge_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
             if url not in previews and len(previews) < 10:
                 previews.append(url)
     merged["previews"] = previews
+    # Genres are additive rather than conflicting: a detail-rich source may
+    # only expose broad categories while another exact candidate carries the
+    # full tag list.  Keep the winning record's order first, then append any
+    # unseen genres from the remaining exact candidates.
+    ordered = [records[best_index]] + [
+        record for index, record in enumerate(records) if index != best_index]
+    merged_tags: List[str] = []
+    for record in ordered:
+        for tag in record.get("tags") or ():
+            if tag and tag not in merged_tags:
+                merged_tags.append(tag)
+    if merged_tags:
+        merged["tags"] = merged_tags
     merged["metatube_providers"] = [
         record["metatube_id"] for record in records
         if record.get("metatube_id")]
@@ -770,13 +783,14 @@ class MetatubeClient:
 
         records: List[Dict[str, Any]] = []
         errors: List[MetatubeError] = []
+        live_identities = set()
         for provider, movie_id in candidates[:4]:
             path = "/v1/movies/" + quote(provider, safe="") + "/" \
                 + quote(movie_id, safe="")
             try:
                 item = self._get(path, {"lazy": "false"}, dict)
-                records.append(
-                    _normalize_movie(item, provider, movie_id))
+                records.append(_normalize_movie(item, provider, movie_id))
+                live_identities.add((provider, movie_id))
             except _MetatubeNotFoundError:
                 continue
             except MetatubeAuthError as exc:
@@ -798,8 +812,26 @@ class MetatubeClient:
             if errors:
                 raise errors[-1]
             return MetatubeOutcome(MetatubeOutcomeKind.NOT_FOUND)
-        return MetatubeOutcome(MetatubeOutcomeKind.FOUND,
-                               _merge_records(records))
+        merged = _merge_records(records)
+        # A live provider can fail (or return a sparse record) while its
+        # already-cached detail is still usable.  A forced overwrite must not
+        # replace a rich record with the empty cast/tags of a sibling source.
+        # Fill only missing live candidates from MetaTube's lazy cache; this
+        # keeps fresh data first and recovers fields lost to a transient 5xx.
+        if not merged.get("actors") or not merged.get("tags") \
+                or not clean_plot(merged.get("plot") or ""):
+            for provider, movie_id in candidates[:6]:
+                if (provider, movie_id) in live_identities:
+                    continue
+                path = "/v1/movies/" + quote(provider, safe="") + "/" \
+                    + quote(movie_id, safe="")
+                try:
+                    item = self._get(path, {"lazy": "true"}, dict)
+                    records.append(_normalize_movie(item, provider, movie_id))
+                except MetatubeError:
+                    continue
+            merged = _merge_records(records)
+        return MetatubeOutcome(MetatubeOutcomeKind.FOUND, merged)
 
     def lookup_cached(self, code: str, *,
                       providers: Optional[List[str]] = None) -> MetatubeOutcome:
