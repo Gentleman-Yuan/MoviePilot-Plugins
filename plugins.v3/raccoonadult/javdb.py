@@ -50,6 +50,13 @@ class JavDBError(Exception):
     """Base class for sanitized client failures."""
 
 
+class JavDBDeviceExpiredError(JavDBError):
+    """The API rejected the JD2 device pair; it must be re-registered."""
+
+    def __init__(self) -> None:
+        super().__init__("JavDB device expired")
+
+
 class JavDBAuthError(JavDBError):
     """The API rejected credentials or an authorization token."""
 
@@ -245,6 +252,10 @@ class JavDBClient:
             self._device_secret = ""
         self._on_device_obtained = on_device_obtained
         self._device_flight: Optional[threading.Event] = None
+        # (flight, exc) of the latest failed registration attempt, so
+        # callers that waited on that exact flight report the same
+        # failure instead of each starting another registration.
+        self._device_flight_error: Optional[tuple] = None
         self.captcha_solve_url = (
             (captcha_solve_url or self.CAPTCHA_SOLVE_URL).strip()
             or self.CAPTCHA_SOLVE_URL
@@ -307,15 +318,25 @@ class JavDBClient:
         except Exception:
             pass
 
-    def _drop_manual_token(self) -> None:
+    def _drop_manual_token(self, expected: Optional[str] = None) -> bool:
         """Drop the stored manual token after the API rejected
         it. The next _get_token falls through to captcha login
         instead of replaying the dead token, and the host is
-        told (None) so the settings field stops showing it."""
+        told (None) so the settings field stops showing it.
+
+        ``expected`` guards the concurrent refresh window: when a
+        caller passes the token its rejected request actually used,
+        a newer token installed in the meantime is never cleared.
+        Returns True when no newer token stood in the way."""
         with self._lock:
+            if expected is not None and self._manual_token != expected:
+                return False
+            had_token = self._manual_token is not None
             self._manual_token = None
             self._token_cache.pop(self.username, None)
-        self._notify_token_obtained(None)
+        if had_token:
+            self._notify_token_obtained(None)
+        return True
 
     def set_credentials(self, username: str, password: str) -> None:
         """Update credentials and discard a cached token when they change."""
@@ -630,7 +651,11 @@ class JavDBClient:
         """Return the JD2 device credentials, registering once if needed.
 
         Registration is single-flight: concurrent callers wait for the
-        leader's attempt instead of each minting an extra device.
+        leader's attempt instead of each minting an extra device. A
+        failed attempt is reported to the callers that waited on it
+        rather than making each of them start another registration
+        (which would amplify a 429 or an outage); a later, new caller
+        may still retry.
         """
         while True:
             with self._lock:
@@ -640,15 +665,28 @@ class JavDBClient:
                 if flight is None:
                     flight = threading.Event()
                     self._device_flight = flight
+                    self._device_flight_error = None
                     leader = True
                 else:
                     leader = False
             if not leader:
                 if not flight.wait(timeout=max(float(timeout), 1.0)):
                     raise JavDBNetworkError()
+                with self._lock:
+                    if self._device_id and self._device_secret:
+                        return self._device_id, self._device_secret
+                    failure = self._device_flight_error
+                if failure is not None and failure[0] is flight:
+                    raise failure[1]
                 continue
             try:
-                credentials = self._register_device(host, timeout)
+                try:
+                    credentials = self._register_device(host, timeout)
+                except JavDBError as exc:
+                    with self._lock:
+                        if self._device_flight is flight:
+                            self._device_flight_error = (flight, exc)
+                    raise
                 with self._lock:
                     self._device_id = credentials["device_id"]
                     self._device_secret = credentials["device_secret"]
@@ -675,125 +713,148 @@ class JavDBClient:
         form: Optional[Mapping[str, Any]] = None,
         timeout: float = 30,
     ) -> Dict[str, Any]:
-        """Issue one JD2-signed protocol request and validate the response envelope."""
+        """Issue one JD2-signed protocol request and validate the response envelope.
+
+        A ``DeviceExpired`` envelope means the server revoked the
+        device pair: clear exactly the pair this request used, let
+        ``_ensure_device`` register a fresh one (shared across
+        concurrent callers) and replay the request once with the same
+        bearer token. Device expiry is not an auth failure, so the
+        manual token is never cleared here. A second ``DeviceExpired``
+        on the replay is a protocol failure, so a broken device
+        endpoint cannot loop.
+        """
         if host not in self.HOSTS:
             raise JavDBProtocolError()
         method = str(method).upper()
-        device_id, device_secret = self._ensure_device(host, timeout)
-        query = self._public_params()
-        if params:
-            query.update(params)
-        # JD2 signs the exact query string and body bytes, so encode
-        # both here (in Go url.Values.Encode order) and send the same
-        # bytes we signed instead of letting requests re-encode them.
-        query_string = urlencode(sorted(
-            (str(key), str(value))
-            for key, value in query.items()
-            if value is not None
-        ))
-        if form is None:
-            body = b""
-        else:
-            body = urlencode(sorted(
+        for device_round in range(2):
+            device_id, device_secret = self._ensure_device(host, timeout)
+            query = self._public_params()
+            if params:
+                query.update(params)
+            # JD2 signs the exact query string and body bytes, so encode
+            # both here (in Go url.Values.Encode order) and send the same
+            # bytes we signed instead of letting requests re-encode them.
+            query_string = urlencode(sorted(
                 (str(key), str(value))
-                for key, value in form.items()
+                for key, value in query.items()
                 if value is not None
-            )).encode("utf-8")
-        headers = self._signed_headers(
-            method, path, query_string, body, int(self.clock()),
-            device_secret, device_id, "X-JD-Device",
-        )
-        if token:
-            headers["authorization"] = "Bearer " + token
-        if form is not None:
-            headers["content-type"] = "application/x-www-form-urlencoded"
-        try:
-            request_kwargs = {
-                "data": body if form is not None else None,
-                "headers": headers,
-                "proxies": self.proxies,
-                "timeout": timeout,
-            }
-            if path == "/api/v1/sessions":
-                request_kwargs["allow_redirects"] = False
-            url = host + path + ("?" + query_string if query_string else "")
-            response = self.requester(method, url, **request_kwargs)
-        except Exception as exc:
-            # Requester exceptions can contain request bodies or credential-bearing URLs.
-            raise self._diag_raise(
-                JavDBNetworkError(), host, path,
-                f"requester:{type(exc).__name__}") from None
+            ))
+            if form is None:
+                body = b""
+            else:
+                body = urlencode(sorted(
+                    (str(key), str(value))
+                    for key, value in form.items()
+                    if value is not None
+                )).encode("utf-8")
+            headers = self._signed_headers(
+                method, path, query_string, body, int(self.clock()),
+                device_secret, device_id, "X-JD-Device",
+            )
+            if token:
+                headers["authorization"] = "Bearer " + token
+            if form is not None:
+                headers["content-type"] = "application/x-www-form-urlencoded"
+            try:
+                request_kwargs = {
+                    "data": body if form is not None else None,
+                    "headers": headers,
+                    "proxies": self.proxies,
+                    "timeout": timeout,
+                }
+                if path == "/api/v1/sessions":
+                    request_kwargs["allow_redirects"] = False
+                url = host + path + ("?" + query_string if query_string else "")
+                response = self.requester(method, url, **request_kwargs)
+            except Exception as exc:
+                # Requester exceptions can contain request bodies or credential-bearing URLs.
+                raise self._diag_raise(
+                    JavDBNetworkError(), host, path,
+                    f"requester:{type(exc).__name__}") from None
 
-        try:
-            status = int(response.status_code)
-        except (AttributeError, TypeError, ValueError):
-            raise self._diag_raise(
-                JavDBProtocolError(), host, path, "status_parse",
-                response) from None
-        if path == "/api/v1/sessions" and 300 <= status < 400:
-            raise self._diag_raise(
-                JavDBRedirectError(), host, path, "redirect", response)
-        if status == 401:
-            raise self._diag_raise(JavDBAuthError(), host, path,
-                                   "status", response)
-        if status == 429:
-            raise self._diag_raise(
-                JavDBRateLimitError(self._retry_after_seconds(response)),
-                host, path, "status", response)
-        if status == 408 or status >= 500:
-            raise self._diag_raise(JavDBNetworkError(), host, path,
-                                   "status", response)
-        if status != 403 and not 200 <= status < 300:
-            raise self._diag_raise(JavDBProtocolError(), host, path,
-                                   "status", response)
+            try:
+                status = int(response.status_code)
+            except (AttributeError, TypeError, ValueError):
+                raise self._diag_raise(
+                    JavDBProtocolError(), host, path, "status_parse",
+                    response) from None
+            if path == "/api/v1/sessions" and 300 <= status < 400:
+                raise self._diag_raise(
+                    JavDBRedirectError(), host, path, "redirect", response)
+            if status == 401:
+                raise self._diag_raise(JavDBAuthError(), host, path,
+                                       "status", response)
+            if status == 429:
+                raise self._diag_raise(
+                    JavDBRateLimitError(self._retry_after_seconds(response)),
+                    host, path, "status", response)
+            if status == 408 or status >= 500:
+                raise self._diag_raise(JavDBNetworkError(), host, path,
+                                       "status", response)
+            if status != 403 and not 200 <= status < 300:
+                raise self._diag_raise(JavDBProtocolError(), host, path,
+                                       "status", response)
 
-        content_type = self._header(getattr(response, "headers", None), "Content-Type")
-        if not self._is_json_content_type(content_type):
-            raise self._diag_raise(JavDBProtocolError(), host, path,
-                                   "content_type", response)
-        try:
-            payload = _checked_json(response)
-        except JavDBError:
-            raise self._diag_raise(JavDBProtocolError(), host, path,
-                                   "body_size", response)
-        except Exception:
-            raise self._diag_raise(JavDBProtocolError(), host, path,
-                                   "json_parse", response) from None
-        if not isinstance(payload, dict):
-            raise self._diag_raise(JavDBProtocolError(), host, path,
-                                   "payload_type", response)
-        # HTML/WAF 403s are protocol failures, not evidence of invalid
-        # credentials — and a JSON 403 is not either: gateways answer
-        # 403 with JSON error bodies for plain WAF blocks. Only an
-        # explicit auth hint in the payload counts as an auth failure;
-        # anything else stays a protocol failure so host rotation and
-        # retries still apply (review 2026-11-30 J-1).
-        if status == 403:
-            if self._auth_failure_hint(payload):
-                raise self._diag_raise(JavDBAuthError(), host, path,
-                                       "status_403_auth", response, payload)
-            raise self._diag_raise(JavDBProtocolError(), host, path,
-                                   "status_403", response, payload)
-        # JavDB 官方接口的 success 是整数 1（2026-11-30 直登实测：
-        # startup 返回 {"success": 1}），不是 JSON 布尔 true；
-        # 只认 True 会把每个正常回应都误判成协议错误（直登全败的
-        # 根因之二，第一层是没走 MP 代理）。True 与 1 都接受，
-        # 其余（0/False/缺失）仍按失败处理。
-        success = payload.get("success")
-        # Exactly True or the integer 1 (review J-15): a plain
-        # ``== 1`` comparison also admits the float 1.0, which the
-        # API never sends and the comment above never promised.
-        if not (success is True or (type(success) is int and success == 1)):
-            if self._auth_failure_payload(payload):
-                raise self._diag_raise(JavDBAuthError(), host, path,
-                                       "success_auth", response, payload)
-            raise self._diag_raise(JavDBProtocolError(), host, path,
-                                   "success_flag", response, payload)
-        data = payload.get("data")
-        if not isinstance(data, dict):
-            raise self._diag_raise(JavDBProtocolError(), host, path,
-                                   "data_type", response, payload)
-        return data
+            content_type = self._header(getattr(response, "headers", None), "Content-Type")
+            if not self._is_json_content_type(content_type):
+                raise self._diag_raise(JavDBProtocolError(), host, path,
+                                       "content_type", response)
+            try:
+                payload = _checked_json(response)
+            except JavDBError:
+                raise self._diag_raise(JavDBProtocolError(), host, path,
+                                       "body_size", response)
+            except Exception:
+                raise self._diag_raise(JavDBProtocolError(), host, path,
+                                       "json_parse", response) from None
+            if not isinstance(payload, dict):
+                raise self._diag_raise(JavDBProtocolError(), host, path,
+                                       "payload_type", response)
+            # HTML/WAF 403s are protocol failures, not evidence of invalid
+            # credentials — and a JSON 403 is not either: gateways answer
+            # 403 with JSON error bodies for plain WAF blocks. Only an
+            # explicit auth hint in the payload counts as an auth failure;
+            # anything else stays a protocol failure so host rotation and
+            # retries still apply (review 2026-11-30 J-1).
+            if status == 403:
+                if self._auth_failure_hint(payload):
+                    raise self._diag_raise(JavDBAuthError(), host, path,
+                                           "status_403_auth", response, payload)
+                raise self._diag_raise(JavDBProtocolError(), host, path,
+                                       "status_403", response, payload)
+            # JavDB 官方接口的 success 是整数 1（2026-11-30 直登实测：
+            # startup 返回 {"success": 1}），不是 JSON 布尔 true；
+            # 只认 True 会把每个正常回应都误判成协议错误（直登全败的
+            # 根因之二，第一层是没走 MP 代理）。True 与 1 都接受，
+            # 其余（0/False/缺失）仍按失败处理。
+            success = payload.get("success")
+            # Exactly True or the integer 1 (review J-15): a plain
+            # ``== 1`` comparison also admits the float 1.0, which the
+            # API never sends and the comment above never promised.
+            if not (success is True or (type(success) is int and success == 1)):
+                if payload.get("action") == "DeviceExpired":
+                    if device_round:
+                        raise self._diag_raise(
+                            JavDBProtocolError(), host, path,
+                            "device_expired_twice", response, payload)
+                    with self._lock:
+                        if (self._device_id == device_id
+                                and self._device_secret == device_secret):
+                            self._device_id = ""
+                            self._device_secret = ""
+                    continue
+                if self._auth_failure_payload(payload):
+                    raise self._diag_raise(JavDBAuthError(), host, path,
+                                           "success_auth", response, payload)
+                raise self._diag_raise(JavDBProtocolError(), host, path,
+                                       "success_flag", response, payload)
+            data = payload.get("data")
+            if not isinstance(data, dict):
+                raise self._diag_raise(JavDBProtocolError(), host, path,
+                                       "data_type", response, payload)
+            return data
+        raise JavDBProtocolError()
 
     def _retry_delay(self, retry_index: int, server_delay: Optional[float] = None) -> float:
         if server_delay is None:
@@ -981,7 +1042,8 @@ class JavDBClient:
             return token.strip()
         raise JavDBAuthError()
 
-    def _get_token(self, host: str, force: bool = False, deadline=None) -> str:
+    def _get_token(self, host: str, force: bool = False, deadline=None,
+                   rejected_token: Optional[str] = None) -> str:
         # Manual token (2026-12-12): a human-obtained JWT bypasses
         # login entirely. When one is configured, never attempt
         # username/password login for this client; otherwise the
@@ -991,12 +1053,19 @@ class JavDBClient:
         # the auth-failure path): drop the stored token so this
         # call re-logs in instead of replaying it, and the host
         # is told (None) so the settings field stops showing the
-        # dead token.
-        if self._manual_token:
-            if force:
-                self._drop_manual_token()
-            else:
-                return self._manual_token
+        # dead token. Only the token the rejected request actually
+        # used may be dropped: if a newer manual token was installed
+        # in the meantime, keep it and use it for the replay.
+        manual = self._manual_token
+        if manual:
+            if not force:
+                return manual
+            if rejected_token is not None and manual != rejected_token:
+                return manual
+            if not self._drop_manual_token(rejected_token):
+                current = self._manual_token
+                if current:
+                    return current
         if not self.username or not self.password:
             raise JavDBAuthError()
         if force:
@@ -1217,7 +1286,9 @@ class JavDBClient:
             except JavDBAuthError:
                 if auth_attempt:
                     raise
-                token = self._get_token(host, force=True, deadline=deadline)
+                token = self._get_token(
+                    host, force=True, deadline=deadline,
+                    rejected_token=token)
         raise JavDBAuthError()
 
     def search(self, code: str) -> JavDBOutcome:
@@ -1303,7 +1374,9 @@ class JavDBClient:
             except JavDBAuthError:
                 if auth_attempt:
                     raise
-                token = self._get_token(host, force=True, deadline=deadline)
+                token = self._get_token(
+                    host, force=True, deadline=deadline,
+                    rejected_token=token)
         raise JavDBAuthError()
 
     def search_actors(self, name: str) -> list:

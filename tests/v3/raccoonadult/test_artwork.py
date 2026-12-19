@@ -97,7 +97,8 @@ class PlaceMetatubeCoverTest(TempDirCase):
         poster = jpeg_bytes((300, 430), (200, 180, 170))
         requester = object()
         with mock.patch.object(artwork, "fetch_cover", return_value=cover) as fetch, \
-                mock.patch.object(artwork, "detect_faces") as faces, \
+                mock.patch.object(artwork, "detect_faces",
+                                  return_value=[]) as faces, \
                 mock.patch.object(artwork, "proportion_poster") as proportion:
             source = artwork.place_metatube_cover(
                 requester, lib_dir, [stem1, stem2], self.root, "emby",
@@ -105,7 +106,7 @@ class PlaceMetatubeCoverTest(TempDirCase):
                 previews=["https://pics.dmm.co.jp/never-used.jpg"],
                 code="ABC-123", name="ABC-123")
         self.assertEqual(source, "original")
-        faces.assert_not_called()
+        faces.assert_called_once_with(cover)
         proportion.assert_not_called()
         fetch.assert_called_once_with(
             "https://pics.dmm.co.jp/digital/video/abc.jpg", requester)
@@ -143,13 +144,14 @@ class PlaceMetatubeCoverTest(TempDirCase):
         cover = jpeg_bytes((800, 438))
         poster = jpeg_bytes((300, 430), (10, 20, 30))
         with mock.patch.object(artwork, "fetch_cover", return_value=cover), \
-                mock.patch.object(artwork, "detect_faces") as faces, \
+                mock.patch.object(artwork, "detect_faces",
+                                  return_value=[]) as faces, \
                 mock.patch.object(artwork, "proportion_poster") as proportion:
             source = artwork.place_metatube_cover(
                 None, lib_dir, [stem], self.root, "feiniu",
                 cover_url="https://pics.dmm.co.jp/a.jpg", code="ABC-123")
         self.assertEqual(source, "original")
-        faces.assert_not_called()
+        faces.assert_called_once_with(cover)
         proportion.assert_not_called()
         with open(stem + "-poster.jpg", "rb") as fh:
             self.assertEqual(fh.read(), cover)
@@ -364,7 +366,8 @@ class PlaceMetatubeCoverTest(TempDirCase):
             return cover
 
         with mock.patch.object(artwork, "fetch_cover", side_effect=fetch), \
-                mock.patch.object(artwork, "detect_faces") as faces, \
+                mock.patch.object(artwork, "detect_faces",
+                                  return_value=[]) as faces, \
                 mock.patch.object(artwork, "proportion_poster") as proportion, \
                 mock.patch.object(artwork, "build_poster_detail") as detail:
             source = artwork.place_metatube_cover(
@@ -375,7 +378,7 @@ class PlaceMetatubeCoverTest(TempDirCase):
                 code="FC2-PPV-123")
         self.assertEqual(source, "original")
         self.assertEqual(calls, ["https://pics.dmm.co.jp/cover.jpg"])
-        faces.assert_not_called()
+        faces.assert_called_once_with(cover)
         proportion.assert_not_called()
         detail.assert_not_called()
         for suffix in ("-poster.jpg", ".jpg"):
@@ -441,29 +444,33 @@ class PlaceMetatubeCoverTest(TempDirCase):
                     with open(stem + suffix, "rb") as fh:
                         self.assertEqual(fh.read(), cover)
 
-    def test_landscape_still_is_reused_whole(self):
+    def test_landscape_still_with_face_gets_portrait_poster_but_keeps_backdrop(self):
         lib_dir = self.make_lib()
         stem = os.path.join(lib_dir, "ABC-123")
         cover = jpeg_bytes((1600, 900), (120, 130, 140))
+        poster = jpeg_bytes((630, 900), (70, 80, 90))
+        faces = [(400, 180, 220, 260, 0.95)]
         with mock.patch.object(artwork, "fetch_cover", return_value=cover), \
                 mock.patch.object(artwork, "detect_faces",
-                                  return_value=[(0.1, 0.1, 0.2, 0.2, 0.9)]), \
+                                  side_effect=[faces, faces]) as detect, \
                 mock.patch.object(artwork, "proportion_poster",
                                   return_value=(None, {"reason": "ratio_reject"})), \
                 mock.patch.object(artwork, "build_poster_detail",
-                                  return_value=(cover, "face", {
+                                  return_value=(poster, "face", {
                                       "source_size": [1600, 900],
+                                      "window": [0, 630],
                                       "image_class": "still",
-                                      "layout": None,
-                                      "panel_confident": False,
-                                  })):
+                                  })) as detail:
             source = artwork.place_metatube_cover(
                 None, lib_dir, [stem], self.root, "feiniu",
                 cover_url="https://pics.dmm.co.jp/still.jpg", code="ABC-123")
-        self.assertEqual(source, "original")
-        for suffix in ("-poster.jpg", ".jpg"):
-            with open(stem + suffix, "rb") as fh:
-                self.assertEqual(fh.read(), cover)
+        self.assertEqual(source, "face")
+        self.assertEqual(detect.call_args_list, [mock.call(cover), mock.call(poster)])
+        detail.assert_called_once_with(cover, "ABC-123", faces)
+        with open(stem + "-poster.jpg", "rb") as fh:
+            self.assertEqual(fh.read(), poster)
+        with open(stem + ".jpg", "rb") as fh:
+            self.assertEqual(fh.read(), cover)
 
     def test_target_outside_root_fails_closed(self):
         outside = os.path.join(self.root, "outside")
@@ -482,6 +489,108 @@ class PlaceMetatubeCoverTest(TempDirCase):
                     None, outside, [os.path.join(outside, "stem")], other_root,
                     "feiniu", cover_url="https://pics.dmm.co.jp/a.jpg")
         self.assertEqual(os.listdir(outside), [])
+
+
+class OfficialCoverPosterTest(unittest.TestCase):
+    """Raw MetaTube covers may yield a portrait poster without losing the backdrop."""
+    def test_portrait_cover_skips_face_detection(self):
+        cover = jpeg_bytes((600, 900), (30, 40, 50))
+        with mock.patch.object(artwork, "detect_faces") as detect, \
+                mock.patch.object(artwork, "build_poster_detail") as detail:
+            result = artwork._official_cover_poster(cover, "ABC-123")
+        self.assertEqual(result, (cover, "original"))
+        detect.assert_not_called()
+        detail.assert_not_called()
+
+    def test_faceless_landscape_still_is_kept_without_crop(self):
+        cover = jpeg_bytes((1600, 900), (30, 40, 50))
+        with mock.patch.object(artwork, "detect_faces",
+                               return_value=[]) as detect, \
+                mock.patch.object(artwork._metadata, "jacket_layout",
+                                  return_value=None), \
+                mock.patch.object(artwork._metadata, "front_panel_left",
+                                  return_value=None), \
+                mock.patch.object(artwork, "build_poster_detail") as detail:
+            result = artwork._official_cover_poster(cover, "ABC-123")
+        self.assertEqual(result, (cover, "original"))
+        detect.assert_called_once_with(cover)
+        detail.assert_not_called()
+
+    def test_suspect_wrap_is_never_cropped(self):
+        cover = jpeg_bytes((1600, 900), (30, 40, 50))
+        faces = [(400, 180, 220, 260, 0.95)]
+        with mock.patch.object(artwork, "detect_faces",
+                               return_value=faces), \
+                mock.patch.object(
+                    artwork._metadata, "jacket_layout",
+                    return_value={"suspect": True, "front_left": None}), \
+                mock.patch.object(artwork, "build_poster_detail") as detail:
+            result = artwork._official_cover_poster(cover, "ABC-123")
+        self.assertEqual(result, (cover, "original"))
+        detail.assert_not_called()
+
+    def test_face_bearing_landscape_returns_verified_portrait(self):
+        cover = jpeg_bytes((1600, 900), (120, 130, 140))
+        poster = jpeg_bytes((630, 900), (70, 80, 90))
+        faces = [(400, 180, 220, 260, 0.95)]
+        with mock.patch.object(artwork, "detect_faces",
+                               side_effect=[faces, faces]) as detect, \
+                mock.patch.object(artwork._metadata, "jacket_layout",
+                                  return_value=None), \
+                mock.patch.object(artwork._metadata, "front_panel_left",
+                                  return_value=None), \
+                mock.patch.object(artwork._metadata, "poster_spine_veto",
+                                  return_value=None), \
+                mock.patch.object(
+                    artwork, "build_poster_detail",
+                    return_value=(poster, "face", {"window": [0, 630]})) as detail:
+            result = artwork._official_cover_poster(cover, "ABC-123")
+        self.assertEqual(result, (poster, "face"))
+        self.assertEqual(detect.call_args_list,
+                         [mock.call(cover), mock.call(poster)])
+        detail.assert_called_once_with(cover, "ABC-123", faces)
+
+    def test_post_crop_must_keep_a_detectable_face(self):
+        cover = jpeg_bytes((1600, 900), (120, 130, 140))
+        poster = jpeg_bytes((630, 900), (70, 80, 90))
+        faces = [(400, 180, 220, 260, 0.95)]
+        for post_faces in ([], None):
+            with self.subTest(post_faces=post_faces):
+                with mock.patch.object(artwork, "detect_faces",
+                                       side_effect=[faces, post_faces]), \
+                        mock.patch.object(artwork._metadata, "jacket_layout",
+                                          return_value=None), \
+                        mock.patch.object(artwork._metadata, "front_panel_left",
+                                          return_value=None), \
+                        mock.patch.object(artwork._metadata,
+                                          "poster_spine_veto",
+                                          return_value=None), \
+                        mock.patch.object(
+                            artwork, "build_poster_detail",
+                            return_value=(poster, "face",
+                                          {"window": [0, 630]})):
+                    result = artwork._official_cover_poster(cover, "ABC-123")
+                self.assertEqual(result, (cover, "original"))
+
+    def test_positive_wrap_may_return_a_faceless_front_panel(self):
+        cover = jpeg_bytes((1600, 900), (120, 130, 140))
+        poster = jpeg_bytes((630, 900), (70, 80, 90))
+        with mock.patch.object(artwork, "detect_faces",
+                               return_value=[]) as detect, \
+                mock.patch.object(
+                    artwork._metadata, "jacket_layout",
+                    return_value={"suspect": False, "front_left": 700,
+                                  "confident": True}), \
+                mock.patch.object(artwork._metadata, "poster_spine_veto",
+                                  return_value=None), \
+                mock.patch.object(
+                    artwork, "build_poster_detail",
+                    return_value=(poster, "panel",
+                                  {"window": [700, 1600]})) as detail:
+            result = artwork._official_cover_poster(cover, "ABC-123")
+        self.assertEqual(result, (poster, "panel"))
+        detect.assert_called_once_with(cover)
+        detail.assert_called_once_with(cover, "ABC-123", None)
 
 
 class FrameExtractionTest(TempDirCase):

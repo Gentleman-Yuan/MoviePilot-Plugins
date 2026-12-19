@@ -438,15 +438,32 @@ def _cleanup_feiniu_folder(lib_dir, root, profile):
 
 
 def _preview_poster(previews, code, requester):
-    """First preview still carrying a real face becomes the poster."""
+    """Poster from preview stills when no MetaTube primary cover exists.
+
+    A preview may only be cropped when the face detector reports a usable
+    face.  A still explicitly reported faceless (or one whose crop fails
+    the post-crop face re-check) is never cut into a portrait guess: the
+    loop moves on, and when no preview can be cropped the first downloadable
+    preview is kept whole as ``"original-preview"`` (a landscape still
+    stays a landscape image instead of being forced into a portrait crop).
+    Only when no preview could be downloaded at all does this return None,
+    letting the caller continue to the local frame branch.
+    """
+    fallback = None
     for url in list(previews or [])[:6]:
         try:
             data = fetch_cover(url, requester)
         except Exception as exc:
             logger.warning("预览图下载失败 (%s): %s", type(exc).__name__, exc)
             continue
+        if not data:
+            continue
+        if fallback is None:
+            fallback = data
         faces = detect_faces(data)
         if not faces:
+            # Explicitly faceless ([]) or detector unavailable (None):
+            # never crop without a usable face.
             continue
         poster, kind, detail = build_poster_detail(data, code, faces)
         if kind in ("original", "nocrop"):
@@ -456,7 +473,74 @@ def _preview_poster(previews, code, requester):
             if poster_faces is not None and not poster_faces:
                 continue
         return poster, kind + "-preview", detail
+    if fallback is not None:
+        detail = {"source_size": None, "window": None,
+                  "reason": "faceless_preview"}
+        try:
+            from PIL import Image
+            with Image.open(io.BytesIO(fallback)) as image:
+                detail["source_size"] = list(image.size)
+        except Exception:
+            pass
+        return fallback, "original-preview", detail
     return None
+
+
+def _official_cover_poster(data, code=None):
+    """Extract one face-bearing front portrait from a raw official cover.
+
+    MetaTube's raw ``cover_url`` can be a landscape DVD/BD jacket with a
+    collage or back cover on the left and the real front portrait on the
+    right (or a landscape still).  The processed ``cover_override`` is
+    already a final portrait and does not come through this helper.
+
+    Returns ``(poster_bytes, provenance)``.  Anything uncertain is kept
+    untouched: portrait art, faceless stills, detector failure, suspect
+    jackets and crops which lose their face.  The original bytes remain the
+    backdrop; only ``-poster.jpg`` may use the single-front rendition.
+    """
+    try:
+        import io
+        from PIL import Image
+        with Image.open(io.BytesIO(data)) as image:
+            width, height = image.size
+            if width <= 0 or height <= 0 or width <= height or width / height <= 0.74:
+                return data, "original"
+            image.load()
+            rgb = image.convert("RGB")
+        faces = detect_faces(data)
+        if faces is None:
+            return data, "original"
+
+        # Only a positively located front panel is allowed to produce a
+        # faceless poster.  A plain landscape still with no face stays whole.
+        layout = _metadata.jacket_layout(rgb)
+        if layout is not None and layout.get("suspect"):
+            return data, "original"
+        panel = _metadata.front_panel_left(rgb)
+        positive_wrap = layout is not None or (
+            panel is not None and panel[1])
+        if not faces and not positive_wrap:
+            return data, "original"
+
+        candidate, kind, _detail = build_poster_detail(data, code, faces or None)
+        if kind in ("asis", "original", "nocrop"):
+            return data, "original"
+        # build_poster_detail already vetoes windows; the still path is not
+        # veto-checked, so apply the extra guard before accepting it here.
+        with Image.open(io.BytesIO(candidate)) as candidate_image:
+            if _metadata.poster_spine_veto(
+                    candidate_image.convert("RGB")) is not None:
+                return data, "original"
+        if faces and kind != "asis":
+            poster_faces = detect_faces(candidate)
+            if not poster_faces:
+                return data, "original"
+        return candidate, kind
+    except Exception as exc:
+        logger.warning("官方封面智能裁切失败，保留原图 (%s): %s",
+                       type(exc).__name__, exc)
+        return data, "original"
 
 
 # ---------------------------------------------------------------------------
@@ -535,13 +619,15 @@ def place_metatube_cover(requester, lib_dir, stems, root, profile="feiniu",
     if not cover_bytes:
         return None
 
-    # A provider cover is already finished artwork.  Ship it untouched in both
-    # slots instead of guessing a crop/face window.  In particular, do not
-    # replace it with a video frame just because it is landscape or has no
-    # detected face: primary 404 and poster extraction are separate failures.
-    # Only when the caller receives None (no official artwork at all) may the
-    # engine fall back to a local frame crop.
-    poster_bytes, source = cover_bytes, "original"
+    # The raw MetaTube cover is often a landscape DVD jacket (collage/back
+    # cover on the left, the real front portrait on the right).  When it is
+    # already portrait, or contains no safely detectable face, keep it whole.
+    # A face-bearing landscape cover may use the existing conservative poster
+    # builder to extract a single front portrait; the original landscape is
+    # still kept untouched for the backdrop.  Never replace official artwork
+    # with a video frame here: primary 404 and frame extraction are separate
+    # failures and only the caller's None branch may fall back to a frame.
+    poster_bytes, source = _official_cover_poster(cover_bytes, code)
     backdrop_bytes = backdrop or cover_bytes
 
     # Place <stem>-poster.jpg and <stem>.jpg without replacing existing files,
@@ -570,6 +656,43 @@ def place_metatube_cover(requester, lib_dir, stems, root, profile="feiniu",
             else:
                 _link_verified(first[suffix], target, root, replace=False)
 
+    for index, stem in enumerate(stems):
+        _alias_emby_images(lib_dir, stem, root, profile,
+                           folder_aliases=(index == 0), alias_out=alias_out)
+    _cleanup_feiniu_folder(lib_dir, root, profile)
+    return source
+
+
+def place_preview_poster(requester, lib_dir, stems, root, profile="feiniu",
+                         previews=None, code=None, *, alias_out=None):
+    """Place a preview still only when no official MetaTube cover exists.
+
+    Face-bearing previews may be cropped to a portrait poster by
+    :func:`_preview_poster`; an explicitly faceless preview or a failed
+    post-crop face check falls back to the complete still.  Nothing is
+    written when no preview can be downloaded.
+    """
+    stems = _primary_version_first(stems)
+    if not stems:
+        return None
+    selected = _preview_poster(previews, code, requester)
+    if not selected:
+        return None
+    poster_bytes, source, _detail = selected
+    first = {}
+    for stem in stems:
+        for suffix in ("-poster.jpg", ".jpg"):
+            target = stem + suffix
+            _validate(target, root)
+            if os.path.lexists(target):
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            if suffix not in first:
+                atomic_write_bytes(target, poster_bytes)
+                verify_written_file(target, root)
+                first[suffix] = target
+            else:
+                _link_verified(first[suffix], target, root, replace=False)
     for index, stem in enumerate(stems):
         _alias_emby_images(lib_dir, stem, root, profile,
                            folder_aliases=(index == 0), alias_out=alias_out)
@@ -629,9 +752,14 @@ def _frame_mean_luma(data):
 
 
 def _frame_probe_faces(data):
-    """Faces in a probe frame as fractions of its size, or None."""
+    """Faces in a probe frame as fractions of its size.
+
+    Returns a list when the detector is available (an empty list means the
+    detector positively reported no face), and None when the detector is
+    unavailable or the frame cannot be read (the face state is unknown).
+    """
     faces = detect_faces(data)
-    if not faces:
+    if faces is None:
         return None
     try:
         from PIL import Image
@@ -648,16 +776,17 @@ def _frame_probe_faces(data):
 def _frame_poster_images(frame, faces=None):
     """``(poster, fanart, has_face)`` for one extracted frame.
 
-    ``fanart`` stays the complete landscape frame for backdrops.  The
-    poster is a portrait crop: centre the detected face union when it
-    fits the classic poster window, otherwise follow the largest face;
-    a faceless frame falls back to the centre window.  The frame is
-    never shipped landscape inside the portrait poster slot because
-    MoviePilot/Emby renders it with large empty bars.
+    A crop requires a usable face.  When the detector positively reported
+    no face (``[]`` or ``False``) the frame is never cropped: both poster
+    and fanart stay the complete frame, so a landscape frame remains the
+    whole landscape image instead of a forced portrait cut.  A non-portrait
+    source (width <= height) is likewise kept whole.
 
     ``faces`` are normalised ``(x, y, w, h, score)`` fractions from the
-    probe frame.  A bare bool (legacy callers) means only that a face
-    was reported and still gets the safe centre crop.
+    probe frame.  ``None`` or a bare ``True`` (legacy callers without
+    usable face geometry) keeps the previous safe centre crop.  A crop
+    that fails verification or loses its face on re-check degrades to
+    the complete frame, never to an empty image.
     """
     try:
         from PIL import Image
@@ -666,12 +795,14 @@ def _frame_poster_images(frame, faces=None):
     except Exception:
         return None
     has_face = bool(faces)
+    faceless = faces is False or (
+        isinstance(faces, (list, tuple)) and not faces)
     try:
         from PIL import Image
         with Image.open(io.BytesIO(frame)) as image:
             image.load()
             width, height = image.size
-            if width <= height:
+            if faceless or width <= height:
                 return frame, frame, has_face
             rgb = image.convert("RGB")
             target = round(height * _metadata.POSTER_WINDOW_RATIO)
@@ -713,11 +844,16 @@ def _frame_poster_images(frame, faces=None):
             poster = out.getvalue()
             with Image.open(io.BytesIO(poster)) as check:
                 check.verify()
+            if faces_px:
+                checked = detect_faces(poster)
+                if checked is not None and not checked:
+                    # The crop lost the face: keep the whole frame.
+                    return frame, frame, has_face
             return poster, frame, has_face
     except Exception as exc:
-        logger.warning("抽帧海报裁切失败 (%s): %s",
+        logger.warning("抽帧海报裁切失败，保留整帧 (%s): %s",
                        type(exc).__name__, exc)
-        return None
+        return frame, frame, has_face
 
 
 def _extract_frame_bytes(ffmpeg, ffprobe, video, tool_runner=None):
@@ -729,6 +865,7 @@ def _extract_frame_bytes(ffmpeg, ffprobe, video, tool_runner=None):
     duration = _probe_duration(ffprobe, video, tool_runner) if ffprobe else None
     probes = []
     face_hit = None
+    saw_faceless = False
     with tempfile.TemporaryDirectory(prefix="raccoon-frame-") as tmp:
         for index, ts in enumerate(frame_candidate_timestamps(duration)):
             probe = os.path.join(tmp, f"probe{index}.jpg")
@@ -742,15 +879,20 @@ def _extract_frame_bytes(ffmpeg, ffprobe, video, tool_runner=None):
                 continue
             probes.append((ts, data, _frame_mean_luma(data)))
             normalised = _frame_probe_faces(data)
+            if normalised is None:
+                continue
             if normalised:
                 face_hit = (ts, normalised)
                 break
+            saw_faceless = True
         if not probes:
             return None
         if face_hit is not None:
             chosen, normalised = face_hit
         else:
-            normalised = None
+            # Detector available and positively faceless -> [] (keep whole);
+            # detector unavailable -> None (legacy centre-crop path).
+            normalised = [] if saw_faceless else None
             chosen = next(
                 (ts for ts, _data, luma in probes
                  if luma is not None and luma >= FRAME_NEAR_BLACK_LUMA),
@@ -804,9 +946,10 @@ def extract_frame_poster(source_video, lib_dir, stems, root, profile="feiniu",
     """Extract a frame from an explicit source video and write its artwork.
 
     The caller passes the download-side source path, so this works even
-    before the library hard link exists.  The portrait poster is cropped
-    around faces (or the centre when none were reported); the fanart keeps
-    the complete landscape frame.  Returns ``{"face": bool}`` or None.
+    before the library hard link exists.  Only a frame with a usable face
+    is cropped to a portrait poster; a faceless or non-portrait frame is
+    kept whole in both slots (landscape stays landscape).  The fanart
+    always keeps the complete frame.  Returns ``{"face": bool}`` or None.
     Every failure is a warning and None so a frame problem never blocks
     metadata delivery.
     """

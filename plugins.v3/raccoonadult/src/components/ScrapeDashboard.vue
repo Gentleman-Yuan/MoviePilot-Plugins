@@ -67,7 +67,7 @@ const codeError = ref('')
 const searchError = ref('')
 const activeMatchError = computed(() => matchTab.value === 'search' ? searchError.value : codeError.value)
 const matchSubmitting = ref(false)
-// 后端 status 不区分自动巡检与手动匹配；本页提交成功的手动任务只能靠本地
+// 后端 status 不区分后台自动触发与手动匹配；本页提交成功的手动任务只能靠本地
 // 状态识别，直到某次在提交之后发起的 status 读取确认 running=false。
 const manualPending = ref(false)
 let searchSeq = 0
@@ -181,11 +181,6 @@ const runButtonTitle = computed(() => {
 })
 const problems = computed(() => Array.isArray(status.value?.problems) ? status.value.problems : [])
 const retryableCount = computed(() => Number(counts.value.failed || 0) + Number(counts.value.unsupported || 0))
-const intervalText = computed(() => {
-  const n = Number(status.value?.scan_interval || 5)
-  if (n >= 60 && n % 60 === 0) return `${n / 60} 分钟`
-  return `${n} 秒`
-})
 const filtered = computed(() => {
   const q = keyword.value.trim().toLowerCase()
   return items.value.filter(item => {
@@ -424,7 +419,7 @@ async function deleteOrphan(item) {
   }
 }
 function askOrphanDelete(item) {
-  if (orphanBusy.value || running.value) return
+  if (orphanBusy.value) return
   orphanDeleteConfirm.value = item
 }
 function scheduleLoad(delay) {
@@ -493,6 +488,8 @@ async function retryRows(keys) {
       notify(res?.message || '重试提交失败', 'error')
     } else if (!changed) {
       notify(res?.message || '没有需要重试的失败或无法识别条目', 'info')
+    } else if (res?.queued) {
+      notify(res?.message || `已加入队列，将在当前任务结束后重试 ${changed} 条记录`)
     } else if (!res?.started) {
       notify(`已重置 ${changed} 条记录，但未能启动巡检：${res?.message || '未知原因'}`, 'warning')
     } else {
@@ -507,7 +504,7 @@ async function retryRows(keys) {
 }
 async function submitChoice(item, option) {
   const value = String(option?.value || '')
-  if (!item?.key || !value || choiceBusy.value || running.value || action.value || retrying.value || deleteSubmitting.value) return
+  if (!item?.key || !value || choiceBusy.value || action.value || retrying.value || deleteSubmitting.value) return
   choiceBusy.value = item.key + ':' + value
   try {
     const res = unwrap(await post('/choice', { key: item.key, action: value }))
@@ -606,7 +603,7 @@ async function confirmDelete() {
     }
     deleteOpen.value = false
     deleteTarget.value = null
-    invalidatePosters([removedKey])
+    if (!result.queued) invalidatePosters([removedKey])
     notify(result.message || '已删除刮削记录')
     await load(true)
     await loadOrphans()
@@ -815,7 +812,7 @@ onBeforeUnmount(() => {
             color="warning"
             prepend-icon="mdi-refresh"
             :loading="Boolean(retrying)"
-            :disabled="running || Boolean(action) || Boolean(retrying) || deleteSubmitting"
+            :disabled="Boolean(action) || Boolean(retrying) || deleteSubmitting"
             title="重置失败与无法识别条目的退避，并立即开始重试"
             @click="retryRows()"
           >重试失败项 {{ retryableCount }}</v-btn>
@@ -832,7 +829,7 @@ onBeforeUnmount(() => {
             :aria-label="runButtonTitle"
             @click="running ? stopNow() : runNow()"
           >{{ runButtonLabel }}</v-btn>
-          <span v-if="status" class="ra-run-note" :title="lastRunText">自动巡检 · 每 {{ intervalText }}一次 · 每轮最多 {{ status.run_limit || 5 }} 条</span>
+          <span v-if="status" class="ra-run-note" :title="lastRunText">监听下载目录新增 · 自动整理 · 每次最多 {{ status.run_limit || 5 }} 条</span>
         </div>
       </div>
       <div class="ra-tools">
@@ -973,7 +970,7 @@ onBeforeUnmount(() => {
     <v-progress-linear v-if="running" indeterminate color="primary" rounded />
     <v-alert v-if="loadError" type="error" variant="tonal" density="compact" closable @click:close="loadError = ''">{{ loadError }}</v-alert>
     <v-alert v-if="status && !enabled" type="warning" variant="tonal" density="compact">
-      插件尚未启用。请到卡片右上角「更多 → 设置」中启用并保存，自动巡检才会开始。
+      插件尚未启用。请到卡片右上角「更多 → 设置」中启用并保存，下载目录的新增监听才会开始。
     </v-alert>
     <v-alert v-else-if="status && problems.length" type="warning" variant="tonal" density="compact">
       <div class="font-weight-medium">当前配置有 {{ problems.length }} 项需要处理</div>
@@ -1004,7 +1001,7 @@ onBeforeUnmount(() => {
             color="warning"
             prepend-icon="mdi-folder-move-outline"
             :loading="orphanBusy === 'quarantine:' + item.code"
-            :disabled="Boolean(orphanBusy) || running"
+            :disabled="Boolean(orphanBusy)"
             title="把整个目录移出媒体库到可恢复区，不删除文件"
             @click="askOrphan(item)"
           >移入恢复区</v-btn>
@@ -1014,7 +1011,7 @@ onBeforeUnmount(() => {
             color="error"
             prepend-icon="mdi-delete-forever-outline"
             :loading="orphanBusy === 'delete:' + item.code"
-            :disabled="Boolean(orphanBusy) || running"
+            :disabled="Boolean(orphanBusy)"
             title="永久删除该媒体库残留目录及其中的文件，不可恢复"
             @click="askOrphanDelete(item)"
           >永久删除</v-btn>
@@ -1028,7 +1025,7 @@ onBeforeUnmount(() => {
     <div v-else-if="!filtered.length" class="ra-empty">
       <v-icon size="48" icon="mdi-movie-open-outline" />
       <div class="ra-empty-title">{{ items.length ? '没有符合筛选条件的记录' : '还没有刮削记录' }}</div>
-      <div class="ra-empty-text">{{ items.length ? '换一个状态或关键词试试。' : '自动巡检开始后，扫描过的种子、成功与失败结果都会显示在这里。' }}</div>
+      <div class="ra-empty-text">{{ items.length ? '换一个状态或关键词试试。' : '检测到新增视频后，自动整理的结果会显示在这里。' }}</div>
       <v-btn v-if="items.length" variant="tonal" size="small" @click="keyword = ''; onFilter('all')">清除筛选</v-btn>
     </div>
     <v-table v-else class="ra-history-table">
@@ -1158,7 +1155,7 @@ onBeforeUnmount(() => {
                       variant="tonal"
                       :color="option.value === 'use_source' ? 'warning' : 'primary'"
                       :loading="choiceBusy === row.item.key + ':' + option.value"
-                      :disabled="Boolean(choiceBusy) || running || Boolean(action) || Boolean(retrying) || deleteSubmitting"
+                      :disabled="Boolean(choiceBusy) || Boolean(action) || Boolean(retrying) || deleteSubmitting"
                       :title="option.description"
                       @click="submitChoice(row.item, option)"
                     >{{ option.label }}</v-btn>
@@ -1194,7 +1191,7 @@ onBeforeUnmount(() => {
                       <v-menu activator="parent" close-on-content-click>
                         <v-list>
                           <v-list-item
-                            :disabled="Boolean(action) || Boolean(retrying) || deleteSubmitting || running"
+                            :disabled="Boolean(action) || Boolean(retrying) || deleteSubmitting"
                             v-if="['failed', 'unsupported'].includes(row.item.status)"
                             @click="retryRows([row.item.key])"
                           >
@@ -1202,7 +1199,7 @@ onBeforeUnmount(() => {
                             <v-list-item-title>重试此条</v-list-item-title>
                           </v-list-item>
                           <v-list-item
-                            :disabled="Boolean(action) || Boolean(retrying) || deleteSubmitting || running"
+                            :disabled="Boolean(action) || Boolean(retrying) || deleteSubmitting"
                             @click="openMatch(row.item, 'code')"
                           >
                             <template #prepend><v-icon icon="mdi-redo-variant" /></template>
@@ -1210,11 +1207,11 @@ onBeforeUnmount(() => {
                           </v-list-item>
                           <v-list-item
                             base-color="error"
-                            :disabled="Boolean(action) || Boolean(retrying) || deleteSubmitting || running"
+                            :disabled="Boolean(action) || Boolean(retrying) || deleteSubmitting"
                             @click="askDelete(row.item)"
                           >
                             <template #prepend><v-icon icon="mdi-trash-can-outline" /></template>
-                            <v-list-item-title>{{ running ? '正在巡检，完成后再删除' : '删除' }}</v-list-item-title>
+                            <v-list-item-title>删除</v-list-item-title>
                           </v-list-item>
                         </v-list>
                       </v-menu>

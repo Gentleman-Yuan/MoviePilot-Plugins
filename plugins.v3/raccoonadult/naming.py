@@ -128,44 +128,25 @@ def _code_match(value):
 
 
 def adult_code_of(text):
-    """Extract a normalized catalogue number from a title/path component."""
-    value = _screen_value(text)
-    hit = _code_match(value)
-    if hit:
-        return hit[0]
-    rescued = _ASCII_BRACKET_RE.sub("", value)
-    if rescued != value:
-        hit = _code_match(rescued)
-        if hit:
-            return hit[0]
-    return None
+    """Delegate to the single adult recognizer used by scraping/routing."""
+    try:
+        from .adult import adult_code_of as _adult_code_of
+    except ImportError:
+        # Isolated unit tests load naming.py as a top-level module.
+        from adult import adult_code_of as _adult_code_of
+
+    return _adult_code_of(text)
 
 
 def adult_code_conflict(text):
-    """Return a second, different code carried by the same name, else None."""
-    value = _screen_value(text)
-    hit = _code_match(value)
-    if hit is None:
-        rescued = _ASCII_BRACKET_RE.sub("", value)
-        if rescued == value:
-            return None
-        hit = _code_match(rescued)
-        value = rescued
-        if hit is None:
-            return None
-    first_code = hit[0]
-    masked = value
-    while True:
-        found = _code_match(masked)
-        if found is None:
-            return None
-        code, start, end, _rule = found
-        if code != first_code:
-            return code
-        # Blank the whole matched span (keeping offsets stable) so the next
-        # pass can discover another code of any type supported by _code_match:
-        # FC2, numeric/1Pondo, standard, hybrid and glued.
-        masked = masked[:start] + " " * (end - start) + masked[end:]
+    """Delegate to the single adult recognizer used by scraping/routing."""
+    try:
+        from .adult import adult_code_conflict as _adult_code_conflict
+    except ImportError:
+        # Isolated unit tests load naming.py as a top-level module.
+        from adult import adult_code_conflict as _adult_code_conflict
+
+    return _adult_code_conflict(text)
 
 
 def entry_code(name):

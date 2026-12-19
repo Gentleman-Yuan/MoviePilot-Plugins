@@ -7,6 +7,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from unittest.mock import patch
@@ -1354,20 +1355,23 @@ class EngineCase(unittest.TestCase):
 
     def test_delete_reports_busy_and_missing_without_touching_files(self):
         engine, folder, key, lib = self.complete()
-        self.assertTrue(engine._active.acquire(blocking=False))
-        try:
-            busy = engine.delete(key, delete_source=True, delete_destination=True)
-        finally:
-            engine._active.release()
-        self.assertFalse(busy["success"])
-        self.assertIn("稍后再删除", busy["message"])
-        self.assertTrue((folder / "movie.mp4").is_file())
         missing = engine.delete("no-such-key")
         self.assertFalse(missing["success"])
         self.assertIn("不存在", missing["message"])
         empty = engine.delete("")
         self.assertFalse(empty["success"])
         self.assertIn("缺少", empty["message"])
+        self.assertTrue(engine._active.acquire(blocking=False))
+        try:
+            busy = engine.delete(key, delete_source=True, delete_destination=True)
+            self.assertTrue(busy["success"])
+            self.assertTrue(busy["queued"])
+            self.assertIn("队列", busy["message"])
+            self.assertTrue((folder / "movie.mp4").is_file())
+            engine.retire()
+        finally:
+            engine._active.release()
+        self.assertTrue((folder / "movie.mp4").is_file())
         self.assertIn(key, engine.store.snapshot()["items"])
 
     def test_meta_features_badge_override_rating_template_and_tag_in_delivery(self):
@@ -1522,20 +1526,23 @@ class RetryAndStartTest(EngineCase):
 
     def test_busy_or_empty_selection_never_resets_backoff(self):
         engine = self._failed_engine(["a"])
-        self.assertTrue(engine._active.acquire(blocking=False))
-        try:
-            busy = engine.retry_and_start([])
-            self.assertFalse(busy["started"])
-            self.assertFalse(busy["success"])
-            self.assertEqual(busy["changed"], 0)
-            self.assertEqual(self._statuses(engine)["a"], ("unsupported", 3))
-        finally:
-            engine._active.release()
         empty = engine.retry_and_start(["does-not-exist"])
         self.assertTrue(empty["success"])
         self.assertFalse(empty["started"])
         self.assertEqual(empty["changed"], 0)
         self.assertFalse(engine.running)
+        self.assertEqual(self._statuses(engine)["a"], ("unsupported", 3))
+        self.assertTrue(engine._active.acquire(blocking=False))
+        try:
+            busy = engine.retry_and_start([])
+            self.assertFalse(busy["started"])
+            self.assertTrue(busy["success"])
+            self.assertTrue(busy["queued"])
+            self.assertEqual(busy["changed"], 0)
+            self.assertEqual(self._statuses(engine)["a"], ("unsupported", 3))
+        finally:
+            engine.retire()
+            engine._active.release()
         self.assertEqual(self._statuses(engine)["a"], ("unsupported", 3))
 
     def test_worker_start_failure_restores_backoff_and_releases_active_lock(self):
@@ -2900,6 +2907,164 @@ class ChoiceFlowTest(unittest.TestCase):
                             for r in rows))
         self.assertTrue(all(len(r["choice"]["peers"]) == 1 for r in rows))
         self.assertFalse((self.root / "library" / "SSIS-001").exists())
+
+
+class ActionQueueTest(EngineCase):
+    """Mutating UI commands are serialized behind an active scan."""
+
+    def _wait_for(self, predicate, timeout=4.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.03)
+        return predicate()
+
+    def test_queued_delete_waits_and_runs_after_active_task_releases(self):
+        engine, folder, key, lib = self.complete()
+        self.addCleanup(engine.retire)
+        self.assertIsNotNone(engine._begin_task("scan"))
+        queued = engine.delete(key, delete_source=True, delete_destination=True)
+        self.assertTrue(queued["success"])
+        self.assertTrue(queued["queued"])
+        self.assertEqual(engine.status()["queued_actions"], 1)
+        time.sleep(0.18)
+        self.assertTrue((folder / "movie.mp4").is_file())
+        self.assertIn(key, engine.store.snapshot()["items"])
+        engine._end_task()
+        self.assertTrue(self._wait_for(lambda: key not in engine.store.snapshot()["items"]))
+        self.assertEqual(engine.status()["queued_actions"], 0)
+        self.assertFalse((folder / "movie.mp4").exists())
+        self.assertFalse(lib.exists())
+        self.assertFalse(engine.running)
+
+    def test_queued_retry_does_not_reset_backoff_until_it_runs(self):
+        engine = self.engine(FakeClient([FOUND]))
+        self.addCleanup(engine.retire)
+
+        def seed(state):
+            state.setdefault("items", {})["a"] = {
+                "status": "failed", "attempts": 3, "next_retry": 99,
+                "reason": "temporary", "stage": "delivery", "name": "a",
+            }
+
+        engine.store.mutate(seed)
+        self.assertIsNotNone(engine._begin_task("scan"))
+        queued = engine.retry_and_start(["a"])
+        self.assertTrue(queued["success"])
+        self.assertTrue(queued["queued"])
+        self.assertEqual(engine.store.snapshot()["items"]["a"]["status"], "failed")
+        self.assertEqual(engine.store.snapshot()["items"]["a"]["attempts"], 3)
+        engine._end_task()
+        self.assertTrue(self._wait_for(
+            lambda: engine.store.snapshot()["items"]["a"]["status"] == "pending"))
+        self.assertEqual(engine.store.snapshot()["items"]["a"]["attempts"], 0)
+        self.assertTrue(self._wait_for(lambda: not engine.running))
+        self.assertEqual(engine.status()["queued_actions"], 0)
+
+    def test_retire_cancels_queued_delete_before_it_touches_files(self):
+        engine, folder, key, lib = self.complete()
+        self.assertIsNotNone(engine._begin_task("scan"))
+        queued = engine.delete(key, delete_source=True, delete_destination=True)
+        self.assertTrue(queued["queued"])
+        engine.retire()
+        self.assertEqual(engine.status()["queued_actions"], 0)
+        engine._end_task()
+        time.sleep(0.18)
+        self.assertTrue((folder / "movie.mp4").is_file())
+        self.assertTrue(lib.exists())
+        self.assertIn(key, engine.store.snapshot()["items"])
+
+
+class DirectoryWatcherTest(EngineCase):
+    def test_fallback_ignores_existing_video_content_writes(self):
+        from raccoonadult.watch import DirectoryWatcher
+
+        root = self.root / "watch"
+        work = root / "SSIS-001"
+        work.mkdir(parents=True)
+        video = work / "movie.mp4"
+        video.write_bytes(b"v1")
+        watcher = DirectoryWatcher([root], reconcile_interval=10)
+        self.addCleanup(watcher.stop)
+        self.assertFalse(watcher.changed(1000))  # baseline is silent
+        self.assertFalse(watcher.changed(1001))
+        video.write_bytes(b"a larger video payload")
+        self.assertFalse(watcher.changed(1012))
+        (root / "NEW-002").mkdir()
+        self.assertFalse(watcher.changed(1024))
+        (root / "NEW-002" / "note.txt").write_text("not a video")
+        self.assertFalse(watcher.changed(1025))
+        new_video = root / "NEW-002" / "new.mp4"
+        new_video.write_bytes(b"new video")
+        self.assertTrue(watcher.changed(1036))
+        watcher.acknowledge()
+        self.assertFalse(watcher.changed(1047))
+        renamed = root / "NEW-002" / "renamed.mp4"
+        new_video.rename(renamed)
+        self.assertFalse(watcher.changed(1058))
+        renamed.write_bytes(b"continuing write")
+        self.assertFalse(watcher.changed(1069))
+        renamed.unlink()
+        self.assertFalse(watcher.changed(1080))
+        (root / "NEW-002" / "after-delete.mp4").write_bytes(b"another addition")
+        self.assertTrue(watcher.changed(1091))
+
+    def test_watchdog_events_only_mark_newly_added_video_paths(self):
+        from raccoonadult.watch import DirectoryWatcher
+
+        root = self.root / "watch-events"
+        root.mkdir()
+        old = root / "old.mp4"
+        old.write_bytes(b"old")
+        watcher = DirectoryWatcher([root], debounce=0.2)
+        self.addCleanup(watcher.stop)
+        watcher._known_entries = watcher._scan_entries([str(root)])
+        marks = []
+        watcher._mark_dirty = lambda: marks.append(1)
+
+        watcher._on_created(str(old), False)              # existing path
+        watcher._on_moved(str(old), str(root / "renamed.mp4"), False)
+        watcher._on_deleted(str(root / "renamed.mp4"), False)
+        self.assertEqual(marks, [])
+
+        part = root / "incoming.part"
+        part.write_bytes(b"downloading")
+        final = root / "incoming.mp4"
+        part.rename(final)
+        watcher._on_moved(str(part), str(final), False)
+        self.assertEqual(marks, [1])
+
+        marks.clear()
+        new_dir = root / "batch"
+        nested = new_dir / "nested"
+        nested.mkdir(parents=True)
+        (nested / "new.mkv").write_bytes(b"new")
+        watcher._on_created(str(new_dir), True)
+        self.assertEqual(marks, [1])
+        marks.clear()
+        # A later duplicate event for the same path is ignored.
+        watcher._on_created(str(nested / "new.mkv"), False)
+        self.assertEqual(marks, [])
+
+    def test_debounced_dirty_signal_keeps_latest_change(self):
+        from raccoonadult.watch import DirectoryWatcher
+
+        root = self.root / "dirty"
+        root.mkdir()
+        watcher = DirectoryWatcher([root], debounce=0.2)
+        watcher.available = True
+        self.addCleanup(watcher.stop)
+        watcher._mark_dirty()
+        time.sleep(0.08)
+        self.assertFalse(watcher.changed())
+        watcher._mark_dirty()
+        time.sleep(0.08)
+        self.assertFalse(watcher.changed())
+        time.sleep(0.18)
+        self.assertTrue(watcher.changed())
+        watcher.acknowledge()
+        self.assertFalse(watcher.changed())
 
 
 if __name__ == "__main__":

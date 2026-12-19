@@ -41,11 +41,12 @@ from .metadata import MetadataError, parse_ave_detail
 from .safety import SafetyError, validate_path, verify_written_file
 
 
+_MANUAL_TOKEN_LANE = "__manual_token__"
+
+
 class AdultScrapeMixin:
     def _adult_scrape_configured(self):
-        """Whether JavDB scraping is configured: at least one
-        direct-login account in the rotation pool. The organize
-        gate only applies when scraping exists to be resolved."""
+        """Whether JavDB has a login account or a manual token."""
         return bool(self._adult_pool())
 
     def _adult_category(self, name, code):
@@ -163,6 +164,11 @@ class AdultScrapeMixin:
             if user and password and user not in seen:
                 seen.add(user)
                 pool.append((user, password))
+        # A manually pasted token is a complete single lane.  It is only
+        # used when there are no direct-login accounts, matching upstream.
+        if not pool and str(
+                getattr(self, "_adult_javdb_token", "") or "").strip():
+            pool.append((_MANUAL_TOKEN_LANE, ""))
         return pool
 
     def _adult_user_cooled(self, user):
@@ -291,7 +297,14 @@ class AdultScrapeMixin:
                     pass
             clients[user] = client
         else:
-            client.set_credentials(user, password)
+            manual_token = str(
+                getattr(self, "_adult_javdb_token", "") or "").strip() or None
+            set_token = getattr(client, "set_manual_token", None)
+            if callable(set_token):
+                set_token(manual_token)
+            set_credentials = getattr(client, "set_credentials", None)
+            if callable(set_credentials):
+                set_credentials(user, password)
             client.proxies = self._jdb_proxies()
         return client
 

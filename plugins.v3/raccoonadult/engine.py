@@ -832,6 +832,15 @@ class ScrapeEngine:
         self._commit_depth = 0
         self._retired = False
         self._worker: Optional[threading.Thread] = None
+        # Mutating actions are accepted even while a scan is running.  A
+        # single dispatcher drains them in arrival order; it never takes the
+        # active lock away from a committing scan and never runs file I/O
+        # concurrently with the scan worker.
+        self._queued_actions: List[Tuple[int, str, Dict[str, Any]]] = []
+        self._action_cond = threading.Condition()
+        self._action_thread: Optional[threading.Thread] = None
+        self._action_generation = 0
+        self._pending_action_count = 0
         self._client = None
         self._retire_unverified_recoveries()
         self._reconcile_legacy_records()
@@ -1044,10 +1053,151 @@ class ScrapeEngine:
         """
         with self._run_state_lock:
             self._retired = True
+            with self._action_cond:
+                self._action_generation += 1
+                self._queued_actions.clear()
+                self._pending_action_count = 0
+                self._action_cond.notify_all()
             token = self._current_cancel
             if token is not None and not self._commit_depth:
                 token.set()
                 self._stop = token
+
+    def _queue_action(self, kind: str, **payload: Any) -> Dict[str, Any]:
+        """Accept a mutating command to run as soon as the active scan ends."""
+        with self._run_state_lock:
+            if self._retired:
+                return {"queued": False, "reason": "retired"}
+            with self._action_cond:
+                self._queued_actions.append((self._action_generation, kind, payload))
+                self._pending_action_count = len(self._queued_actions)
+                thread = self._action_thread
+                if thread is None or not thread.is_alive():
+                    thread = threading.Thread(target=self._action_loop,
+                                              name="RaccoonAdultActions", daemon=True)
+                    self._action_thread = thread
+                    thread.start()
+                self._action_cond.notify_all()
+        return {"queued": True, "position": len(self._queued_actions)}
+
+    def _action_loop(self) -> None:
+        """Run queued mutations and follow-up scans one at a time.
+
+        The condition lock is never held while touching the task-state lock:
+        retirement takes those two locks in the opposite order, and users
+        must be able to stop/reload while a command is queued.
+        """
+        want_scan = False
+        while True:
+            scan_now = False
+            with self._action_cond:
+                while not self._queued_actions and not want_scan:
+                    self._action_cond.wait(timeout=1.0)
+                if not self._queued_actions and want_scan:
+                    want_scan = False
+                    scan_now = True
+                elif not self._queued_actions:
+                    continue
+                else:
+                    item = self._queued_actions[0]
+            if self.retired:
+                return
+            if scan_now:
+                if self.running:
+                    want_scan = True
+                    time.sleep(0.05)
+                    continue
+                with self._start_lock:
+                    if self.retired:
+                        return
+                    if self.running:
+                        want_scan = True
+                        continue
+                    token = self._begin_task("scan")
+                    if token is None:
+                        continue
+                    self._worker = threading.current_thread()
+                try:
+                    self.run_once(force=False, limit=None, _acquired=True)
+                except Exception as exc:
+                    self._log(f"排队后的整理任务异常：{type(exc).__name__}: {_one_line(exc)}",
+                              "error")
+                    try:
+                        self.store.save()
+                    except Exception:
+                        pass
+                finally:
+                    self._worker = None
+                    self._end_task()
+                continue
+            generation, kind, payload = item
+            if generation != self._action_generation:
+                with self._action_cond:
+                    if self._queued_actions and self._queued_actions[0] is item:
+                        self._queued_actions.pop(0)
+                        self._pending_action_count = len(self._queued_actions)
+                continue
+            if self.running:
+                time.sleep(0.05)
+                continue
+            with self._start_lock:
+                if self.running or self.retired:
+                    continue
+                token = self._begin_task("manual" if kind == "manual" else "action")
+                if token is None:
+                    continue
+                accepted = False
+                with self._action_cond:
+                    if self._queued_actions and self._queued_actions[0] is item:
+                        self._queued_actions.pop(0)
+                        self._pending_action_count = len(self._queued_actions)
+                        accepted = True
+                if not accepted:
+                    self._end_task()
+                    continue
+            try:
+                if kind == "delete":
+                    result = self.delete(payload["key"],
+                                         delete_source=bool(payload.get("delete_source")),
+                                         delete_destination=bool(payload.get("delete_destination")),
+                                         _preacquired=True)
+                    if result.get("success"):
+                        self._log("已执行排队中的删除：" + str(result.get("message") or ""))
+                elif kind == "choose":
+                    result = self.choose(payload["key"], payload["action"], _preacquired=True)
+                    if result.get("success") and result.get("saved"):
+                        want_scan = True
+                        self._log("已执行排队中的处理选择，准备继续整理")
+                elif kind == "retry":
+                    result = self.retry(payload.get("keys"))
+                    changed = int(result.get("changed") or 0)
+                    if changed:
+                        want_scan = True
+                        self._log(f"已执行排队中的重试：重置 {changed} 条记录")
+                elif kind == "manual":
+                    self._run_manual_locked(payload["key"], payload["code"],
+                                            str(payload.get("provider") or ""),
+                                            str(payload.get("movie_id") or ""))
+                elif kind == "orphan_repair":
+                    result = self.repair_orphans(
+                        payload.get("codes") or [], str(payload.get("action") or ""),
+                        _preacquired=True)
+                    if result.get("success"):
+                        self._log("已执行排队中的孤立目录隔离：" +
+                                  str(result.get("message") or ""))
+                elif kind == "orphan_delete":
+                    result = self.delete_orphans(
+                        payload.get("codes") or [], _preacquired=True)
+                    if result.get("success"):
+                        self._log("已执行排队中的孤立目录删除：" +
+                                  str(result.get("message") or ""))
+                else:
+                    self._log(f"忽略未知的排队操作：{kind}", "warning")
+            except Exception as exc:
+                self._log(f"排队操作 {kind} 执行异常：{type(exc).__name__}: {_one_line(exc)}",
+                          "error")
+            finally:
+                self._end_task()
 
     def _acquire_sync(self) -> bool:
         """Acquire the single-flight lock for a synchronous writer."""
@@ -1120,6 +1270,13 @@ class ScrapeEngine:
                 return False
             token.set()
             self._stop = token
+        # A stop also cancels commands that have not started yet.  The
+        # currently running command already received the cancellation token.
+        with self._action_cond:
+            self._action_generation += 1
+            self._queued_actions.clear()
+            self._pending_action_count = 0
+            self._action_cond.notify_all()
         worker = self._worker
         if worker is not None and worker.is_alive() and worker is not threading.current_thread():
             worker.join(timeout=2.0)
@@ -1134,6 +1291,9 @@ class ScrapeEngine:
         with self._start_lock:
             if self.running:
                 return {"started": False, "message": "已有整理任务正在进行"}
+            if self._pending_action_count:
+                return {"started": False,
+                        "message": "有排队中的用户操作，完成后会自动继续整理"}
             if self.retired:
                 return {"started": False, "message": "插件配置正在重新加载，请稍后重试"}
             token = self._begin_task("scan")
@@ -1313,9 +1473,15 @@ class ScrapeEngine:
         # An explicit manual match may also refresh metadata for a completed
         # row.  Delivery still refuses to overwrite unrelated library files.
         with self._start_lock:
-            if self.running:
-                return {"started": False, "message": "已有任务正在进行，请稍后再试"}
             if self.retired:
+                return {"started": False, "message": "插件配置正在重新加载，请稍后重试"}
+            if self.running or self._pending_action_count:
+                queued = self._queue_action(
+                    "manual", key=key, code=normalized,
+                    provider=provider_text, movie_id=movie_text)
+                if queued.get("queued"):
+                    return {"started": True, "queued": True,
+                            "message": f"已加入队列，{normalized} 将在当前任务结束后自动匹配"}
                 return {"started": False, "message": "插件配置正在重新加载，请稍后重试"}
             token = self._begin_task("manual")
             if token is None:
@@ -2283,6 +2449,7 @@ class ScrapeEngine:
             "running": self.running,
             "stop_requested": bool(self.running and self._stop.is_set()),
             "task_kind": self.task_kind,
+            "queued_actions": self._pending_action_count,
             "configured": bool(compiled.bindings) and not self._config_problems(),
             "metatube_enabled": bool(self.config.get("metatube_enabled")),
             "javdb_enabled": bool(self.config.get("javdb_enabled")),
@@ -3091,10 +3258,16 @@ class ScrapeEngine:
         if problem:
             return {"success": False, "changed": 0, "started": False, "message": problem}
         with self._start_lock:
-            if self.running:
-                return {"success": False, "changed": 0, "started": False,
-                        "message": "已有任务正在进行，未重置任何条目，请稍后再试"}
             if self.retired:
+                return {"success": False, "changed": 0, "started": False,
+                        "message": "插件配置正在重新加载，请稍后重试"}
+            if self.running or self._pending_action_count:
+                queued = self._queue_action(
+                    "retry", keys=None if keys is None else list(keys))
+                if queued.get("queued"):
+                    return {"success": True, "queued": True, "changed": 0,
+                            "started": False,
+                            "message": "已加入队列，当前任务结束后自动重试失败条目"}
                 return {"success": False, "changed": 0, "started": False,
                         "message": "插件配置正在重新加载，请稍后重试"}
             token = self._begin_task("scan")
@@ -3144,7 +3317,8 @@ class ScrapeEngine:
                 "message": f"已重置 {changed} 条记录，正在重试"}
 
     def delete(self, key: str, *, delete_source: bool = False,
-               delete_destination: bool = False) -> Dict[str, Any]:
+               delete_destination: bool = False,
+               _preacquired: bool = False) -> Dict[str, Any]:
         """Delete one history row and optionally its source/library files.
 
         Only one path is ever deleted per side: the recorded download entry
@@ -3164,8 +3338,15 @@ class ScrapeEngine:
         if not isinstance(key, str) or not key:
             result["message"] = "缺少要删除的刮削记录"
             return result
-        if not self._acquire_sync():
-            result["message"] = "正在整理或匹配，请稍后再删除"
+        if not _preacquired and not self._acquire_sync():
+            queued = self._queue_action(
+                "delete", key=key, delete_source=bool(delete_source),
+                delete_destination=bool(delete_destination))
+            if queued.get("queued"):
+                result.update({"success": True, "queued": True,
+                               "message": "已加入待处理队列，当前任务结束后自动删除"})
+            else:
+                result["message"] = "插件配置正在重新加载，请稍后重试"
             return result
         try:
             self._quarantine_path = ""
@@ -3237,7 +3418,8 @@ class ScrapeEngine:
             self._log(f"{result['message']}：{_one_line(row.get('name'), 120)}")
             return result
         finally:
-            self._active.release()
+            if not _preacquired:
+                self._active.release()
 
     def _delete_source(self, row: Dict[str, Any],
                        binding: Optional[Binding]) -> Tuple[str, str]:
@@ -3411,7 +3593,8 @@ class ScrapeEngine:
                 "message": (f"发现 {len(items)} 个未登记的媒体库残留目录"
                             if items else "没有发现未登记的媒体库残留目录")}
 
-    def repair_orphans(self, codes: List[str], action: str) -> Dict[str, Any]:
+    def repair_orphans(self, codes: List[str], action: str, *,
+                       _preacquired: bool = False) -> Dict[str, Any]:
         """Explicitly retire an untracked folder without destroying its bytes.
 
         Disk artifacts are evidence, not a successful scrape.  They are never
@@ -3431,7 +3614,13 @@ class ScrapeEngine:
             return {"success": False, "changed": 0, "items": [],
                     "message": "codes 必须是非空的孤立目录名称列表"}
         wanted = set(code.strip() for code in codes)
-        if not self._acquire_sync():
+        if not _preacquired and not self._acquire_sync():
+            queued = self._queue_action(
+                "orphan_repair", codes=list(codes), action=action)
+            if queued.get("queued"):
+                return {"success": True, "changed": 0, "items": [],
+                        "queued": True, "position": queued.get("position", 0),
+                        "message": "已加入队列，将在当前整理完成后隔离所选孤立目录"}
             return {"success": False, "changed": 0, "items": [],
                     "message": "正在整理或匹配，请稍后再处理孤立目录"}
         done = []
@@ -3479,7 +3668,8 @@ class ScrapeEngine:
                              "recovery_path": recovery_path})
                 self._log(f"{code}：未登记残留目录已移入恢复区（{recovery_path}）", "info")
         finally:
-            self._active.release()
+            if not _preacquired:
+                self._active.release()
         return {
             "success": bool(done) and not problems,
             "changed": len(done), "items": done,
@@ -3489,7 +3679,8 @@ class ScrapeEngine:
             "problems": problems,
         }
 
-    def delete_orphans(self, codes: List[str]) -> Dict[str, Any]:
+    def delete_orphans(self, codes: List[str], *,
+                       _preacquired: bool = False) -> Dict[str, Any]:
         """Permanently delete explicitly selected, untracked library folders.
 
         The selection is resolved again from the live inventory: only direct
@@ -3504,7 +3695,12 @@ class ScrapeEngine:
             return {"success": False, "changed": 0, "items": [],
                     "message": "codes 必须是非空的孤立目录名称列表"}
         wanted = set(code.strip() for code in codes)
-        if not self._acquire_sync():
+        if not _preacquired and not self._acquire_sync():
+            queued = self._queue_action("orphan_delete", codes=list(codes))
+            if queued.get("queued"):
+                return {"success": True, "changed": 0, "items": [],
+                        "queued": True, "position": queued.get("position", 0),
+                        "message": "已加入队列，将在当前整理完成后永久删除所选孤立目录"}
             return {"success": False, "changed": 0, "items": [],
                     "message": "正在整理或匹配，请稍后再处理孤立目录"}
         done = []
@@ -3568,7 +3764,8 @@ class ScrapeEngine:
                     f"{code}：未登记残留目录已永久删除（{entry.path}，"
                     f"{info.get('file_count', 0)} 个文件）", "info")
         finally:
-            self._active.release()
+            if not _preacquired:
+                self._active.release()
         return {
             "success": bool(done) and not problems,
             "changed": len(done), "items": done,
@@ -3765,7 +3962,8 @@ class ScrapeEngine:
                      reason=reason, code=code, manifest=manifest,
                      extra={"choice": choice})
 
-    def choose(self, key: str, action: str) -> Dict[str, Any]:
+    def choose(self, key: str, action: str,
+               _preacquired: bool = False) -> Dict[str, Any]:
         """Persist a user's explicit choice for an ambiguous same-code delivery."""
         result = {"success": False, "saved": False, "started": False, "message": ""}
         if not isinstance(key, str) or not key:
@@ -3781,8 +3979,13 @@ class ScrapeEngine:
         if problem:
             result["message"] = problem
             return result
-        if not self._acquire_sync():
-            result["message"] = "正在整理或刮削，请稍后再选择处理方式"
+        if not _preacquired and not self._acquire_sync():
+            queued = self._queue_action("choose", key=key, action=action)
+            if queued.get("queued"):
+                result.update({"success": True, "queued": True,
+                               "message": "已加入待处理队列，当前任务结束后自动按选择处理"})
+            else:
+                result["message"] = "插件配置正在重新加载，请稍后重试"
             return result
         try:
             snapshot = self.store.snapshot()
@@ -3833,7 +4036,13 @@ class ScrapeEngine:
                 return result
             result["saved"] = True
         finally:
-            self._active.release()
+            if not _preacquired:
+                self._active.release()
+        if _preacquired:
+            result["success"] = True
+            result["started"] = False
+            result["message"] = "已保存选择，将在当前队列操作完成后继续处理"
+            return result
         started = self.start_run()
         result["success"] = True
         result["started"] = bool(started.get("started"))
@@ -5112,6 +5321,13 @@ class ScrapeEngine:
             source_video=plan.first_source, tool_runner=self.tool_runner,
             cover_override=cover_override, backdrop_override=backdrop_override,
             alias_out=artwork_aliases)
+        if poster is None and not cover_override:
+            # Only the no-primary-artwork branch: use a preview still when
+            # available, with face-guarded cropping and whole-image fallback.
+            poster = artwork.place_preview_poster(
+                self.requester, plan.lib_dir, stems, root, profile,
+                previews=meta.get("previews") or [], code=code,
+                alias_out=artwork_aliases)
         if poster is None:
             extracted = artwork.extract_frame_poster(
                 plan.first_source, plan.lib_dir, stems, root, profile,
