@@ -397,7 +397,7 @@ const _hoisted_72 = {
 };
 const _hoisted_73 = { key: 1 };
 
-const {computed,nextTick,onMounted,reactive,ref} = await importShared('vue');
+const {computed,inject,nextTick,onMounted,reactive,ref} = await importShared('vue');
 // Vuetify 控件由宿主全局注册（MoviePilot-Frontend createVuetify components），
 // 模板直接使用 <v-*> 标签，不再在插件内打包第二份 Vuetify（开发指南 8.2/8.3）。
 
@@ -417,6 +417,9 @@ const _sfc_main = {
 
 const props = __props;
 const emit = __emit;
+// 官方 Page/Config 宿主会注入主应用统一 Toast；不要在本插件另建 VSnackbar。
+// 旧宿主未提供该注入时保持配置窗打开，让下方已有的页内成功提示可见。
+const hostToast = inject('moviepilot:toast', null);
 
 const base = computed(() => `plugin/${props.pluginId || 'RaccoonAdult'}`);
 const version = ref('0.3.0');
@@ -934,11 +937,15 @@ async function save() {
     }
     const ok = await load(true);
     if (ok && loadedSnapshot.value === wantedSignature) {
-      notice.value = model.enabled
+      const savedNotice = model.enabled
         ? `设置已保存，当前启用 ${sourceLabels.value.join(' → ')}；插件将每 ${intervalText.value}巡检一次。`
         : '设置已保存。插件当前处于停用状态，启用后才会开始巡检。';
+      notice.value = savedNotice;
       emit('saved', model);
-      emit('close');
+      if (hostToast && typeof hostToast.success === 'function') {
+        hostToast.success('插件 浣熊成人刮削增强版 配置已保存');
+        emit('close');
+      }
     } else {
       if (ok) {
         // 宿主接受请求但回读内容不一致：恢复刚才的草稿并保留 dirty，
@@ -2672,6 +2679,6 @@ return (_ctx, _cache) => {
 }
 
 };
-const SettingsPanel = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-a9588043"]]);
+const SettingsPanel = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-7b45db83"]]);
 
 export { SettingsPanel as S };

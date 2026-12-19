@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import { computed, inject, nextTick, onMounted, reactive, ref } from 'vue'
 import {
   DEFAULT_FEATURES as featureDefaults,
   FEATURE_SWITCH_KEYS as featureSwitchKeys,
@@ -20,6 +20,9 @@ const props = defineProps({
   initialTab: { type: String, default: 'connect' },
 })
 const emit = defineEmits(['save', 'close', 'saved', 'open-dashboard', 'layout'])
+// 官方 Page/Config 宿主会注入主应用统一 Toast；不要在本插件另建 VSnackbar。
+// 旧宿主未提供该注入时保持配置窗打开，让下方已有的页内成功提示可见。
+const hostToast = inject('moviepilot:toast', null)
 
 const base = computed(() => `plugin/${props.pluginId || 'RaccoonAdult'}`)
 const version = ref('0.3.0')
@@ -537,11 +540,15 @@ async function save() {
     }
     const ok = await load(true)
     if (ok && loadedSnapshot.value === wantedSignature) {
-      notice.value = model.enabled
+      const savedNotice = model.enabled
         ? `设置已保存，当前启用 ${sourceLabels.value.join(' → ')}；插件将每 ${intervalText.value}巡检一次。`
         : '设置已保存。插件当前处于停用状态，启用后才会开始巡检。'
+      notice.value = savedNotice
       emit('saved', model)
-      emit('close')
+      if (hostToast && typeof hostToast.success === 'function') {
+        hostToast.success('插件 浣熊成人刮削增强版 配置已保存')
+        emit('close')
+      }
     } else {
       if (ok) {
         // 宿主接受请求但回读内容不一致：恢复刚才的草稿并保留 dirty，

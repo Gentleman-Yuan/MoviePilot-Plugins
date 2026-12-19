@@ -371,7 +371,7 @@ class PluginIdentityTest(unittest.TestCase):
         repo_readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
         self.assertEqual(plugin.plugin_name, "浣熊成人刮削增强版")
-        self.assertEqual(plugin.plugin_version, "0.3.25")
+        self.assertEqual(plugin.plugin_version, "0.3.26")
         self.assertEqual(registry["name"], plugin.plugin_name)
         self.assertEqual(registry["version"], plugin.plugin_version)
         self.assertEqual(package["version"], plugin.plugin_version)
@@ -384,6 +384,34 @@ class PluginIdentityTest(unittest.TestCase):
                       repo_readme)
         # 只改展示名称与版本，不改变插件身份或已有配置的命名空间。
         self.assertEqual(plugin.plugin_config_prefix, "raccoonadult_")
+
+
+class PluginSavedToastTest(unittest.TestCase):
+    def test_host_toast_is_called_only_after_confirmed_save(self):
+        panel = (PLUGIN_DIR / "src" / "components" / "SettingsPanel.vue").read_text(
+            encoding="utf-8")
+
+        self.assertIn("inject('moviepilot:toast', null)", panel)
+        self.assertNotIn("<v-snackbar", panel)
+        try:
+            branch = panel.split(
+                "if (ok && loadedSnapshot.value === wantedSignature) {", 1
+            )[1].split("} else {", 1)[0]
+        except IndexError:
+            self.fail("未能定位保存回读确认成功的分支")
+        toast_call = "hostToast.success('插件 浣熊成人刮削增强版 配置已保存')"
+        self.assertEqual(panel.count(toast_call), 1)
+        self.assertIn(toast_call, branch)
+        self.assertIn(
+            "if (hostToast && typeof hostToast.success === 'function')", branch)
+        self.assertLess(
+            branch.index("notice.value = savedNotice"),
+            branch.index(toast_call),
+        )
+        self.assertLess(branch.index(toast_call), branch.index("emit('close')"))
+        # 没有宿主 Toast 时不能立即关闭，否则唯一的页内成功反馈会消失。
+        # 因此整个成功分支中有且仅有一个条件内的 close 调用。
+        self.assertEqual(branch.count("emit('close')"), 1)
 
 
 if __name__ == "__main__":
