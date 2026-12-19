@@ -413,7 +413,7 @@ const codeError = ref('');
 const searchError = ref('');
 const activeMatchError = computed(() => matchTab.value === 'search' ? searchError.value : codeError.value);
 const matchSubmitting = ref(false);
-// 后端 status 不区分自动巡检与手动匹配；本页提交成功的手动任务只能靠本地
+// 后端 status 不区分文件变化唤醒与手动匹配；本页提交成功的手动任务只能靠本地
 // 状态识别，直到某次在提交之后发起的 status 读取确认 running=false。
 const manualPending = ref(false);
 let searchSeq = 0;
@@ -498,8 +498,8 @@ const manualActive = computed(() => {
 const manualStopUnsupported = computed(() => manualActive.value && !hasTaskKind.value);
 const runButtonLabel = computed(() => {
   if (manualStopUnsupported.value || (manualActive.value && !running.value)) return '手动匹配中'
-  if (running.value) return manualRunning.value ? '停止手动匹配' : '停止巡检'
-  return '立即巡检'
+  if (running.value) return manualRunning.value ? '停止手动匹配' : '停止当前扫描'
+  return '立即扫描'
 });
 const runButtonIcon = computed(() => {
   if (manualStopUnsupported.value || (manualActive.value && !running.value)) return 'mdi-timer-sand'
@@ -519,8 +519,8 @@ const runButtonDisabled = computed(() => {
 const runButtonTitle = computed(() => {
   if (manualStopUnsupported.value) return '手动匹配进行中，当前后端暂不支持停止；请等待任务完成'
   if (manualActive.value && !running.value) return '正在启动手动匹配'
-  if (running.value) return manualRunning.value ? '停止手动匹配' : '停止当前巡检'
-  return '立即巡检一次'
+  if (running.value) return manualRunning.value ? '停止手动匹配' : '停止当前扫描'
+  return '立即扫描'
 });
 const problems = computed(() => Array.isArray(status.value?.problems) ? status.value.problems : []);
 const retryableCount = computed(() => Number(counts.value.failed || 0) + Number(counts.value.unsupported || 0));
@@ -606,8 +606,8 @@ function folderStats(group) {
 }
 const lastRunText = computed(() => {
   const run = status.value?.last_run || {};
-  if (!run.finished_at) return '尚无巡检记录'
-  return `上次巡检 ${formatTime(run.finished_at)}：扫描 ${run.scanned || 0} 条，处理 ${run.processed || 0} 条，`
+  if (!run.finished_at) return '尚无扫描记录'
+  return `上次扫描 ${formatTime(run.finished_at)}：扫描 ${run.scanned || 0} 条，处理 ${run.processed || 0} 条，`
     + `成功 ${run.done || 0}，失败 ${run.failed || 0}`
 });
 
@@ -792,11 +792,11 @@ async function runNow() {
   action.value = 'run';
   try {
     const res = await post('/run', { limit: status.value?.run_limit });
-    if (res?.started) notify(res.message || '已开始巡检');
-    else notify(res?.message || '无法开始巡检', 'error');
+    if (res?.started || res?.queued) notify(res.message || '已开始扫描', res?.queued ? 'info' : 'success');
+    else notify(res?.message || '无法开始扫描', 'error');
     await load(true);
   } catch (e) {
-    notify('开始巡检失败：' + errorText(e), 'error');
+    notify('开始扫描失败：' + errorText(e), 'error');
   } finally {
     action.value = '';
   }
@@ -834,10 +834,12 @@ async function retryRows(keys) {
     const changed = Number(res?.changed || 0);
     if (res?.success === false) {
       notify(res?.message || '重试提交失败', 'error');
+    } else if (res?.queued) {
+      notify(res?.message || '已加入待处理队列，当前任务结束后自动重试', 'info');
     } else if (!changed) {
       notify(res?.message || '没有需要重试的失败或无法识别条目', 'info');
     } else if (!res?.started) {
-      notify(`已重置 ${changed} 条记录，但未能启动巡检：${res?.message || '未知原因'}`, 'warning');
+      notify(`已重置 ${changed} 条记录，但未能启动扫描：${res?.message || '未知原因'}`, 'warning');
     } else {
       notify(res?.message || `已重置 ${changed} 条记录，正在重试`);
     }
@@ -850,7 +852,7 @@ async function retryRows(keys) {
 }
 async function submitChoice(item, option) {
   const value = String(option?.value || '');
-  if (!item?.key || !value || choiceBusy.value || running.value || action.value || retrying.value || deleteSubmitting.value) return
+  if (!item?.key || !value || choiceBusy.value || action.value || retrying.value || deleteSubmitting.value) return
   choiceBusy.value = item.key + ':' + value;
   try {
     const res = unwrapDashboardResponse(await post('/choice', { key: item.key, action: value }));
@@ -1195,16 +1197,29 @@ return (_ctx, _cache) => {
             ]),
             _: 1
           }, 8, ["title"]),
+          (Number(status.value?.queued_actions || 0))
+            ? (_openBlock$1(), _createBlock$1(_component_v_chip, {
+                key: 0,
+                size: "small",
+                variant: "tonal",
+                color: "info"
+              }, {
+                default: _withCtx(() => [
+                  _createTextVNode(" 待处理 " + _toDisplayString(Number(status.value.queued_actions)) + " 项 ", 1)
+                ]),
+                _: 1
+              }))
+            : _createCommentVNode("", true),
           (retryableCount.value)
             ? (_openBlock$1(), _createBlock$1(_component_v_btn, {
-                key: 0,
+                key: 1,
                 size: "small",
                 rounded: "pill",
                 variant: "tonal",
                 color: "warning",
                 "prepend-icon": "mdi-refresh",
                 loading: Boolean(retrying.value),
-                disabled: running.value || Boolean(action.value) || Boolean(retrying.value) || deleteSubmitting.value,
+                disabled: Boolean(action.value) || Boolean(retrying.value) || deleteSubmitting.value,
                 title: "重置失败与无法识别条目的退避，并立即开始重试",
                 onClick: _cache[0] || (_cache[0] = $event => (retryRows()))
               }, {
@@ -1234,10 +1249,10 @@ return (_ctx, _cache) => {
           }, 8, ["color", "prepend-icon", "loading", "disabled", "title", "aria-label"]),
           (status.value)
             ? (_openBlock$1(), _createElementBlock("span", {
-                key: 1,
+                key: 2,
                 class: "ra-run-note",
                 title: lastRunText.value
-              }, "自动巡检 · 每 " + _toDisplayString(intervalText.value) + "一次 · 每轮最多 " + _toDisplayString(status.value.run_limit || 5) + " 条", 9, _hoisted_4))
+              }, "文件变化唤醒 · 每 " + _toDisplayString(intervalText.value) + "检查目录（无变化不刮削）· 每轮最多 " + _toDisplayString(status.value.run_limit || 5) + " 条", 9, _hoisted_4))
             : _createCommentVNode("", true)
         ])
       ]),
@@ -1554,7 +1569,7 @@ return (_ctx, _cache) => {
           density: "compact"
         }, {
           default: _withCtx(() => [...(_cache[35] || (_cache[35] = [
-            _createTextVNode(" 插件尚未启用。请到卡片右上角「更多 → 设置」中启用并保存，自动巡检才会开始。 ", -1)
+            _createTextVNode(" 插件尚未启用。请到卡片右上角「更多 → 设置」中启用并保存，有新视频时才会开始刮削。 ", -1)
           ]))]),
           _: 1
         }))
@@ -1681,7 +1696,7 @@ return (_ctx, _cache) => {
               icon: "mdi-movie-open-outline"
             }),
             _createElementVNode("div", _hoisted_18, _toDisplayString(items.value.length ? '没有符合筛选条件的记录' : '还没有刮削记录'), 1),
-            _createElementVNode("div", _hoisted_19, _toDisplayString(items.value.length ? '换一个状态或关键词试试。' : '自动巡检开始后，扫描过的种子、成功与失败结果都会显示在这里。'), 1),
+            _createElementVNode("div", _hoisted_19, _toDisplayString(items.value.length ? '换一个状态或关键词试试。' : '开始刮削后，扫描过的种子、成功与失败结果都会显示在这里。'), 1),
             (items.value.length)
               ? (_openBlock$1(), _createBlock$1(_component_v_btn, {
                   key: 0,
@@ -1917,7 +1932,7 @@ return (_ctx, _cache) => {
                                           variant: "tonal",
                                           color: option.value === 'use_source' ? 'warning' : 'primary',
                                           loading: choiceBusy.value === row.item.key + ':' + option.value,
-                                          disabled: Boolean(choiceBusy.value) || running.value || Boolean(action.value) || Boolean(retrying.value) || deleteSubmitting.value,
+                                          disabled: Boolean(choiceBusy.value) || Boolean(action.value) || Boolean(retrying.value) || deleteSubmitting.value,
                                           title: option.description,
                                           onClick: $event => (submitChoice(row.item, option))
                                         }, {
@@ -1982,7 +1997,7 @@ return (_ctx, _cache) => {
                                               (['failed', 'unsupported'].includes(row.item.status))
                                                 ? (_openBlock$1(), _createBlock$1(_component_v_list_item, {
                                                     key: 0,
-                                                    disabled: Boolean(action.value) || Boolean(retrying.value) || deleteSubmitting.value || running.value,
+                                                    disabled: Boolean(action.value) || Boolean(retrying.value) || deleteSubmitting.value,
                                                     onClick: $event => (retryRows([row.item.key]))
                                                   }, {
                                                     prepend: _withCtx(() => [
@@ -2000,7 +2015,7 @@ return (_ctx, _cache) => {
                                                   }, 8, ["disabled", "onClick"]))
                                                 : _createCommentVNode("", true),
                                               _createVNode(_component_v_list_item, {
-                                                disabled: Boolean(action.value) || Boolean(retrying.value) || deleteSubmitting.value || running.value,
+                                                disabled: Boolean(action.value) || Boolean(retrying.value) || deleteSubmitting.value,
                                                 onClick: $event => (openMatch(row.item, 'code'))
                                               }, {
                                                 prepend: _withCtx(() => [
@@ -2018,7 +2033,7 @@ return (_ctx, _cache) => {
                                               }, 8, ["disabled", "onClick"]),
                                               _createVNode(_component_v_list_item, {
                                                 "base-color": "error",
-                                                disabled: Boolean(action.value) || Boolean(retrying.value) || deleteSubmitting.value || running.value,
+                                                disabled: Boolean(action.value) || Boolean(retrying.value) || deleteSubmitting.value,
                                                 onClick: $event => (askDelete(row.item))
                                               }, {
                                                 prepend: _withCtx(() => [
@@ -2026,9 +2041,9 @@ return (_ctx, _cache) => {
                                                 ]),
                                                 default: _withCtx(() => [
                                                   _createVNode(_component_v_list_item_title, null, {
-                                                    default: _withCtx(() => [
-                                                      _createTextVNode(_toDisplayString(running.value ? '正在巡检，完成后再删除' : '删除'), 1)
-                                                    ]),
+                                                    default: _withCtx(() => [...(_cache[52] || (_cache[52] = [
+                                                      _createTextVNode("删除", -1)
+                                                    ]))]),
                                                     _: 1
                                                   })
                                                 ]),
@@ -2084,7 +2099,7 @@ return (_ctx, _cache) => {
                     icon: "mdi-folder-multiple-outline",
                     size: "16"
                   }),
-                  _cache[52] || (_cache[52] = _createTextVNode(" 按下载目录归组 · 点击文件夹展开或收起 ", -1))
+                  _cache[53] || (_cache[53] = _createTextVNode(" 按下载目录归组 · 点击文件夹展开或收起 ", -1))
                 ]),
                 _createVNode(_component_v_btn, {
                   class: "ra-folder-batch-btn",
@@ -2096,7 +2111,7 @@ return (_ctx, _cache) => {
                   disabled: !expandedFolderCount.value,
                   onClick: collapseAllFolders
                 }, {
-                  default: _withCtx(() => [...(_cache[53] || (_cache[53] = [
+                  default: _withCtx(() => [...(_cache[54] || (_cache[54] = [
                     _createTextVNode("收起全部", -1)
                   ]))]),
                   _: 1
@@ -2111,7 +2126,7 @@ return (_ctx, _cache) => {
                   disabled: allFoldersExpanded.value,
                   onClick: expandAllFolders
                 }, {
-                  default: _withCtx(() => [...(_cache[54] || (_cache[54] = [
+                  default: _withCtx(() => [...(_cache[55] || (_cache[55] = [
                     _createTextVNode("展开全部", -1)
                   ]))]),
                   _: 1
@@ -2178,7 +2193,7 @@ return (_ctx, _cache) => {
                   ]),
                   default: _withCtx(() => [
                     _createVNode(_component_v_card_title, { class: "text-subtitle-1 font-weight-bold" }, {
-                      default: _withCtx(() => [...(_cache[55] || (_cache[55] = [
+                      default: _withCtx(() => [...(_cache[56] || (_cache[56] = [
                         _createTextVNode("重新匹配刮削结果", -1)
                       ]))]),
                       _: 1
@@ -2206,7 +2221,7 @@ return (_ctx, _cache) => {
                       value: "code",
                       "prepend-icon": "mdi-barcode"
                     }, {
-                      default: _withCtx(() => [...(_cache[56] || (_cache[56] = [
+                      default: _withCtx(() => [...(_cache[57] || (_cache[57] = [
                         _createTextVNode("按番号重新匹配", -1)
                       ]))]),
                       _: 1
@@ -2215,7 +2230,7 @@ return (_ctx, _cache) => {
                       value: "search",
                       "prepend-icon": "mdi-movie-search"
                     }, {
-                      default: _withCtx(() => [...(_cache[57] || (_cache[57] = [
+                      default: _withCtx(() => [...(_cache[58] || (_cache[58] = [
                         _createTextVNode("搜索候选影片", -1)
                       ]))]),
                       _: 1
@@ -2289,13 +2304,13 @@ return (_ctx, _cache) => {
                                 "prepend-icon": "mdi-magnify",
                                 onClick: runSearch
                               }, {
-                                default: _withCtx(() => [...(_cache[58] || (_cache[58] = [
+                                default: _withCtx(() => [...(_cache[59] || (_cache[59] = [
                                   _createTextVNode("搜索", -1)
                                 ]))]),
                                 _: 1
                               }, 8, ["loading"])
                             ]),
-                            _cache[64] || (_cache[64] = _createElementVNode("div", { class: "text-caption text-medium-emphasis mt-2 mb-3" }, "先搜索 MetaTube 候选，再选择一条作为这个种子的刮削结果。", -1)),
+                            _cache[65] || (_cache[65] = _createElementVNode("div", { class: "text-caption text-medium-emphasis mt-2 mb-3" }, "先搜索 MetaTube 候选，再选择一条作为这个种子的刮削结果。", -1)),
                             (searching.value)
                               ? (_openBlock$1(), _createElementBlock("div", _hoisted_64, [
                                   _createVNode(_component_v_progress_circular, {
@@ -2303,7 +2318,7 @@ return (_ctx, _cache) => {
                                     color: "primary",
                                     size: "32"
                                   }),
-                                  _cache[59] || (_cache[59] = _createElementVNode("div", { class: "text-caption mt-2" }, "正在搜索 MetaTube…", -1))
+                                  _cache[60] || (_cache[60] = _createElementVNode("div", { class: "text-caption mt-2" }, "正在搜索 MetaTube…", -1))
                                 ]))
                               : (candidates.value.length)
                                 ? (_openBlock$1(), _createElementBlock("div", _hoisted_65, [
@@ -2339,7 +2354,7 @@ return (_ctx, _cache) => {
                                               loading: matchSubmitting.value,
                                               onClick: $event => (chooseCandidate(c))
                                             }, {
-                                              default: _withCtx(() => [...(_cache[60] || (_cache[60] = [
+                                              default: _withCtx(() => [...(_cache[61] || (_cache[61] = [
                                                 _createTextVNode("用此结果", -1)
                                               ]))]),
                                               _: 1
@@ -2374,7 +2389,7 @@ return (_ctx, _cache) => {
                                                   size: "16",
                                                   width: "2"
                                                 }),
-                                                _cache[61] || (_cache[61] = _createTextVNode(" 正在读取并翻译标题、简介、演员和标签… ", -1))
+                                                _cache[62] || (_cache[62] = _createTextVNode(" 正在读取并翻译标题、简介、演员和标签… ", -1))
                                               ]))
                                             : (c._detailState === 'ready')
                                               ? (_openBlock$1(), _createElementBlock(_Fragment, { key: 1 }, [
@@ -2383,7 +2398,7 @@ return (_ctx, _cache) => {
                                                     : (_openBlock$1(), _createElementBlock("p", _hoisted_81, "该来源未提供简介")),
                                                   (candidateActors(c).length)
                                                     ? (_openBlock$1(), _createElementBlock("p", _hoisted_82, [
-                                                        _cache[62] || (_cache[62] = _createElementVNode("b", null, "演员：", -1)),
+                                                        _cache[63] || (_cache[63] = _createElementVNode("b", null, "演员：", -1)),
                                                         _createTextVNode(_toDisplayString(candidateActors(c).join('、')), 1)
                                                       ]))
                                                     : (_openBlock$1(), _createElementBlock("p", _hoisted_83, "该来源未提供演员")),
@@ -2410,7 +2425,7 @@ return (_ctx, _cache) => {
                                                       color: "primary",
                                                       onClick: $event => (loadCandidateDetail(c, _unref(searchSeq)))
                                                     }, {
-                                                      default: _withCtx(() => [...(_cache[63] || (_cache[63] = [
+                                                      default: _withCtx(() => [...(_cache[64] || (_cache[64] = [
                                                         _createTextVNode("重试", -1)
                                                       ]))]),
                                                       _: 1
@@ -2442,14 +2457,14 @@ return (_ctx, _cache) => {
                 }),
                 _createVNode(_component_v_card_actions, { class: "pa-4 pt-0" }, {
                   default: _withCtx(() => [
-                    _cache[67] || (_cache[67] = _createElementVNode("span", { class: "text-caption text-medium-emphasis" }, "成功后只更新该条目的媒体库结果", -1)),
+                    _cache[68] || (_cache[68] = _createElementVNode("span", { class: "text-caption text-medium-emphasis" }, "成功后只更新该条目的媒体库结果", -1)),
                     _createVNode(_component_v_spacer),
                     _createVNode(_component_v_btn, {
                       variant: "text",
                       disabled: matchSubmitting.value,
                       onClick: _cache[16] || (_cache[16] = $event => (matchOpen.value = false))
                     }, {
-                      default: _withCtx(() => [...(_cache[65] || (_cache[65] = [
+                      default: _withCtx(() => [...(_cache[66] || (_cache[66] = [
                         _createTextVNode("取消", -1)
                       ]))]),
                       _: 1
@@ -2462,7 +2477,7 @@ return (_ctx, _cache) => {
                           loading: matchSubmitting.value,
                           onClick: submitCode
                         }, {
-                          default: _withCtx(() => [...(_cache[66] || (_cache[66] = [
+                          default: _withCtx(() => [...(_cache[67] || (_cache[67] = [
                             _createTextVNode("开始重新匹配", -1)
                           ]))]),
                           _: 1
@@ -2511,7 +2526,7 @@ return (_ctx, _cache) => {
                   ]),
                   default: _withCtx(() => [
                     _createVNode(_component_v_card_title, { class: "text-subtitle-1 font-weight-bold" }, {
-                      default: _withCtx(() => [...(_cache[68] || (_cache[68] = [
+                      default: _withCtx(() => [...(_cache[69] || (_cache[69] = [
                         _createTextVNode("删除刮削记录", -1)
                       ]))]),
                       _: 1
@@ -2534,7 +2549,7 @@ return (_ctx, _cache) => {
                       density: "compact",
                       class: "mb-4"
                     }, {
-                      default: _withCtx(() => [...(_cache[69] || (_cache[69] = [
+                      default: _withCtx(() => [...(_cache[70] || (_cache[70] = [
                         _createTextVNode(" 请选择是否同时删除下载源和媒体库文件。不勾选“删除媒体库文件”时，独占的作品目录会从媒体库移入恢复区，不会被销毁；仍被其他记录引用的目录会保留。 ", -1)
                       ]))]),
                       _: 1
@@ -2548,7 +2563,7 @@ return (_ctx, _cache) => {
                         disabled: deleteSubmitting.value,
                         color: "error"
                       }, {
-                        label: _withCtx(() => [...(_cache[70] || (_cache[70] = [
+                        label: _withCtx(() => [...(_cache[71] || (_cache[71] = [
                           _createElementVNode("span", { class: "font-weight-medium" }, "同时删除源文件", -1),
                           _createElementVNode("span", { class: "text-caption text-medium-emphasis ms-1" }, "（下载目录中的该条目）", -1)
                         ]))]),
@@ -2569,7 +2584,7 @@ return (_ctx, _cache) => {
                         color: "error"
                       }, {
                         label: _withCtx(() => [
-                          _cache[71] || (_cache[71] = _createElementVNode("span", { class: "font-weight-medium" }, "同时删除媒体库文件", -1)),
+                          _cache[72] || (_cache[72] = _createElementVNode("span", { class: "font-weight-medium" }, "同时删除媒体库文件", -1)),
                           _createElementVNode("span", _hoisted_92, _toDisplayString(deleteTarget.value.lib_dir ? '（整个作品目录，含视频、NFO、海报）' : '（该记录暂无媒体库目录）'), 1)
                         ]),
                         _: 1
@@ -2582,7 +2597,7 @@ return (_ctx, _cache) => {
                           }, _toDisplayString(deleteTarget.value.lib_dir), 9, _hoisted_93))
                         : _createCommentVNode("", true)
                     ]),
-                    _cache[72] || (_cache[72] = _createElementVNode("div", { class: "text-caption text-medium-emphasis mt-3" }, [
+                    _cache[73] || (_cache[73] = _createElementVNode("div", { class: "text-caption text-medium-emphasis mt-3" }, [
                       _createTextVNode(" 不勾选任何文件时，下载源不动；独占的媒体库目录会移入同级的隐藏目录 "),
                       _createElementVNode("code", null, ".raccoonadult-recovery"),
                       _createTextVNode("，不再出现在 Emby/飞牛媒体库中。恢复区文件目前需要从磁盘手动取回。 ")
@@ -2592,14 +2607,14 @@ return (_ctx, _cache) => {
                 }),
                 _createVNode(_component_v_card_actions, { class: "pa-4 pt-0" }, {
                   default: _withCtx(() => [
-                    _cache[74] || (_cache[74] = _createElementVNode("span", { class: "text-caption text-medium-emphasis" }, "源文件与媒体库是硬链接，删除一侧不会影响另一侧。", -1)),
+                    _cache[75] || (_cache[75] = _createElementVNode("span", { class: "text-caption text-medium-emphasis" }, "源文件与媒体库是硬链接，删除一侧不会影响另一侧。", -1)),
                     _createVNode(_component_v_spacer),
                     _createVNode(_component_v_btn, {
                       variant: "text",
                       disabled: deleteSubmitting.value,
                       onClick: _cache[20] || (_cache[20] = $event => (deleteOpen.value = false))
                     }, {
-                      default: _withCtx(() => [...(_cache[73] || (_cache[73] = [
+                      default: _withCtx(() => [...(_cache[74] || (_cache[74] = [
                         _createTextVNode("取消", -1)
                       ]))]),
                       _: 1
@@ -2639,7 +2654,7 @@ return (_ctx, _cache) => {
             }, {
               default: _withCtx(() => [
                 _createVNode(_component_v_card_title, { class: "text-subtitle-1 font-weight-bold" }, {
-                  default: _withCtx(() => [...(_cache[75] || (_cache[75] = [
+                  default: _withCtx(() => [...(_cache[76] || (_cache[76] = [
                     _createTextVNode("把未登记残留目录移入恢复区？", -1)
                   ]))]),
                   _: 1
@@ -2647,7 +2662,7 @@ return (_ctx, _cache) => {
                 _createVNode(_component_v_card_text, null, {
                   default: _withCtx(() => [
                     _createElementVNode("p", _hoisted_94, _toDisplayString(orphanConfirm.value.binding_name) + " / " + _toDisplayString(orphanConfirm.value.name) + "（" + _toDisplayString(orphanConfirm.value.file_count) + " 个文件）会从媒体库移出，不再出现在 Emby/飞牛中。", 1),
-                    _cache[76] || (_cache[76] = _createElementVNode("p", { class: "text-medium-emphasis mb-0" }, [
+                    _cache[77] || (_cache[77] = _createElementVNode("p", { class: "text-medium-emphasis mb-0" }, [
                       _createTextVNode("文件不会被删除，可在媒体库根目录同级的 "),
                       _createElementVNode("code", null, ".raccoonadult-recovery"),
                       _createTextVNode(" 中取回。本操作不会改动下载源或其他记录。")
@@ -2663,7 +2678,7 @@ return (_ctx, _cache) => {
                       disabled: Boolean(orphanBusy.value),
                       onClick: _cache[22] || (_cache[22] = $event => (orphanConfirm.value = null))
                     }, {
-                      default: _withCtx(() => [...(_cache[77] || (_cache[77] = [
+                      default: _withCtx(() => [...(_cache[78] || (_cache[78] = [
                         _createTextVNode("取消", -1)
                       ]))]),
                       _: 1
@@ -2675,7 +2690,7 @@ return (_ctx, _cache) => {
                       loading: orphanBusy.value === 'quarantine:' + orphanConfirm.value.code,
                       onClick: _cache[23] || (_cache[23] = $event => (repairOrphan(orphanConfirm.value)))
                     }, {
-                      default: _withCtx(() => [...(_cache[78] || (_cache[78] = [
+                      default: _withCtx(() => [...(_cache[79] || (_cache[79] = [
                         _createTextVNode("移入恢复区", -1)
                       ]))]),
                       _: 1
@@ -2704,7 +2719,7 @@ return (_ctx, _cache) => {
             }, {
               default: _withCtx(() => [
                 _createVNode(_component_v_card_title, { class: "text-subtitle-1 font-weight-bold" }, {
-                  default: _withCtx(() => [...(_cache[79] || (_cache[79] = [
+                  default: _withCtx(() => [...(_cache[80] || (_cache[80] = [
                     _createTextVNode("永久删除这个未登记残留目录？", -1)
                   ]))]),
                   _: 1
@@ -2716,7 +2731,7 @@ return (_ctx, _cache) => {
                       class: "text-caption text-medium-emphasis mb-2 ra-orphan-path",
                       title: orphanDeleteConfirm.value.lib_dir
                     }, _toDisplayString(orphanDeleteConfirm.value.lib_dir), 9, _hoisted_96),
-                    _cache[80] || (_cache[80] = _createElementVNode("p", { class: "text-error mb-2" }, "此操作不可恢复，不会移入恢复区。只删除该媒体库残留目录，不改动下载源、Transmission 任务、其他媒体库目录或刮削记录。", -1))
+                    _cache[81] || (_cache[81] = _createElementVNode("p", { class: "text-error mb-2" }, "此操作不可恢复，不会移入恢复区。只删除该媒体库残留目录，不改动下载源、Transmission 任务、其他媒体库目录或刮削记录。", -1))
                   ]),
                   _: 1
                 }),
@@ -2728,7 +2743,7 @@ return (_ctx, _cache) => {
                       disabled: Boolean(orphanBusy.value),
                       onClick: _cache[25] || (_cache[25] = $event => (orphanDeleteConfirm.value = null))
                     }, {
-                      default: _withCtx(() => [...(_cache[81] || (_cache[81] = [
+                      default: _withCtx(() => [...(_cache[82] || (_cache[82] = [
                         _createTextVNode("取消", -1)
                       ]))]),
                       _: 1
@@ -2741,7 +2756,7 @@ return (_ctx, _cache) => {
                       disabled: Boolean(orphanBusy.value),
                       onClick: _cache[26] || (_cache[26] = $event => (deleteOrphan(orphanDeleteConfirm.value)))
                     }, {
-                      default: _withCtx(() => [...(_cache[82] || (_cache[82] = [
+                      default: _withCtx(() => [...(_cache[83] || (_cache[83] = [
                         _createTextVNode("确认永久删除", -1)
                       ]))]),
                       _: 1
@@ -2773,7 +2788,7 @@ return (_ctx, _cache) => {
 }
 
 };
-const ScrapeDashboard = /*#__PURE__*/_export_sfc(_sfc_main$1, [['__scopeId',"data-v-1c5be916"]]);
+const ScrapeDashboard = /*#__PURE__*/_export_sfc(_sfc_main$1, [['__scopeId',"data-v-85939d09"]]);
 
 const {openBlock:_openBlock,createBlock:_createBlock} = await importShared('vue');
 

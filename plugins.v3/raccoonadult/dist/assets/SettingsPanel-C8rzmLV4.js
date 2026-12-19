@@ -597,7 +597,7 @@ const tpdbSummary = computed(() => String(form.tpdb_token || '').trim()
   ? '访问令牌已填写' : '尚未填写访问令牌');
 const summary = computed(() => {
   const sources = sourceLabels.value.length ? `刮削源 ${sourceLabels.value.join(' → ')}` : '未启用刮削源';
-  return `${sources} · 已启用 ${enabledBindings.value}/${form.bindings.length} 条绑定 · 每 ${intervalText.value}巡检一次`
+  return `${sources} · 已启用 ${enabledBindings.value}/${form.bindings.length} 条绑定 · 每 ${intervalText.value}检查文件变化（无变化不刮削）`
 });
 
 const translationModeItems = [
@@ -815,7 +815,7 @@ function collectProblems(requireReady) {
     problems.push('已启用 ThePornDB，请填写访问令牌。');
   }
   if (!Number.isInteger(model.scan_interval) || model.scan_interval < 3 || model.scan_interval > 3600) {
-    problems.push('自动巡检间隔须为 3–3600 秒的整数。');
+    problems.push('文件变化检查间隔须为 3–3600 秒的整数。');
   }
   if (!Number.isInteger(model.run_limit) || model.run_limit < 1 || model.run_limit > 50) {
     problems.push('每轮最多处理须为 1–50 条的整数。');
@@ -938,8 +938,8 @@ async function save() {
     const ok = await load(true);
     if (ok && loadedSnapshot.value === wantedSignature) {
       const savedNotice = model.enabled
-        ? `设置已保存，当前启用 ${sourceLabels.value.join(' → ')}；插件将每 ${intervalText.value}巡检一次。`
-        : '设置已保存。插件当前处于停用状态，启用后才会开始巡检。';
+        ? `设置已保存，当前启用 ${sourceLabels.value.join(' → ')}；插件将每 ${intervalText.value}检查文件变化，有新视频才唤醒刮削。`
+        : '设置已保存。插件当前处于停用状态，启用后会按文件变化唤醒刮削。';
       notice.value = savedNotice;
       emit('saved', model);
       if (hostToast && typeof hostToast.success === 'function') {
@@ -986,7 +986,7 @@ async function runCheck() {
     if (data.healthy && !backendProblems.length) {
       checkResult.value = {
         state: 'ok', title: '配置检测通过',
-        lines: [`已保存的配置可以巡检 · v${data.version || version.value} · 每 ${intervalText.value}巡检一次`],
+        lines: [`已保存的配置可以运行 · v${data.version || version.value} · 每 ${intervalText.value}检查文件变化（无变化不刮削）`],
       };
     } else {
       checkResult.value = {
@@ -1565,7 +1565,7 @@ return (_ctx, _cache) => {
             min: "3",
             max: "3600",
             step: "1",
-            label: "巡检间隔（秒）",
+            label: "文件变化检查间隔（秒）",
             variant: "outlined",
             color: "primary",
             "hide-details": ""
@@ -2679,6 +2679,6 @@ return (_ctx, _cache) => {
 }
 
 };
-const SettingsPanel = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-7b45db83"]]);
+const SettingsPanel = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-86daf409"]]);
 
 export { SettingsPanel as S };

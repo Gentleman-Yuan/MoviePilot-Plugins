@@ -67,7 +67,7 @@ const codeError = ref('')
 const searchError = ref('')
 const activeMatchError = computed(() => matchTab.value === 'search' ? searchError.value : codeError.value)
 const matchSubmitting = ref(false)
-// 后端 status 不区分自动巡检与手动匹配；本页提交成功的手动任务只能靠本地
+// 后端 status 不区分文件变化唤醒与手动匹配；本页提交成功的手动任务只能靠本地
 // 状态识别，直到某次在提交之后发起的 status 读取确认 running=false。
 const manualPending = ref(false)
 let searchSeq = 0
@@ -155,8 +155,8 @@ const manualActive = computed(() => {
 const manualStopUnsupported = computed(() => manualActive.value && !hasTaskKind.value)
 const runButtonLabel = computed(() => {
   if (manualStopUnsupported.value || (manualActive.value && !running.value)) return '手动匹配中'
-  if (running.value) return manualRunning.value ? '停止手动匹配' : '停止巡检'
-  return '立即巡检'
+  if (running.value) return manualRunning.value ? '停止手动匹配' : '停止当前扫描'
+  return '立即扫描'
 })
 const runButtonIcon = computed(() => {
   if (manualStopUnsupported.value || (manualActive.value && !running.value)) return 'mdi-timer-sand'
@@ -176,8 +176,8 @@ const runButtonDisabled = computed(() => {
 const runButtonTitle = computed(() => {
   if (manualStopUnsupported.value) return '手动匹配进行中，当前后端暂不支持停止；请等待任务完成'
   if (manualActive.value && !running.value) return '正在启动手动匹配'
-  if (running.value) return manualRunning.value ? '停止手动匹配' : '停止当前巡检'
-  return '立即巡检一次'
+  if (running.value) return manualRunning.value ? '停止手动匹配' : '停止当前扫描'
+  return '立即扫描'
 })
 const problems = computed(() => Array.isArray(status.value?.problems) ? status.value.problems : [])
 const retryableCount = computed(() => Number(counts.value.failed || 0) + Number(counts.value.unsupported || 0))
@@ -263,8 +263,8 @@ function folderStats(group) {
 }
 const lastRunText = computed(() => {
   const run = status.value?.last_run || {}
-  if (!run.finished_at) return '尚无巡检记录'
-  return `上次巡检 ${formatTime(run.finished_at)}：扫描 ${run.scanned || 0} 条，处理 ${run.processed || 0} 条，`
+  if (!run.finished_at) return '尚无扫描记录'
+  return `上次扫描 ${formatTime(run.finished_at)}：扫描 ${run.scanned || 0} 条，处理 ${run.processed || 0} 条，`
     + `成功 ${run.done || 0}，失败 ${run.failed || 0}`
 })
 
@@ -449,11 +449,11 @@ async function runNow() {
   action.value = 'run'
   try {
     const res = await post('/run', { limit: status.value?.run_limit })
-    if (res?.started) notify(res.message || '已开始巡检')
-    else notify(res?.message || '无法开始巡检', 'error')
+    if (res?.started || res?.queued) notify(res.message || '已开始扫描', res?.queued ? 'info' : 'success')
+    else notify(res?.message || '无法开始扫描', 'error')
     await load(true)
   } catch (e) {
-    notify('开始巡检失败：' + errorText(e), 'error')
+    notify('开始扫描失败：' + errorText(e), 'error')
   } finally {
     action.value = ''
   }
@@ -491,10 +491,12 @@ async function retryRows(keys) {
     const changed = Number(res?.changed || 0)
     if (res?.success === false) {
       notify(res?.message || '重试提交失败', 'error')
+    } else if (res?.queued) {
+      notify(res?.message || '已加入待处理队列，当前任务结束后自动重试', 'info')
     } else if (!changed) {
       notify(res?.message || '没有需要重试的失败或无法识别条目', 'info')
     } else if (!res?.started) {
-      notify(`已重置 ${changed} 条记录，但未能启动巡检：${res?.message || '未知原因'}`, 'warning')
+      notify(`已重置 ${changed} 条记录，但未能启动扫描：${res?.message || '未知原因'}`, 'warning')
     } else {
       notify(res?.message || `已重置 ${changed} 条记录，正在重试`)
     }
@@ -507,7 +509,7 @@ async function retryRows(keys) {
 }
 async function submitChoice(item, option) {
   const value = String(option?.value || '')
-  if (!item?.key || !value || choiceBusy.value || running.value || action.value || retrying.value || deleteSubmitting.value) return
+  if (!item?.key || !value || choiceBusy.value || action.value || retrying.value || deleteSubmitting.value) return
   choiceBusy.value = item.key + ':' + value
   try {
     const res = unwrap(await post('/choice', { key: item.key, action: value }))
@@ -807,6 +809,9 @@ onBeforeUnmount(() => {
           <v-chip size="small" variant="tonal" class="ra-count-chip" :title="lastRunText">
             共 {{ items.length }} 条记录<template v-if="status"> · 成功 {{ Number(counts.done || 0) }} · 失败 {{ Number(counts.failed || 0) }} · 无法识别 {{ Number(counts.unsupported || 0) }}</template>
           </v-chip>
+          <v-chip v-if="Number(status?.queued_actions || 0)" size="small" variant="tonal" color="info">
+            待处理 {{ Number(status.queued_actions) }} 项
+          </v-chip>
           <v-btn
             v-if="retryableCount"
             size="small"
@@ -815,7 +820,7 @@ onBeforeUnmount(() => {
             color="warning"
             prepend-icon="mdi-refresh"
             :loading="Boolean(retrying)"
-            :disabled="running || Boolean(action) || Boolean(retrying) || deleteSubmitting"
+            :disabled="Boolean(action) || Boolean(retrying) || deleteSubmitting"
             title="重置失败与无法识别条目的退避，并立即开始重试"
             @click="retryRows()"
           >重试失败项 {{ retryableCount }}</v-btn>
@@ -832,7 +837,7 @@ onBeforeUnmount(() => {
             :aria-label="runButtonTitle"
             @click="running ? stopNow() : runNow()"
           >{{ runButtonLabel }}</v-btn>
-          <span v-if="status" class="ra-run-note" :title="lastRunText">自动巡检 · 每 {{ intervalText }}一次 · 每轮最多 {{ status.run_limit || 5 }} 条</span>
+          <span v-if="status" class="ra-run-note" :title="lastRunText">文件变化唤醒 · 每 {{ intervalText }}检查目录（无变化不刮削）· 每轮最多 {{ status.run_limit || 5 }} 条</span>
         </div>
       </div>
       <div class="ra-tools">
@@ -973,7 +978,7 @@ onBeforeUnmount(() => {
     <v-progress-linear v-if="running" indeterminate color="primary" rounded />
     <v-alert v-if="loadError" type="error" variant="tonal" density="compact" closable @click:close="loadError = ''">{{ loadError }}</v-alert>
     <v-alert v-if="status && !enabled" type="warning" variant="tonal" density="compact">
-      插件尚未启用。请到卡片右上角「更多 → 设置」中启用并保存，自动巡检才会开始。
+      插件尚未启用。请到卡片右上角「更多 → 设置」中启用并保存，有新视频时才会开始刮削。
     </v-alert>
     <v-alert v-else-if="status && problems.length" type="warning" variant="tonal" density="compact">
       <div class="font-weight-medium">当前配置有 {{ problems.length }} 项需要处理</div>
@@ -1028,7 +1033,7 @@ onBeforeUnmount(() => {
     <div v-else-if="!filtered.length" class="ra-empty">
       <v-icon size="48" icon="mdi-movie-open-outline" />
       <div class="ra-empty-title">{{ items.length ? '没有符合筛选条件的记录' : '还没有刮削记录' }}</div>
-      <div class="ra-empty-text">{{ items.length ? '换一个状态或关键词试试。' : '自动巡检开始后，扫描过的种子、成功与失败结果都会显示在这里。' }}</div>
+      <div class="ra-empty-text">{{ items.length ? '换一个状态或关键词试试。' : '开始刮削后，扫描过的种子、成功与失败结果都会显示在这里。' }}</div>
       <v-btn v-if="items.length" variant="tonal" size="small" @click="keyword = ''; onFilter('all')">清除筛选</v-btn>
     </div>
     <v-table v-else class="ra-history-table">
@@ -1158,7 +1163,7 @@ onBeforeUnmount(() => {
                       variant="tonal"
                       :color="option.value === 'use_source' ? 'warning' : 'primary'"
                       :loading="choiceBusy === row.item.key + ':' + option.value"
-                      :disabled="Boolean(choiceBusy) || running || Boolean(action) || Boolean(retrying) || deleteSubmitting"
+                      :disabled="Boolean(choiceBusy) || Boolean(action) || Boolean(retrying) || deleteSubmitting"
                       :title="option.description"
                       @click="submitChoice(row.item, option)"
                     >{{ option.label }}</v-btn>
@@ -1194,7 +1199,7 @@ onBeforeUnmount(() => {
                       <v-menu activator="parent" close-on-content-click>
                         <v-list>
                           <v-list-item
-                            :disabled="Boolean(action) || Boolean(retrying) || deleteSubmitting || running"
+                            :disabled="Boolean(action) || Boolean(retrying) || deleteSubmitting"
                             v-if="['failed', 'unsupported'].includes(row.item.status)"
                             @click="retryRows([row.item.key])"
                           >
@@ -1202,7 +1207,7 @@ onBeforeUnmount(() => {
                             <v-list-item-title>重试此条</v-list-item-title>
                           </v-list-item>
                           <v-list-item
-                            :disabled="Boolean(action) || Boolean(retrying) || deleteSubmitting || running"
+                            :disabled="Boolean(action) || Boolean(retrying) || deleteSubmitting"
                             @click="openMatch(row.item, 'code')"
                           >
                             <template #prepend><v-icon icon="mdi-redo-variant" /></template>
@@ -1210,11 +1215,11 @@ onBeforeUnmount(() => {
                           </v-list-item>
                           <v-list-item
                             base-color="error"
-                            :disabled="Boolean(action) || Boolean(retrying) || deleteSubmitting || running"
+                            :disabled="Boolean(action) || Boolean(retrying) || deleteSubmitting"
                             @click="askDelete(row.item)"
                           >
                             <template #prepend><v-icon icon="mdi-trash-can-outline" /></template>
-                            <v-list-item-title>{{ running ? '正在巡检，完成后再删除' : '删除' }}</v-list-item-title>
+                            <v-list-item-title>删除</v-list-item-title>
                           </v-list-item>
                         </v-list>
                       </v-menu>

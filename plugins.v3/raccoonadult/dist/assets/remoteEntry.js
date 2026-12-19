@@ -2,14 +2,14 @@ const currentImports = {};
       const exportSet = new Set(['Module', '__esModule', 'default', '_export_sfc']);
       let moduleMap = {
 "./Page":()=>{
-      dynamicLoadingCss(["__federation_expose_Page-JSot3P81.css","SettingsPanel-DXhthnrN.css"], false, './Page');
-      return __federation_import('./__federation_expose_Page-DPZcC9An.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},
+      dynamicLoadingCss(["__federation_expose_Page-JSot3P81.css","SettingsPanel-CogJ4wo5.css"], false, './Page');
+      return __federation_import('./__federation_expose_Page-BNB2Amgs.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},
 "./AppPage":()=>{
-      dynamicLoadingCss(["__federation_expose_AppPage-Ca6eBxp0.css"], false, './AppPage');
-      return __federation_import('./__federation_expose_AppPage-y54ehVZp.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},
+      dynamicLoadingCss(["__federation_expose_AppPage-CWt-aqUC.css"], false, './AppPage');
+      return __federation_import('./__federation_expose_AppPage-Dc2Dr9kf.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},
 "./Config":()=>{
-      dynamicLoadingCss(["__federation_expose_Config-Dygg6laT.css","SettingsPanel-DXhthnrN.css"], false, './Config');
-      return __federation_import('./__federation_expose_Config-CVyJhA2S.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},};
+      dynamicLoadingCss(["__federation_expose_Config-Dygg6laT.css","SettingsPanel-CogJ4wo5.css"], false, './Config');
+      return __federation_import('./__federation_expose_Config-CW5JP0hl.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},};
       const seen = {};
       const dynamicLoadingCss = (cssFilePaths, dontAppendStylesToHead, exposeItemName) => {
         const metaUrl = import.meta.url;

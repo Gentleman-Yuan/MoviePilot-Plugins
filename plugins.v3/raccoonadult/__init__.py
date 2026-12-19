@@ -13,6 +13,7 @@ from .bindings import effective_specs, legacy_binding_spec, raw_specs
 from .engine import ScrapeEngine, normalize_config
 from .mediaprofile import normalize_profile
 from .metatube_features import DEFAULT_FEATURES
+from .watch import DirectoryWatcher
 
 DEFAULT_CONFIG = {
     "enabled": False,
@@ -37,7 +38,7 @@ class RaccoonAdult(_PluginBase):
     plugin_name = "浣熊成人刮削增强版"
     plugin_desc = "JavDB / MetaTube / ThePornDB 多源刮削，多下载/媒体库目录绑定，硬链接入库"
     plugin_icon = "raccoonadult.png"
-    plugin_version = "0.3.28"
+    plugin_version = "0.3.30"
     plugin_author = "Gentleman-Yuan"
     author_url = "https://github.com/Gentleman-Yuan/MoviePilot-Plugins"
     plugin_config_prefix = "raccoonadult_"
@@ -48,6 +49,7 @@ class RaccoonAdult(_PluginBase):
         super().__init__()
         self._enabled = False
         self._engine: Optional[ScrapeEngine] = None
+        self._watcher: Optional[DirectoryWatcher] = None
         self._view_config: Dict[str, Any] = dict(DEFAULT_CONFIG)
         self._config_write_lock = threading.Lock()
         self._reload_lock = threading.RLock()
@@ -102,6 +104,9 @@ class RaccoonAdult(_PluginBase):
             self._reload_generation = int(getattr(self, "_reload_generation", 0)) + 1
             generation = self._reload_generation
             old_engine = getattr(self, "_engine", None)
+            old_watcher = getattr(self, "_watcher", None)
+            self._watcher = None
+        self._stop_owned_watcher(old_watcher)
         # Host calls init_plugin again after every save.  A slow scrape may
         # outlive the short join in stop(); never replace its StateStore with
         # a second engine while that work is still alive.  Remember only the
@@ -176,6 +181,23 @@ class RaccoonAdult(_PluginBase):
         self._enabled = enabled
         self._view_config = view
         self._engine = engine
+        self._stop_owned_watcher(getattr(self, "_watcher", None))
+        roots: List[str] = []
+        for binding in view.get("bindings") or []:
+            if not isinstance(binding, dict) or not binding.get("enabled", True):
+                continue
+            root = str(binding.get("download_root")
+                       or binding.get("download_path") or "").strip()
+            if root and root not in roots:
+                roots.append(root)
+        watcher: Optional[DirectoryWatcher] = None
+        if engine is not None and enabled and roots:
+            watcher = DirectoryWatcher(roots, logger=logger)
+            try:
+                watcher.start()
+            except Exception as exc:
+                logger.warning(f"浣熊 目录事件监听启动失败：{type(exc).__name__}: {exc}")
+        self._watcher = watcher
 
     def _persist_javdb_token(self, token: Optional[str]) -> None:
         """Persist a JavDB token generated (or invalidated) by the client.
@@ -248,7 +270,18 @@ class RaccoonAdult(_PluginBase):
         if not self.get_state() or self._engine is None:
             return
         try:
-            self._engine.run_once()
+            if self._engine.running:
+                return
+            watcher = self._watcher
+            if watcher is None or not watcher.changed():
+                return
+            started = self._engine.start_run()
+            if started.get("started"):
+                watcher.acknowledge()
+            elif self._engine.retired:
+                return
+            else:
+                logger.info(f"浣熊 检测到目录变化，但暂未启动整理：{started.get('message')}")
         except Exception as exc:
             logger.error(f"浣熊 定时巡检异常：{type(exc).__name__}: {exc}")
 
@@ -256,7 +289,18 @@ class RaccoonAdult(_PluginBase):
         return bool(self._enabled)
 
     def stop_service(self) -> bool:
+        self._stop_owned_watcher(getattr(self, "_watcher", None))
+        self._watcher = None
         return self._stop_owned_engine(getattr(self, "_engine", None))
+
+    @staticmethod
+    def _stop_owned_watcher(watcher: Any) -> None:
+        if watcher is None:
+            return
+        try:
+            watcher.stop()
+        except Exception:
+            pass
 
     def _stop_owned_engine(self, engine: Any) -> bool:
         """Retire exactly the given owner, never whichever engine is current."""
