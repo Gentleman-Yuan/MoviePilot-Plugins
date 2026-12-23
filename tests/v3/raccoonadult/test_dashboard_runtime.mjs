@@ -26,13 +26,25 @@ test('未登记残留目录提供移入恢复区与显式永久删除，不提�
   assert.match(source, /\/orphans\/delete/)
   assert.match(source, /永久删除/)
   assert.match(source, /确认永久删除/)
-  assert.match(source, /此操作不可恢复/)
-  assert.match(source, /未登记的媒体库残留目录/)
-  assert.match(source, /磁盘产物不能恢复成正常刮削记录/)
+  assert.match(source, /删除后无法恢复/)
+  assert.match(source, /媒体库里有文件、但插件没有记录的文件夹/)
+  assert.match(source, /插件里找不到对应的记录/)
   assert.doesNotMatch(source, /item\.recoverable|restoreLabel/)
 })
 
 test('旧手动停止反馈逻辑不回退', () => {
   assert.equal(stopFeedback({ stopped: true, message: '已请求停止' }).stopped, true)
   assert.equal(stopFeedback({ stopped: false, message: '当前没有正在运行的任务' }).color, 'info')
+})
+
+test('本页排序只保留番号、路径、状态、时间，标题和处理次数不占入口', async () => {
+  const source = await readFile(new URL('../../../plugins.v3/raccoonadult/src/components/ScrapeDashboard.vue', import.meta.url), 'utf8')
+  const options = source.match(/const SORT_OPTIONS = \[([\s\S]*?)\n\]/)?.[1] || ''
+  assert.deepEqual(
+    [...options.matchAll(/value:\s*'([^']+)'/g)].map(match => match[1]),
+    ['code', 'path', 'status', 'updated_at'],
+  )
+  assert.doesNotMatch(options, /标题|处理次数|value:\s*'(title|attempts)'/)
+  assert.match(source, /按下载目录归组/)
+  assert.match(source, /文件夹模式/)
 })

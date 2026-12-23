@@ -22,6 +22,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from . import adult, artwork, naming
+from .actor_profiles import ActorProfileCache, emby_service_connection, sync_actor_profiles
+from .artwork_canonical import canonicalize_work_assets
 from .adult import adult_category_of, western_parse_name
 from .bindings import (Binding, BindingSet, compile_bindings, effective_specs,
                        raw_specs)
@@ -52,6 +54,47 @@ from .summary import (clean_plot, is_chinese_plot, needs_translation,
 from .theporndb import (TpdbAuthError, TpdbClient, TpdbError,
                         TpdbNetworkError, TpdbOutcomeKind, TpdbProtocolError,
                         TpdbRateLimitError)
+
+# 事件监听调度：检查的是监听器内存信号，间隔可以很短；每批处理条数只决定
+# 单次运行的窗口大小，余下队列会由定时调度自动续跑。
+MIN_SCAN_INTERVAL = 1
+DEFAULT_SCAN_INTERVAL = 2
+MAX_SCAN_INTERVAL = 3600
+MIN_RUN_LIMIT = 1
+DEFAULT_RUN_LIMIT = 20
+MAX_RUN_LIMIT = 200
+
+# 封面管线版本：旧版本曾把抽帧误记为 primary，且 raw 失败也会覆盖已有图。
+# 缺少该版本戳的 MetaTube 历史记录由巡检分批换成官方成品图。
+COVER_PIPELINE_REVISION = 3
+# 下载清单语义版本。早期完成记录可能因清单算法升级而失配；只要源文件
+# 与已交付的媒体库文件仍是同一硬链接，就只迁移清单，不重复刮削。
+MANIFEST_REVISION = 2
+COVER_REPAIR_RETRY_SECONDS = 6 * 3600
+# 每次扫描最多修复的作品数。只统计真正请求官方接口的条目；已完成、
+# 冷却中或已换自定义封面的记录直接跳过，不占名额。每张交付后立即落盘，
+# 中途停止时已完成的作品不会重做。
+COVER_REPAIR_BATCH_SIZE = 20
+
+
+def _poster_digest(stems: Iterable[str]) -> str:
+    """返回作品主海报内容指纹；用于确认内置图未被用户自行替换。"""
+    for stem in stems:
+        target = str(stem) + "-poster.jpg"
+        if not os.path.isfile(target):
+            continue
+        digest = hashlib.sha256()
+        try:
+            with open(target, "rb") as handle:
+                while True:
+                    chunk = handle.read(128 * 1024)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+        except OSError:
+            continue
+        return "sha256:" + digest.hexdigest()
+    return ""
 
 
 class EngineError(Exception):
@@ -349,13 +392,13 @@ def normalize_config(config: Any, directories: Iterable[Dict[str, Any]] = ()) ->
             return value.strip().lower() in ("1", "true", "yes", "on", "enabled")
         return bool(value)
     try:
-        interval = int(5 if raw_interval in (None, "") else raw_interval)
+        interval = int(DEFAULT_SCAN_INTERVAL if raw_interval in (None, "") else raw_interval)
     except (TypeError, ValueError):
-        interval = 5
+        interval = DEFAULT_SCAN_INTERVAL
     try:
-        batch = int(5 if raw_batch in (None, "") else raw_batch)
+        batch = int(DEFAULT_RUN_LIMIT if raw_batch in (None, "") else raw_batch)
     except (TypeError, ValueError):
-        batch = 5
+        batch = DEFAULT_RUN_LIMIT
     javdb_ready = bool(javdb_token or (javdb_user and javdb_password))
     tpdb_ready = bool(tpdb_token)
     javdb_requested = (flag("javdb_enabled") if "javdb_enabled" in cfg
@@ -385,8 +428,8 @@ def normalize_config(config: Any, directories: Iterable[Dict[str, Any]] = ()) ->
         "bindings": effective_specs(cfg, dirs),
         "directories": dirs,
         "media_profile": normalize_profile(cfg.get("media_profile")),
-        "scan_interval": max(3, min(interval, 3600)),
-        "run_limit": max(1, min(batch, 50)),
+        "scan_interval": max(MIN_SCAN_INTERVAL, min(interval, MAX_SCAN_INTERVAL)),
+        "run_limit": max(MIN_RUN_LIMIT, min(batch, MAX_RUN_LIMIT)),
     }
     result.update(normalize_features(cfg))
     return result
@@ -470,6 +513,47 @@ def manifest_of(entry: DownloadEntry) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def delivered_links_intact(entry: DownloadEntry, row: Dict[str, Any]) -> bool:
+    """判断旧完成记录的下载源是否仍与已交付媒体库文件完全相同。
+
+    只用于升级历史清单格式：若用户重新下载并替换了源文件，旧媒体库仍指向
+    旧 inode，此时返回 False，让引擎按正常流程重新匹配并更新媒体库。
+    """
+    if row.get("status") != "done":
+        return False
+    lib_dir = row.get("lib_dir")
+    files = row.get("files")
+    if not isinstance(lib_dir, str) or not lib_dir or not isinstance(files, dict) or not files:
+        return False
+    source_base = entry.path if entry.is_dir else os.path.dirname(entry.path)
+    checked = 0
+    for source in entry.files:
+        rel = os.path.relpath(source, source_base)
+        dest_rel = files.get(rel)
+        if dest_rel is None:
+            dest_rel = files.get(rel.replace(os.sep, "/"))
+        safe_rel = _safe_relative_file(dest_rel)
+        if safe_rel is None:
+            return False
+        target = os.path.abspath(os.path.join(lib_dir, safe_rel))
+        if not is_within(target, os.path.abspath(lib_dir), include_root=False):
+            return False
+        try:
+            src_st = os.lstat(source)
+            dst_st = os.lstat(target)
+        except OSError:
+            return False
+        if not stat.S_ISREG(src_st.st_mode) or stat.S_ISLNK(src_st.st_mode):
+            return False
+        if not stat.S_ISREG(dst_st.st_mode) or stat.S_ISLNK(dst_st.st_mode):
+            return False
+        if (src_st.st_dev, src_st.st_ino, src_st.st_size) != (
+                dst_st.st_dev, dst_st.st_ino, dst_st.st_size):
+            return False
+        checked += 1
+    return checked == len(entry.files) and checked > 0
+
+
 def _safe_relative_file(value: Any) -> Optional[str]:
     if not isinstance(value, str) or not value.strip():
         return None
@@ -486,7 +570,7 @@ def _row_source_paths(binding: Binding, row: Dict[str, Any],
     name = row.get("name")
     if not isinstance(name, str) or not name or name in (".", "..") \
             or os.path.basename(name) != name:
-        return {}, "下载条目名称无效，无法定位源文件"
+        return {}, "下载时的文件或文件夹名称记录不正确，找不到原视频在哪里"
     source_is_dir = row.get("source_is_dir")
     if not isinstance(source_is_dir, bool):
         # Older rows did not persist the entry type.  A single-file entry's
@@ -499,7 +583,7 @@ def _row_source_paths(binding: Binding, row: Dict[str, Any],
         validate_path(source_root, binding.download_root,
                       include_root=not source_is_dir)
     except (SafetyError, ValueError):
-        return {}, "登记的下载路径越出当前下载目录，无法定位源文件"
+        return {}, "这条记录里保存的下载位置超出了当前设置的下载文件夹，无法确认原视频在哪里"
     resolved: Dict[str, str] = {}
     for relative in files:
         normal = _safe_relative_file(relative)
@@ -512,6 +596,67 @@ def _row_source_paths(binding: Binding, row: Dict[str, Any],
             continue
         resolved[relative] = candidate
     return resolved, ""
+
+
+_COVER_LINK_NAMES = frozenset({"poster.jpg", "folder.jpg", "backdrop.jpg"})
+_COVER_LINK_SUFFIXES = ("-poster.jpg", "-fanart.jpg")
+
+
+def _sync_cover_hardlinks(binding: Binding, lib_dir: str,
+                          pairs: Iterable[Tuple[str, str, str]]) -> int:
+    """Keep delivered folder artwork linked to its recorded source file.
+
+    Artwork replacement writes an independent inode into the library.  If the
+    original download also supplied a folder poster, that alias would silently
+    stop being a hard link.  Publish the refreshed bytes to the recorded source
+    first, then atomically rebuild the library link.  Only known artwork names
+    are touched; videos, NFOs and unrelated sidecars are never modified.
+    """
+    repaired = 0
+    for source, target, relative in pairs:
+        if not isinstance(relative, str):
+            continue
+        normal = _safe_relative_file(relative)
+        if normal is None:
+            continue
+        leaf = os.path.basename(normal).lower()
+        if leaf not in _COVER_LINK_NAMES and not leaf.endswith(_COVER_LINK_SUFFIXES):
+            continue
+        validate_path(source, binding.download_root, include_root=False)
+        validate_path(target, binding.library_root, include_root=False)
+        try:
+            src_stat = os.lstat(source)
+            dst_stat = os.lstat(target)
+        except FileNotFoundError:
+            # A deleted/absent sidecar is reported by the integrity audit; it
+            # is not recreated merely because its library copy was refreshed.
+            continue
+        except OSError as exc:
+            raise EngineError(
+                f"检查封面硬链接失败（{type(exc).__name__}）：{normal}") from exc
+        if (not stat.S_ISREG(src_stat.st_mode) or stat.S_ISLNK(src_stat.st_mode)
+                or not stat.S_ISREG(dst_stat.st_mode) or stat.S_ISLNK(dst_stat.st_mode)):
+            raise EngineError(f"记录的封面不是普通文件，无法修复硬链接：{normal}")
+        if (src_stat.st_dev, src_stat.st_ino) == (dst_stat.st_dev, dst_stat.st_ino):
+            continue
+        try:
+            with open(target, "rb") as handle:
+                payload = handle.read()
+        except OSError as exc:
+            raise EngineError(
+                f"读取刷新后的封面失败（{type(exc).__name__}）：{normal}") from exc
+        if not payload:
+            raise EngineError(f"刷新后的封面为空，未覆盖下载源：{normal}")
+        try:
+            adult.atomic_write_bytes(source, payload)
+            verify_written_file(source, binding.download_root)
+            artwork._link_verified(source, target, binding.library_root, replace=True)
+            verify_written_file(target, binding.library_root)
+        except (OSError, SafetyError) as exc:
+            raise EngineError(
+                f"同步封面并重建硬链接失败（{type(exc).__name__}）：{normal}") from exc
+        repaired += 1
+    return repaired
 
 
 def _regular_file_identity(path: str) -> Tuple[str, Any]:
@@ -533,16 +678,16 @@ def _regular_file_identity(path: str) -> Tuple[str, Any]:
 
 
 def _row_file_issues(row: Dict[str, Any], binding: Optional[Binding]) -> List[Dict[str, str]]:
-    """Read-only source/hard-link integrity report for a completed delivery."""
+    """Read-only source/library presence and NFO readability report."""
     files = row.get("files")
     if not isinstance(files, dict) or not files:
         return [{"kind": "unknown", "path": "",
-                 "message": "历史记录没有保存交付文件清单，无法核验源文件与媒体库硬链接"}]
+                 "message": "这条旧记录没有保存当时整理出的文件清单，无法确认下载的原视频和媒体库里的文件是否都在"}]
     issues: List[Dict[str, str]] = []
     source_paths: Dict[str, str] = {}
     if binding is None:
         issues.append({"kind": "binding_missing", "path": str(row.get("name") or ""),
-                       "message": "下载目录绑定已移除或停用，无法核验源文件位置"})
+                       "message": "原来使用的下载文件夹设置已被删除或停用，无法检查下载的原视频是否还在"})
     else:
         source_paths, problem = _row_source_paths(binding, row, files)
         if problem:
@@ -551,8 +696,15 @@ def _row_file_issues(row: Dict[str, Any], binding: Optional[Binding]) -> List[Di
     lib_dir = row.get("lib_dir")
     if not isinstance(lib_dir, str) or not lib_dir:
         issues.append({"kind": "library_unknown", "path": "",
-                       "message": "历史记录没有保存媒体库目录，无法核验硬链接位置"})
+                       "message": "这条旧记录没有保存当时媒体库里的文件位置，无法确认文件是否还在"})
     for source_rel, dest_rel in sorted(files.items()):
+        # 旧记录可能把已清理的封面别名也记在 files 里。按已确认规则，
+        # 只有实际视频缺失才影响交付；旧图片、旧别名、NFO 的缺失不在这里
+        # 判失败（NFO 是否存在和能否读取标题在下面单独检查）。
+        source_ext = os.path.splitext(str(source_rel))[1].lower()
+        dest_ext = os.path.splitext(str(dest_rel))[1].lower()
+        if source_ext not in VIDEO_EXTS and dest_ext not in VIDEO_EXTS:
+            continue
         source_state, source_id = "unknown", None
         source_path = source_paths.get(source_rel)
         if source_path:
@@ -560,23 +712,23 @@ def _row_file_issues(row: Dict[str, Any], binding: Optional[Binding]) -> List[Di
             if source_state == "missing":
                 issues.append({
                     "kind": "source_missing", "path": source_path,
-                    "message": f"源文件已删除或已移走：{source_path}",
+                    "message": f"下载的原视频不见了（可能已被删除或搬走）：{source_path}",
                 })
             elif source_state == "invalid":
                 issues.append({
                     "kind": "source_invalid", "path": source_path,
-                    "message": f"源路径已不是普通文件：{source_path}",
+                    "message": f"原视频的位置上现在不是普通文件：{source_path}",
                 })
             elif source_state == "unreadable":
                 issues.append({
                     "kind": "source_unreadable", "path": source_path,
-                    "message": f"无法读取源文件状态：{source_path}",
+                    "message": f"无法查看原视频是否还在：{source_path}",
                 })
         normal = _safe_relative_file(dest_rel)
         if not isinstance(lib_dir, str) or not lib_dir or normal is None:
             issues.append({
                 "kind": "library_invalid", "path": str(dest_rel),
-                "message": f"媒体库相对路径无效，无法核验：{dest_rel}",
+                "message": f"媒体库里的文件位置记录不正确，无法检查：{dest_rel}",
             })
             continue
         dest_path = os.path.join(lib_dir, normal)
@@ -584,24 +736,124 @@ def _row_file_issues(row: Dict[str, Any], binding: Optional[Binding]) -> List[Di
         if dest_state == "missing":
             issues.append({
                 "kind": "library_missing", "path": dest_path,
-                "message": f"媒体库硬链接已删除或已移走：{dest_path}",
+                "message": f"媒体库里的文件不见了（可能已被删除或搬走）：{dest_path}",
             })
         elif dest_state == "invalid":
             issues.append({
                 "kind": "library_invalid", "path": dest_path,
-                "message": f"媒体库路径已不是普通文件：{dest_path}",
+                "message": f"媒体库里的这个位置现在不是普通文件：{dest_path}",
             })
         elif dest_state == "unreadable":
             issues.append({
                 "kind": "library_unreadable", "path": dest_path,
-                "message": f"无法读取媒体库文件状态：{dest_path}",
+                "message": f"无法查看媒体库里的文件是否还在：{dest_path}",
             })
-        elif source_state == "ok" and source_id != dest_id:
-            issues.append({
-                "kind": "link_broken", "path": dest_path,
-                "message": f"媒体库文件已不是原源文件的硬链接（可能被替换或重新生成）：{dest_path}",
-            })
+    if isinstance(lib_dir, str) and os.path.isabs(lib_dir):
+        stems = []
+        for dest_rel in files.values():
+            normal = _safe_relative_file(dest_rel)
+            if normal and os.path.splitext(normal)[1].lower() in VIDEO_EXTS:
+                stem = os.path.join(lib_dir, os.path.splitext(normal)[0])
+                if stem not in stems:
+                    stems.append(stem)
+        nfo_paths = [stem + ".nfo" for stem in stems]
+        if len(stems) > 1:
+            nfo_paths.insert(0, os.path.join(lib_dir, "tvshow.nfo"))
+        if not nfo_paths:
+            issues.append({"kind": "metadata_missing", "path": "",
+                           "message": "记录里没有找到媒体库视频，无法确认刮削信息"})
+        for nfo_path in nfo_paths:
+            label = os.path.basename(nfo_path)
+            if not os.path.isfile(nfo_path):
+                issues.append({"kind": "metadata_missing", "path": nfo_path,
+                               "message": f"媒体库缺少刮削信息文件 {label}，无法正常显示"})
+                continue
+            try:
+                nfo_root = ET.parse(nfo_path).getroot()
+                title = (nfo_root.findtext("title") or "").strip()
+                # 对齐 MoviePilot 内置媒体整理：来源没有简介或演员时，NFO
+                # 仍正常保留标题，Emby/Kodi 可以显示该作品；空简介、空演员
+                # 不是文件失败。只有连标题都没有时才说明刮削信息不可用。
+                if not title:
+                    issues.append({
+                        "kind": "metadata_incomplete", "path": nfo_path,
+                        "message": f"媒体库里的 {label} 缺少标题，无法正常显示",
+                    })
+            except (OSError, ET.ParseError) as exc:
+                issues.append({
+                    "kind": "metadata_unreadable", "path": nfo_path,
+                    "message": f"媒体库里的 {label} 无法读取"
+                               f"（{type(exc).__name__}），无法显示刮削信息",
+                })
     return issues
+
+
+UNVERIFIED_FILE_ISSUE_KINDS = frozenset({
+    "binding_missing", "source_unknown", "library_unknown", "unknown",
+})
+
+
+def _display_status(status: str, issues: List[Dict[str, str]]) -> str:
+    """Classify a completed row for display without changing its task state.
+
+    A historical row whose binding or file manifest is unavailable cannot be
+    called a verified success, but it is also not evidence that a file went
+    missing.  Keep those two cases distinct so legacy records never flood the
+    real file-integrity failures.
+    """
+    if status == "done":
+        return "failed" if issues else "done"
+    if status in ("success", "completed"):
+        return "done"
+    if status in ("pending", "running", "queued"):
+        return status
+    return "failed"
+
+
+def _row_delivery_stats(row: Dict[str, Any]) -> Tuple[Optional[int], str]:
+    """Return the delivered byte total and transfer mode for a history row.
+
+    New deliveries persist both fields.  Older versions of the plugin only
+    recorded the delivered file map, so sum the regular library files (hard
+    links share their source file's size) as a read-only display fallback.
+    The totals cover every delivered file, matching MoviePilot's transfer
+    history; they are not the size of a single video file.
+    """
+    raw_size = row.get("total_size")
+    total_size: Optional[int] = None
+    if (isinstance(raw_size, (int, float)) and not isinstance(raw_size, bool)
+            and raw_size >= 0):
+        total_size = int(raw_size)
+    elif row.get("status") == "done":
+        files = row.get("files")
+        lib_dir = row.get("lib_dir")
+        if isinstance(files, dict) and isinstance(lib_dir, str) \
+                and os.path.isabs(lib_dir):
+            base = os.path.abspath(lib_dir)
+            total = 0
+            found = 0
+            for relative in files.values():
+                normal = _safe_relative_file(relative)
+                if normal is None:
+                    continue
+                candidate = os.path.normpath(os.path.join(base, normal))
+                if not is_within(candidate, base, include_root=False):
+                    continue
+                try:
+                    info = os.lstat(candidate)
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+                    total += int(info.st_size)
+                    found += 1
+            if found:
+                total_size = total
+    raw_mode = row.get("link_mode")
+    link_mode = raw_mode if raw_mode in {
+        "link", "hardlink", "copy", "move", "softlink", "reflink",
+        "rclone_copy", "rclone_move",
+    } else ("link" if row.get("status") == "done" else "")
+    return total_size, link_mode
 
 
 def _entry_video_signature(entry: DownloadEntry) -> Tuple[Tuple[str, int], ...]:
@@ -812,6 +1064,10 @@ class ScrapeEngine:
         self.config = normalize_config(config, directories)
         self.version = version
         self.store = StateStore(state_path)
+        self._actor_profiles = ActorProfileCache(
+            os.path.join(os.path.dirname(os.path.abspath(state_path)),
+                         "raccoon-actor-profiles.json"),
+            clock=clock)
         self.requester = requester
         self.logger = logger or logging.getLogger(__name__)
         self.clock = clock
@@ -1160,9 +1416,23 @@ class ScrapeEngine:
                     result = self.delete(payload["key"],
                                          delete_source=bool(payload.get("delete_source")),
                                          delete_destination=bool(payload.get("delete_destination")),
+                                         delete_shared_destination=bool(payload.get("delete_shared_destination")),
+                                         record_only=bool(payload.get("record_only")),
                                          _preacquired=True)
                     if result.get("success"):
                         self._log("已执行排队中的删除：" + str(result.get("message") or ""))
+                elif kind == "batch_delete":
+                    result = self.delete_many(
+                        payload.get("keys") or [],
+                        delete_source=bool(payload.get("delete_source")),
+                        delete_destination=bool(payload.get("delete_destination")),
+                        delete_shared_destination=bool(payload.get("delete_shared_destination")),
+                        record_only=bool(payload.get("record_only")),
+                        _preacquired=True)
+                    if result.get("deleted") or result.get("failed"):
+                        self._log("已执行排队中的批量删除：" +
+                                  str(result.get("message") or ""),
+                                  "warning" if result.get("failed") else "info")
                 elif kind == "choose":
                     result = self.choose(payload["key"], payload["action"], _preacquired=True)
                     if result.get("success") and result.get("saved"):
@@ -1649,7 +1919,8 @@ class ScrapeEngine:
                          meta=meta, manifest=manifest, lib_dir=plan.lib_dir,
                          poster=poster or "", attempts=0, files=rel_files,
                          summary_cache_error=summary_diagnostics.get(
-                             "summary_cache_error", ""))
+                             "summary_cache_error", ""),
+                         extra=self._delivered_stats(plan))
             self._log(f"{entry.label} → {code}：手动匹配入库，标题《"
                       f"{_one_line(meta.get('title'), 80)}》"
                       + (f"，海报 {poster}" if poster else ""))
@@ -1796,157 +2067,6 @@ class ScrapeEngine:
         return any(len(span) >= 2 and re.search(r"[AEIOUYaeiouy]", span)
                    for span in spans)
 
-    @staticmethod
-    def _credit_needs_translation(value: Any, *, is_actor: bool = False) -> bool:
-        """Whether an actor name or tag still contains foreign writing.
-
-        Actor names are often Japanese (kana or kanji) or romanised Latin
-        names.  Catalogue tags include identifiers such as ``4K``, ``NTR``
-        and ``SM``; those are labels rather than prose, so leave them alone.
-        Kanji-only names are already readable Chinese characters and must not
-        be sent through a machine translator where a Japanese reading could
-        change the performer's name.
-        """
-        text = str(value or "").strip()
-        if not text:
-            return False
-        if re.search(r"[\u3041-\u3096\u30a1-\u30fa\u30fd-\u30ff]", text):
-            return True
-        cjk_chars = re.findall(r"[\u3400-\u9fff]", text)
-        if is_actor and cjk_chars:
-            # Kanji-only performer names are common in Japanese catalogues,
-            # e.g. 吉沢明歩.  A name written entirely in common Simplified
-            # Chinese characters (三上悠亚 / 演员甲) is already readable and
-            # must not be sent through a Japanese reading.  GB2312 is a
-            # conservative test: simplified names encode, while Japanese
-            # shinjitai such as 沢/歩 and traditional forms do not.
-            for char in cjk_chars:
-                try:
-                    char.encode("gb2312")
-                except UnicodeEncodeError:
-                    return True
-        spans = re.findall(
-            r"(?<![A-Za-z0-9-])[A-Za-z][A-Za-z'’]*"
-            r"(?:[ \t]+[A-Za-z][A-Za-z'’]*)*(?![A-Za-z0-9-])", text)
-        return any(len(span.replace(" ", "")) >= 2
-                   and re.search(r"[AEIOUYaeiouy]", span) for span in spans)
-
-    @staticmethod
-    def _credit_should_translate(value: Any, *, is_actor: bool = False) -> bool:
-        """Whether a credit is a localization candidate.
-
-        Tags written only with Japanese kanji look like Chinese to the script
-        detector (for example ``独占配信`` and ``女子校生``).  Non-actor tags
-        are therefore also sent to automatic language detection when they
-        contain Han characters.  Already-Chinese tags simply come back
-        unchanged.  Performer names are exempt so a casual translation can
-        never rewrite a kanji surname that is already readable.
-        """
-        return (ScrapeEngine._credit_needs_translation(value, is_actor=is_actor)
-                or (not is_actor and bool(re.search(r"[\u3400-\u9fff]", str(value or "")))))
-
-    def _localize_credit_value(self, value: Any, code: str = "",
-                               *, is_actor: bool = False) -> str:
-        """Translate one actor or tag, preserving it when translation fails."""
-        text = " ".join(str(value or "").split())
-        if not self._credit_should_translate(text, is_actor=is_actor):
-            return text
-        cache = getattr(self, "_credit_translation_cache", None)
-        if cache is None:
-            cache = self._credit_translation_cache = {}
-        has_kana = bool(re.search(r"[\u3041-\u3096\u30a1-\u30fa\u30fd-\u30ff]", text))
-        has_cjk = bool(re.search(r"[\u3400-\u9fff]", text))
-        source = "ja" if has_kana or (
-            is_actor and has_cjk) else ("auto" if has_cjk else "en")
-        cache_key = (source, text)
-        if cache_key in cache:
-            return cache[cache_key]
-        translated = text
-        try:
-            candidate = self._translate_text(text, source=source).strip()
-            candidate = candidate.strip(" \t\r\n\"“”『』「」")
-            candidate = re.sub(r"[ \t]{2,}", " ", candidate)
-            if (candidate and candidate != text
-                    # 演员名/标签通常只有一两个字（“枫”“G杯”“S级”），
-                    # 不能用整段简介至少两个汉字的门槛。至少要出现汉字，
-                    # 且不能残留假名或仍需翻译的外文词；if 为空的非法译文
-                    # 仍会被拒绝并保留原文。
-                    and re.search(r"[\u3400-\u9fff]", candidate)
-                    and not re.search(
-                        r"[\u3041-\u3096\u30a1-\u30fa\u30fd-\u30ff]", candidate)
-                    and not self._credit_needs_translation(
-                        candidate, is_actor=is_actor)):
-                translated = candidate
-        except EngineError as exc:
-            self._log(f"{code + '：' if code else ''}演员/标签翻译失败，保留原文（{exc}）",
-                      "warning")
-        # Do not cache a failed/echoed translation: automatic maintenance
-        # should retry it after the cooldown rather than replaying the
-        # original foreign text until the plugin is restarted.
-        if not self._credit_needs_translation(translated, is_actor=is_actor):
-            cache[cache_key] = translated
-        return translated
-
-    def _localize_credits(self, out: Dict[str, Any], code: str = "") -> Dict[str, Any]:
-        """Localize actor names and tags in place according to the mode.
-
-        Only the combined title+synopsis mode localizes performer names and
-        tags.  Title-only and summary-only retain their narrow historical
-        meaning.  Both run on saved rows as well as fresh scrapes.  Returns
-        counters used by the refresh cooldown.
-        """
-        features = normalize_features(self.config)
-        mode = features["translation_mode"]
-        stats = {"attempted": 0, "changed": 0, "failed": 0, "unresolved": 0}
-        fields = ["actors", "tags"] if mode == "both" else []
-        for field in fields:
-            raw = out.get(field)
-            was_string = isinstance(raw, str)
-            values = [raw] if was_string else (list(raw) if isinstance(raw, (list, tuple)) else [])
-            localized = []
-            is_actor = field == "actors"
-            for value in values:
-                original = " ".join(str(value or "").split())
-                if not original:
-                    continue
-                if not self._credit_should_translate(original, is_actor=is_actor):
-                    localized.append(original)
-                    continue
-                stats["attempted"] += 1
-                translated = self._localize_credit_value(
-                    original, code, is_actor=is_actor)
-                if translated != original:
-                    stats["changed"] += 1
-                elif self._credit_needs_translation(original, is_actor=is_actor):
-                    stats["failed"] += 1
-                if self._credit_needs_translation(translated, is_actor=is_actor):
-                    stats["unresolved"] += 1
-                localized.append(translated)
-            unique = list(dict.fromkeys(item for item in localized if item))
-            if was_string:
-                if raw != (unique[0] if unique else ""):
-                    out[field] = unique[0] if unique else ""
-            elif unique != list(raw or []):
-                out[field] = unique
-        return stats
-
-    def _credits_need_localization(self, meta: Dict[str, Any], *,
-                                   include_cjk_tags: bool = False) -> bool:
-        features = normalize_features(self.config)
-        mode = features["translation_mode"]
-        fields = ["actors", "tags"] if mode == "both" else []
-        for field in fields:
-            values = meta.get(field)
-            if isinstance(values, str):
-                values = [values]
-            checker = (self._credit_should_translate
-                       if include_cjk_tags and field == "tags"
-                       else self._credit_needs_translation)
-            if isinstance(values, (list, tuple)) and any(
-                    checker(value, is_actor=(field == "actors")) for value in values):
-                return True
-        return False
-
     def _fill_plot_from_cache(self, out: Dict[str, Any], code: str,
                               diagnostics: Optional[Dict[str, str]] = None) -> bool:
         """Recover a missing synopsis from MetaTube's already-cached providers.
@@ -2026,44 +2146,6 @@ class ScrapeEngine:
                     return True
         return False
 
-    def _localize_candidate_text(self, value: str, field: str,
-                                 code: str = "候选") -> str:
-        """Translate one display-only company/series/director field.
-
-        Brand names may legitimately keep Latin tokens (``S1 NO.1 风格``),
-        unlike tags where mixed foreign wording means an incomplete result.
-        A Chinese candidate without kana is therefore accepted here; failures
-        retain the original and are retried on the next candidate request.
-        """
-        text = " ".join(str(value or "").split())
-        if not text or not self._credit_needs_translation(text, is_actor=False):
-            return text
-        cache = getattr(self, "_candidate_translation_cache", None)
-        if cache is None:
-            cache = self._candidate_translation_cache = {}
-        has_kana = bool(re.search(
-            r"[\u3041-\u3096\u30a1-\u30fa\u30fd-\u30ff]", text))
-        source = "ja" if has_kana or re.search(
-            r"[\u3400-\u9fff]", text) else "en"
-        cache_key = (source, text)
-        if cache_key in cache:
-            return cache[cache_key]
-        try:
-            candidate = self._translate_text(text, source=source).strip()
-        except EngineError as exc:
-            self._log(f"{code}：候选{field}翻译失败，保留原文（{exc}）",
-                      "warning")
-            return text
-        candidate = candidate.strip(" \t\r\n\"“”『』「」")
-        candidate = re.sub(r"[ \t]{2,}", " ", candidate)
-        if (candidate and candidate != text
-                and re.search(r"[\u3400-\u9fff]", candidate)
-                and not re.search(
-                    r"[\u3041-\u3096\u30a1-\u30fa\u30fd-\u30ff]", candidate)):
-            cache[cache_key] = candidate
-            return candidate
-        return text
-
     def _localize_candidate_title(self, text: str,
                                   code: str = "候选") -> str:
         """Localize a search-result title as a whole.
@@ -2102,7 +2184,7 @@ class ScrapeEngine:
 
     def _localize_candidate(self, item: Dict[str, Any],
                             code: str = "候选") -> Dict[str, Any]:
-        """Localize display fields without committing or touching disk."""
+        """只翻译展示用的标题和简介；其他字段保留来源原文。"""
         features = normalize_features(self.config)
         mode = features["translation_mode"]
         if mode == "disabled":
@@ -2127,28 +2209,9 @@ class ScrapeEngine:
                         or self._has_unlocalized_title_name(
                             item.get("title") or "")):
                     pending = True
-            for field, label in (("maker", "片商"), ("label", "厂牌"),
-                                 ("series", "系列"), ("director", "导演")):
-                original = str(item.get(field) or "").strip()
-                if not original or not self._credit_needs_translation(
-                        original, is_actor=False):
-                    continue
-                localized = self._localize_candidate_text(
-                    original, label, code)
-                item[field] = localized
-                if (localized == original
-                        or re.search(
-                            r"[\u3041-\u3096\u30a1-\u30fa\u30fd-\u30ff]",
-                            localized)
-                        or not re.search(r"[\u3400-\u9fff]", localized)):
-                    pending = True
         if mode in ("summary", "both") and item.get("plot") \
                 and needs_translation(item.get("plot") or ""):
             if not self._prepare_plot(item, code):
-                pending = True
-        if mode == "both":
-            stats = self._localize_credits(item, code)
-            if stats.get("unresolved"):
                 pending = True
         item["localization"] = "partial" if pending else "complete"
         return item
@@ -2160,7 +2223,9 @@ class ScrapeEngine:
 
         Synopsis hygiene and configured translation are provider-independent:
         every source uses them for newly scraped works and later maintenance.
-        Title/template/actor and other feature switches remain MetaTube-only.
+        Translation only ever changes the title and synopsis; performer,
+        studio, label, series, director and genre fields remain verbatim.
+        Title/template and other feature switches remain MetaTube-only.
         """
         out = copy.deepcopy(dict(meta or {}))
         cache_state: Optional[Dict[str, str]] = {} if diagnostics is not None else None
@@ -2180,7 +2245,6 @@ class ScrapeEngine:
             diagnostics["summary_cache_error"] = str(
                 (cache_state or {}).get("summary_cache_error") or "")
         if source != "metatube":
-            self._localize_credits(out, code)
             self._prepare_plot(out, code)
             return out
         original_title = str(out.get("original_title") or "").strip()
@@ -2223,7 +2287,6 @@ class ScrapeEngine:
         # Performer names and tags are displayed verbatim on the dashboard.
         # Localize the final values after real-name/substitution features so
         # those user overrides always take precedence over machine output.
-        self._localize_credits(out, code)
 
         mode = features["translation_mode"]
         if mode in ("title", "both"):
@@ -2411,23 +2474,42 @@ class ScrapeEngine:
         compiled, binding_errors = self._binding_view()
         items = []
         counts: Dict[str, int] = {}
+        display_counts: Dict[str, int] = {}
         for key, row in snapshot.get("items", {}).items():
             if not isinstance(row, dict):
                 continue
             status = str(row.get("status") or "pending")
             counts[status] = counts.get(status, 0) + 1
+            display_status = _display_status(status, [])
             if include_items:
                 file_issues: List[Dict[str, str]] = []
                 if status == "done":
                     binding = self._binding_for_row(compiled, row)
                     file_issues = _row_file_issues(row, binding)
+                    display_status = _display_status(status, file_issues)
+                display_counts[display_status] = display_counts.get(display_status, 0) + 1
+                total_size, link_mode = _row_delivery_stats(row)
+                issue_message = "；".join(
+                    str(issue.get("message") or "").strip()
+                    for issue in file_issues if issue.get("message"))
+                visible_reason = issue_message or row.get("reason", "")
+                visible_stage = (row.get("stage", "") if status != "done"
+                                 else ("刮削信息校验" if file_issues
+                                       else (row.get("stage") or "完成")))
                 items.append({
                     "key": key, "binding_id": row.get("binding_id", ""),
                     "binding_name": row.get("binding_name", ""),
                     "name": row.get("name", ""), "code": row.get("code") or "",
-                    "status": status, "stage": row.get("stage", ""),
-                    "title": row.get("title", ""), "reason": row.get("reason", ""),
+                    "status": status, "stage": visible_stage,
+                    "display_status": display_status,
+                    "title": row.get("title", ""), "reason": visible_reason,
                     "attempts": int(row.get("attempts") or 0),
+                    "retry_limit": 3 if display_status == "failed" else 0,
+                    "next_step": ("检查并补齐上述缺失文件或刮削信息后重试"
+                                  if file_issues else
+                                  (row.get("next_step", "") or
+                                   ("稍后重试或检查刮削源配置"
+                                    if display_status == "failed" else ""))),
                     "next_retry": row.get("next_retry") or 0,
                     "updated_at": row.get("updated_at") or 0,
                     "lib_dir": row.get("lib_dir", ""),
@@ -2439,6 +2521,8 @@ class ScrapeEngine:
                     "files": row.get("files", {}),
                     "file_issues": file_issues,
                     "integrity": ("warning" if file_issues else "ok") if status == "done" else "",
+                    "total_size": total_size,
+                    "link_mode": link_mode,
                     "choice": row.get("choice") if isinstance(row.get("choice"), dict) else {},
                     "decision": row.get("decision") if isinstance(row.get("decision"), dict) else {},
                 })
@@ -2458,13 +2542,15 @@ class ScrapeEngine:
                         if self._source_ready(name)],
             "metatube_url": self.config.get("metatube_url", ""),
             "token_configured": bool(self.config.get("metatube_token")),
-            "scan_interval": self.config.get("scan_interval", 5),
-            "run_limit": self.config.get("run_limit", 5),
+            "scan_interval": self.config.get("scan_interval", DEFAULT_SCAN_INTERVAL),
+            "run_limit": self.config.get("run_limit", DEFAULT_RUN_LIMIT),
             "bindings": [{"id": b.id, "name": b.name, "download_root": b.download_root,
                           "library_root": b.library_root, "media_profile": b.media_profile}
                          for b in compiled.bindings],
             "binding_errors": binding_errors, "problems": problems,
-            "items": items, "counts": counts, "stats": snapshot.get("stats", {}),
+            "items": items, "counts": counts,
+            "display_counts": display_counts if include_items else counts,
+            "stats": snapshot.get("stats", {}),
             "last_run": snapshot.get("last_run", {}),
             "logs": snapshot.get("logs", [])[-80:],
         }
@@ -2580,7 +2666,9 @@ class ScrapeEngine:
         return b""
 
     def refresh_covers(self, keys: Optional[List[str]] = None,
-                       limit: int = 200) -> Dict[str, Any]:
+                       limit: int = 200, *, force: bool = False,
+                       _acquired: bool = False,
+                       _automatic: bool = False) -> Dict[str, Any]:
         """Repair artwork previously delivered by this plugin.
 
         For MetaTube rows this asks the official primary/backdrop endpoints
@@ -2589,7 +2677,7 @@ class ScrapeEngine:
         recorded library folders under their current binding are touched;
         every replacement is checked again by the artwork/safety layer.
         """
-        if not self._acquire_sync():
+        if not _acquired and not self._acquire_sync():
             return {"success": False, "busy": True,
                     "message": "正在整理或刷新，请稍后再试"}
         try:
@@ -2606,8 +2694,12 @@ class ScrapeEngine:
             results: List[Dict[str, Any]] = []
             updated = failed = skipped = 0
             attempted = 0
+            stopped = bool(_automatic and self._stop.is_set())
             client = None
             for key, row in (snapshot.get("items") or {}).items():
+                if _automatic and self._stop.is_set():
+                    stopped = True
+                    break
                 if requested is not None and key not in requested:
                     continue
                 if not isinstance(row, dict) or row.get("status") != "done":
@@ -2618,10 +2710,24 @@ class ScrapeEngine:
                 try:
                     meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
                     if str(meta.get("source") or "").lower() != "metatube":
+                        if _automatic:
+                            continue
                         skipped += 1
                         results.append({"key": key, "success": False,
                                         "skipped": True, "message": "非 MetaTube 条目，保持原封面"})
                         continue
+                    if _automatic and not force:
+                        if row.get("cover_managed_by") not in (None, "", "raccoonadult"):
+                            continue
+                        try:
+                            revision = int(row.get("cover_pipeline_rev") or 0)
+                            failed_at = int(row.get("cover_refresh_failed_at") or 0)
+                        except (TypeError, ValueError):
+                            revision, failed_at = 0, 0
+                        if revision >= COVER_PIPELINE_REVISION:
+                            continue
+                        if failed_at and int(self.clock()) - failed_at < COVER_REPAIR_RETRY_SECONDS:
+                            continue
                     binding = self._binding_for_row(compiled, row)
                     lib_dir = row.get("lib_dir")
                     if binding is None or not isinstance(lib_dir, str) or not lib_dir:
@@ -2629,6 +2735,10 @@ class ScrapeEngine:
                     stems = _row_library_stems(row, lib_dir, binding.library_root)
                     if not stems:
                         raise EngineError("记录中缺少可验证的视频文件名")
+                    if _automatic and not force and row.get("cover_fingerprint"):
+                        if row.get("cover_fingerprint") != _poster_digest(stems):
+                            # 用户替换过内置海报：不再自动覆盖。
+                            continue
                     provider, movie_id = _metatube_image_identity(meta)
                     if not provider or not movie_id:
                         raise EngineError("记录缺少 MetaTube 图像来源标识")
@@ -2679,45 +2789,93 @@ class ScrapeEngine:
                                     raw_backdrop.strip(), self.requester))
                             except Exception:
                                 backdrop = b""
-                    poster = artwork.place_metatube_cover(
-                        self.requester, lib_dir, stems, binding.library_root,
-                        binding.media_profile, cover_url=meta.get("cover") or None,
-                        code=row.get("code") or None, name=meta.get("title"),
-                        cover_override=primary or None,
-                        backdrop_override=backdrop or None,
-                        refresh_existing=True)
-                    if poster is None:
-                        raise EngineError("没有可用的官方封面，保留现有封面")
-                    now = int(self.clock())
+                    with self._delivery_commit(ignore_stop=not _automatic) as accepted:
+                        if not accepted:
+                            stopped = True
+                            break
+                        poster = artwork.place_metatube_cover(
+                            self.requester, lib_dir, stems, binding.library_root,
+                            binding.media_profile, cover_url=meta.get("cover") or None,
+                            code=row.get("code") or None, name=meta.get("title"),
+                            cover_override=primary or None,
+                            backdrop_override=backdrop or None,
+                            refresh_existing=True)
+                        if poster is None:
+                            raise EngineError("没有可用的官方封面，保留现有封面")
+                        if isinstance(files, dict):
+                            source_paths, source_problem = _row_source_paths(
+                                binding, row, files)
+                            if source_problem:
+                                raise EngineError(source_problem)
+                            _sync_cover_hardlinks(
+                                binding, lib_dir,
+                                ((source_paths[source_rel],
+                                  os.path.join(lib_dir, _safe_relative_file(dest_rel)),
+                                  dest_rel)
+                                 for source_rel, dest_rel in files.items()
+                                 if source_rel in source_paths
+                                 and _safe_relative_file(dest_rel) is not None))
+                        digest = _poster_digest(stems)
+                        now = int(self.clock())
 
-                    def commit(state, _key=key, _poster=poster, _now=now):
-                        current = (state.get("items") or {}).get(_key)
-                        if not isinstance(current, dict):
-                            return False
-                        current["poster"] = _poster
-                        current["cover_refreshed_at"] = _now
-                        return True
+                        def commit(state, _key=key, _poster=poster, _now=now,
+                                   _digest=digest):
+                            current = (state.get("items") or {}).get(_key)
+                            if not isinstance(current, dict):
+                                return False
+                            current["poster"] = _poster
+                            current["cover_refreshed_at"] = _now
+                            current["cover_pipeline_rev"] = COVER_PIPELINE_REVISION
+                            current["cover_managed_by"] = "raccoonadult"
+                            if _digest:
+                                current["cover_fingerprint"] = _digest
+                            current.pop("cover_refresh_failed_at", None)
+                            current.pop("cover_refresh_error", None)
+                            return True
 
-                    if not self.store.mutate(commit):
-                        raise EngineError("刮削记录在刷新期间已删除")
+                        if not self.store.mutate(commit):
+                            raise EngineError("刮削记录在刷新期间已删除")
                     updated += 1
                     results.append({"key": key, "success": True, "poster": poster,
                                     "backdrop": bool(backdrop), "message": "已更新"})
                 except Exception as exc:
+                    if _automatic and self._stop.is_set():
+                        stopped = True
+                        break
                     failed += 1
                     reason = _one_line(
                         str(exc) if isinstance(exc, EngineError)
                         else f"{type(exc).__name__}: {exc}", 180)
                     results.append({"key": key, "success": False, "message": reason})
                     self.logger.warning("[浣熊] 更新封面失败 %s：%s", name, reason)
+                    if _automatic:
+                        def stamp_failure(state, _key=key, _reason=reason):
+                            current = (state.get("items") or {}).get(_key)
+                            if not isinstance(current, dict):
+                                return False
+                            current["cover_refresh_failed_at"] = int(self.clock())
+                            current["cover_refresh_error"] = _reason
+                            return True
+                        try:
+                            with self._delivery_commit(ignore_stop=False) as accepted:
+                                if accepted:
+                                    self.store.mutate(stamp_failure)
+                        except Exception as stamp_exc:
+                            self.logger.warning(
+                                "[浣熊] 封面失败冷却写入异常 %s：%s",
+                                name, type(stamp_exc).__name__)
             message = f"封面更新完成：成功 {updated}，跳过 {skipped}，失败 {failed}"
-            self._log(message, "info" if failed == 0 else "warning")
+            if stopped:
+                message += "（任务已停止）"
+            if not _automatic or updated or failed:
+                self._log(message, "info" if failed == 0 else "warning")
             return {"success": failed == 0, "message": message,
                     "updated": updated, "skipped": skipped,
                     "failed": failed, "attempted": attempted,
-                    "total": len(results), "results": results}
+                    "stopped": stopped, "total": len(results), "results": results}
         finally:
-            self._active.release()
+            if not _acquired:
+                self._active.release()
 
     def refresh_summaries(self, keys: Optional[List[str]] = None,
                           limit: int = 200, force: bool = False, *,
@@ -2796,17 +2954,7 @@ class ScrapeEngine:
                     and features["translation_mode"] in ("title", "both")
                     and self._title_needs_localization(old_title))
                 title_only = features["translation_mode"] == "title"
-                credits_revision = int(row.get("credits_localize_revision") or 0)
-                credits_unresolved = self._credits_need_localization(
-                    old_meta, include_cjk_tags=credits_revision < 2)
-                credits_checked = int(row.get("credits_localized_at") or 0)
-                credits_bad = row.get("credits_localize_status") in (
-                    "translation_failed", "error")
-                credits_backfill = credits_revision < 2 and credits_unresolved
-                credits_pending = bool(credits_unresolved and (
-                    force or credits_backfill or not credits_checked or (
-                        credits_bad and now - credits_checked >= 6 * 3600)))
-                if title_only and not title_pending and not credits_pending:
+                if title_only and not title_pending:
                     skipped += 1
                     results.append({"key": key, "name": name, "success": False,
                                     "skipped": True, "status": "title_only",
@@ -2816,7 +2964,7 @@ class ScrapeEngine:
                 # is positively Chinese.  Force still re-checks it, but its
                 # existing Chinese text is protected below if translation
                 # fails or the translator merely echoes a foreign draft.
-                if not force and not title_pending and not credits_pending and old_plot and (
+                if not force and not title_pending and old_plot and (
                         not needs_translation(old_plot) or old_is_chinese):
                     skipped += 1
                     results.append({"key": key, "name": name, "success": False,
@@ -2824,7 +2972,7 @@ class ScrapeEngine:
                                     "message": "简介已是中文，保留原文"})
                     continue
                 checked_at = int(row.get("summary_enriched_at") or 0)
-                if not force and checked_at and not credits_pending:
+                if not force and checked_at:
                     bad = row.get("summary_enrich_status") in (
                         "translation_failed", "error")
                     if now - checked_at < (6 * 3600 if bad else 7 * 86400):
@@ -2867,46 +3015,16 @@ class ScrapeEngine:
                         if not str(candidate.get("original_title") or "").strip():
                             candidate["original_title"] = old_title
                         candidate.pop("title_zh", None)
-                    credits_attempted = bool(credits_pending)
-                    credit_stats = {"attempted": 0, "changed": 0,
-                                    "failed": 0, "unresolved": 0}
-                    if credits_attempted:
-                        credit_stats = self._localize_credits(candidate, code)
-                    credit_changed = credit_stats["changed"] > 0
-                    credit_status = ""
-                    if credits_attempted:
-                        credit_status = ("localized" if credit_stats["unresolved"] == 0
-                                         else "translation_failed")
-                    credit_stamp = int(self.clock()) if credits_attempted else 0
-                    metadata_changed = title_changed or credit_changed
-
-                    def stamp_credits_only(only_status):
-                        """Persist a cooldown stamp when no NFO rewrite is needed."""
-                        if not credits_attempted:
-                            return
-
-                        def commit_credit(state, _key=key, _stamp=credit_stamp):
-                            current = (state.get("items") or {}).get(_key)
-                            if not isinstance(current, dict):
-                                return False
-                            current["credits_localized_at"] = _stamp
-                            current["credits_localize_status"] = only_status
-                            current["credits_localize_revision"] = 2
-                            return True
-
-                        self.store.mutate(commit_credit)
+                    metadata_changed = title_changed
 
                     if title_only and not metadata_changed:
                         reason = ("标题翻译失败，已保留原标题（%s）" % title_error
                                   if title_error is not None else
-                                  ("演员/标签翻译失败，已保留原文"
-                                   if credits_attempted else
-                                   "标题未能完整本地化，已保留原标题"))
+                                  "标题未能完整本地化，已保留原标题")
                         if not record_attempt(
                                 key, int(self.clock()), "translation_failed", reason):
                             stopped = True
                             break
-                        stamp_credits_only(credit_status)
                         failed += 1
                         results.append({
                             "key": key, "name": name, "success": False,
@@ -2915,14 +3033,11 @@ class ScrapeEngine:
                     if old_plot_ready and not force and not metadata_changed:
                         reason = ("标题翻译失败，已保留原标题（%s）" % title_error
                                   if title_error is not None else
-                                  ("演员/标签翻译失败，已保留原文"
-                                   if credits_attempted else
-                                   "标题未能完整本地化，已保留原标题"))
+                                  "标题未能完整本地化，已保留原标题")
                         if not record_attempt(
                                 key, int(self.clock()), "translation_failed", reason):
                             stopped = True
                             break
-                        stamp_credits_only(credit_status)
                         failed += 1
                         results.append({
                             "key": key, "name": name, "success": False,
@@ -2989,9 +3104,7 @@ class ScrapeEngine:
 
                             def commit_title(state, _key=key, _meta=candidate,
                                              _stamp=stamp,
-                                             _title=title_changed,
-                                             _credit_stamp=credit_stamp,
-                                             _credit_status=credit_status):
+                                             _title=title_changed):
                                 current = (state.get("items") or {}).get(_key)
                                 if not isinstance(current, dict):
                                     return False
@@ -3005,22 +3118,14 @@ class ScrapeEngine:
                                 current["tags"] = list(_meta.get("tags") or [])
                                 if _title:
                                     current["title_localized_at"] = _stamp
-                                if _credit_stamp:
-                                    current["credits_localized_at"] = _credit_stamp
-                                    current["credits_localize_status"] = _credit_status
-                                    current["credits_localize_revision"] = 2
                                 return True
 
                             if not self.store.mutate(commit_title):
                                 raise EngineError("刮削记录在标题本地化期间已删除")
                         updated += 1
-                        result_status = ("title_localized" if title_changed
-                                         else "metadata_localized")
                         results.append({"key": key, "name": name, "success": True,
-                                        "status": result_status,
-                                        "message": ("标题已本地化并重写 NFO"
-                                                    if title_changed else
-                                                    "演员/标签已翻译并重写 NFO")})
+                                        "status": "title_localized",
+                                        "message": "标题已本地化并重写 NFO"})
                         continue
                     if not raw:
                         stamp = int(self.clock())
@@ -3051,7 +3156,7 @@ class ScrapeEngine:
                                     "message": cache_note or "各来源均无简介"})
                         continue
                     # `candidate` was prepared above with localized title,
-                    # actors and tags.  Keep those translations; only the
+                    # actors.  Keep those translations; only the
                     # synopsis is filled in on this path.
                     candidate["plot"] = raw
                     candidate_ok = self._prepare_plot(candidate, code)
@@ -3121,15 +3226,10 @@ class ScrapeEngine:
                         if title_changed and raw == old_plot and old_plot_ready \
                                 and not force:
                             status = "title_localized"
-                        elif credit_changed and final_plot == old_plot \
-                                and old_plot_ready and not force:
-                            status = "credits_localized"
                         stamp = int(self.clock())
 
                         def commit(state, _key=key, _meta=meta, _stamp=stamp,
-                                   _status=status, _title=title_changed,
-                                   _credit_stamp=credit_stamp,
-                                   _credit_status=credit_status):
+                                   _status=status, _title=title_changed):
                             current = (state.get("items") or {}).get(_key)
                             if not isinstance(current, dict):
                                 return False
@@ -3146,10 +3246,6 @@ class ScrapeEngine:
                             current["tags"] = list(_meta.get("tags") or [])
                             if _title:
                                 current["title_localized_at"] = _stamp
-                            if _credit_stamp:
-                                current["credits_localized_at"] = _credit_stamp
-                                current["credits_localize_status"] = _credit_status
-                                current["credits_localize_revision"] = 2
                             current["summary_enriched_at"] = _stamp
                             current["summary_enrich_status"] = _status
                             current.pop("summary_enrich_error", None)
@@ -3167,11 +3263,6 @@ class ScrapeEngine:
                         results.append({"key": key, "name": name,
                                         "success": True, "status": status,
                                         "message": "标题已本地化并重写 NFO"})
-                    elif status == "credits_localized":
-                        updated += 1
-                        results.append({"key": key, "name": name,
-                                        "success": True, "status": status,
-                                        "message": "演员/标签已翻译并重写 NFO"})
                     else:
                         updated += 1
                         results.append({"key": key, "name": name,
@@ -3318,8 +3409,15 @@ class ScrapeEngine:
 
     def delete(self, key: str, *, delete_source: bool = False,
                delete_destination: bool = False,
+               delete_shared_destination: bool = False,
+               record_only: bool = False,
                _preacquired: bool = False) -> Dict[str, Any]:
         """Delete one history row and optionally its source/library files.
+
+        ``record_only=True`` is the explicit zero-file-touch mode: it removes
+        only the history row and never reads, moves or deletes either path.
+        It cannot be combined with any file deletion flag. Without that flag
+        the legacy behaviour below is preserved exactly.
 
         Only one path is ever deleted per side: the recorded download entry
         (``download_root/name``) and the recorded work directory
@@ -3338,10 +3436,16 @@ class ScrapeEngine:
         if not isinstance(key, str) or not key:
             result["message"] = "缺少要删除的刮削记录"
             return result
+        if record_only and (delete_source or delete_destination
+                            or delete_shared_destination):
+            result["message"] = "仅移除记录不能同时删除源文件或媒体库文件"
+            return result
         if not _preacquired and not self._acquire_sync():
             queued = self._queue_action(
                 "delete", key=key, delete_source=bool(delete_source),
-                delete_destination=bool(delete_destination))
+                delete_destination=bool(delete_destination),
+                delete_shared_destination=bool(delete_shared_destination),
+                record_only=bool(record_only))
             if queued.get("queued"):
                 result.update({"success": True, "queued": True,
                                "message": "已加入待处理队列，当前任务结束后自动删除"})
@@ -3356,6 +3460,19 @@ class ScrapeEngine:
             if not isinstance(row, dict):
                 result["message"] = "刮削记录不存在，可能已被删除"
                 return result
+            if record_only:
+                # This branch deliberately does no filesystem operation:
+                # no lstat, quarantine move, unlink or destination lookup.
+                self.store.mutate(
+                    lambda state: bool((state.get("items") or {}).pop(key, None)))
+                result.update({
+                    "success": True, "history": "deleted",
+                    "source": "untouched", "destination": "untouched",
+                    "removed_keys": [key], "cascaded": 0,
+                    "message": "已移除刮削记录，未改动任何文件",
+                })
+                self._log(f"{result['message']}：{_one_line(row.get('name'), 120)}")
+                return result
             compiled, _errors = self._binding_view()
             binding = next((item for item in compiled.bindings
                             if item.id == row.get("binding_id")), None)
@@ -3366,7 +3483,8 @@ class ScrapeEngine:
                     problems.append(f"源文件：{problem}")
             if delete_destination:
                 result["destination"], problem = self._delete_destination(
-                    snapshot, key, row, binding)
+                    snapshot, key, row, binding,
+                    allow_shared=bool(delete_shared_destination))
                 if problem:
                     problems.append(f"媒体库：{problem}")
             elif not problems:
@@ -3381,9 +3499,17 @@ class ScrapeEngine:
                 self._log(f"删除未完成（已保留记录）：{result['message']}", "warning")
                 return result
 
+            shared_keys: List[str] = []
+            if (delete_destination and delete_shared_destination
+                    and result["destination"] in ("deleted", "already_missing")):
+                shared_keys = self._shared_destination_keys(snapshot, key, row)
+
             recovered_to = result.pop("_quarantine_path", "")
+            removed_keys = [key] + shared_keys
+
             def mutate(state):
-                (state.get("items") or {}).pop(key, None)
+                for removed_key in removed_keys:
+                    (state.get("items") or {}).pop(removed_key, None)
                 if recovered_to:
                     ledger = state.setdefault("quarantine", [])
                     if isinstance(ledger, list):
@@ -3400,22 +3526,135 @@ class ScrapeEngine:
             self.store.mutate(mutate)
             parts = []
             if delete_source:
-                parts.append("源文件已删除" if result["source"] == "deleted"
-                             else "源文件已不存在")
+                parts.append("下载的原视频已删除" if result["source"] == "deleted"
+                             else "下载的原视频本来就不存在")
             if delete_destination:
-                parts.append("媒体库目录已删除" if result["destination"] == "deleted"
-                             else "媒体库目录已不存在")
+                parts.append("媒体库里的文件已删除" if result["destination"] == "deleted"
+                             else "媒体库里的文件本来就不存在")
             elif result["destination"] == "quarantined":
-                parts.append(f"媒体库目录已移入恢复区（恢复路径：{recovered_to}）")
+                parts.append(f"媒体库文件夹已移到回收文件夹（需要时可在 {recovered_to} 找到）")
             elif result["destination"] == "shared":
-                parts.append("媒体库目录仍由其他刮削记录引用，文件保留")
+                parts.append("媒体库文件夹还有其他记录在用，文件保持原位")
             elif result["destination"] == "already_missing":
-                parts.append("媒体库目录已不存在")
+                parts.append("媒体库文件夹已经不存在")
             result["success"] = True
             result["history"] = "deleted"
+            result["removed_keys"] = removed_keys
+            result["cascaded"] = len(shared_keys)
             result["message"] = ("；".join(parts) + "，已删除刮削记录"
                                  if parts else "已删除刮削记录")
+            if shared_keys:
+                result["message"] += f"，并同时清理了 {len(shared_keys)} 条共用这个媒体库文件夹的记录"
             self._log(f"{result['message']}：{_one_line(row.get('name'), 120)}")
+            return result
+        finally:
+            if not _preacquired:
+                self._active.release()
+
+    def delete_many(self, keys: List[str], *, delete_source: bool = False,
+                    delete_destination: bool = False,
+                    delete_shared_destination: bool = False,
+                    record_only: bool = False,
+                    _preacquired: bool = False) -> Dict[str, Any]:
+        """Delete several history rows under one engine lock.
+
+        With ``record_only=True`` each row is removed without touching any
+        file, and all file deletion flags must be false.
+
+        The same file-safety rules as :meth:`delete` apply to every key. Each
+        row is committed independently: a failure on one key keeps that row
+        and its files, while other rows can still be deleted. Unknown or
+        already removed keys are reported as failures so the UI can keep only
+        the rows that still need attention selected.
+        """
+        result: Dict[str, Any] = {
+            "success": False, "queued": False, "message": "", "total": 0,
+            "deleted": 0, "failed": 0, "deleted_keys": [], "failures": [],
+        }
+        clean: List[str] = []
+        seen = set()
+        if isinstance(keys, (list, tuple)):
+            for key in keys:
+                if isinstance(key, str) and key and key not in seen:
+                    seen.add(key)
+                    clean.append(key)
+        if not clean:
+            result["message"] = "请选择要删除的刮削记录"
+            return result
+        if record_only and (delete_source or delete_destination
+                            or delete_shared_destination):
+            result["message"] = "仅移除记录不能同时删除源文件或媒体库文件"
+            return result
+        result["total"] = len(clean)
+        if not _preacquired and not self._acquire_sync():
+            queued = self._queue_action(
+                "batch_delete", keys=clean,
+                delete_source=bool(delete_source),
+                delete_destination=bool(delete_destination),
+                delete_shared_destination=bool(delete_shared_destination),
+                record_only=bool(record_only))
+            if queued.get("queued"):
+                result.update({
+                    "success": True, "queued": True,
+                    "message": f"已加入待处理队列，当前任务结束后自动批量删除 {len(clean)} 条记录",
+                })
+            else:
+                result["message"] = "插件配置正在重新加载，请稍后重试"
+            return result
+        try:
+            removed_keys: List[str] = []
+            removed_set = set()
+            initial_snapshot = self.store.snapshot()
+            initial_items = initial_snapshot.get("items") or {}
+            compiled, _ = self._binding_view()
+            bindings_by_id = {item.id: item for item in compiled.bindings}
+            for key in clean:
+                if key in removed_set:
+                    if delete_source:
+                        row = initial_items.get(key)
+                        if isinstance(row, dict):
+                            binding = bindings_by_id.get(row.get("binding_id"))
+                            _, source_problem = self._delete_source(row, binding)
+                            if source_problem:
+                                self._log(
+                                    f"共用目录记录的源文件未删除（{key}）：{source_problem}",
+                                    "warning")
+                    continue
+                item = self.delete(
+                    key, delete_source=delete_source,
+                    delete_destination=delete_destination,
+                    delete_shared_destination=delete_shared_destination,
+                    record_only=record_only,
+                    _preacquired=True)
+                if item.get("success"):
+                    for removed_key in item.get("removed_keys") or [key]:
+                        if removed_key not in removed_set:
+                            removed_set.add(removed_key)
+                            removed_keys.append(removed_key)
+                else:
+                    result["failures"].append({
+                        "key": key,
+                        "message": str(item.get("message") or "删除失败"),
+                    })
+            result["deleted_keys"] = removed_keys
+            result["deleted"] = len(result["deleted_keys"])
+            result["failed"] = len(result["failures"])
+            verb = "移除" if record_only else "删除"
+            suffix = "，未改动任何文件" if record_only else ""
+            if not result["failed"]:
+                result["success"] = True
+                result["message"] = f"已{verb} {result['deleted']} 条刮削记录{suffix}"
+            elif not result["deleted"]:
+                if result["total"] == 1:
+                    result["message"] = f"{verb}失败：" + result["failures"][0]["message"]
+                else:
+                    result["message"] = f"未{verb}任何记录（{result['failed']} 条失败）"
+            else:
+                # 部分成功仍返回 success=True，让调用方拿到 deleted_keys 与
+                # failures；failed>0 明确表示还有记录需要用户处理。
+                result["success"] = True
+                result["message"] = (
+                    f"已{verb} {result['deleted']} 条{suffix}，{result['failed']} 条失败；失败记录已保留")
             return result
         finally:
             if not _preacquired:
@@ -3438,28 +3677,51 @@ class ScrapeEngine:
             return "failed", f"无法删除源文件（{type(exc).__name__}）"
         return ("deleted" if existed else "already_missing"), ""
 
-    def _delete_destination(self, snapshot: Dict[str, Any], key: str,
-                            row: Dict[str, Any],
-                            binding: Optional[Binding]) -> Tuple[str, str]:
+    @staticmethod
+    def _shared_destination_keys(snapshot: Dict[str, Any], key: str,
+                                 row: Dict[str, Any]) -> List[str]:
         lib_dir = row.get("lib_dir")
         if not isinstance(lib_dir, str) or not lib_dir.strip():
-            return "already_missing", ""
-        if binding is None:
-            return "failed", "所属目录绑定已移除或停用，无法验证媒体库目录"
-        # Never let a corrupt/old row nominate an arbitrary subdirectory of
-        # the library (or a different binding's work directory).
-        root = binding.library_root
+            return []
         target = os.path.normcase(os.path.abspath(lib_dir))
-        base = os.path.normcase(os.path.abspath(root))
-        if os.path.dirname(target) != base:
-            return "failed", "登记的媒体库目录不是该绑定下的作品目录，拒绝删除"
+        keys: List[str] = []
         for other_key, other in (snapshot.get("items") or {}).items():
             if other_key == key or not isinstance(other, dict):
                 continue
             other_dir = other.get("lib_dir")
             if (isinstance(other_dir, str) and other_dir
                     and os.path.normcase(os.path.abspath(other_dir)) == target):
-                return "failed", "媒体库目录仍被其他刮削记录引用，未删除"
+                keys.append(other_key)
+        return keys
+
+    def _delete_destination(self, snapshot: Dict[str, Any], key: str,
+                            row: Dict[str, Any],
+                            binding: Optional[Binding],
+                            *, allow_shared: bool = False) -> Tuple[str, str]:
+        lib_dir = row.get("lib_dir")
+        if not isinstance(lib_dir, str) or not lib_dir.strip():
+            return "already_missing", ""
+        if not os.path.isabs(lib_dir):
+            return "failed", "登记的媒体库目录不是绝对路径，拒绝删除"
+        target = os.path.normcase(os.path.abspath(lib_dir))
+        try:
+            mode = os.lstat(target)
+        except FileNotFoundError:
+            # 目录可能已随用户移动/改名而消失；此时仍应允许清理悬空记录。
+            return "already_missing", ""
+        except OSError as exc:
+            return "failed", f"无法检查媒体库目录（{type(exc).__name__}）"
+        if binding is None:
+            return "failed", "所属目录绑定已移除或停用，无法验证媒体库目录"
+        # Never let a corrupt/old row nominate an arbitrary subdirectory of
+        # the library (or a different binding's work directory).
+        root = binding.library_root
+        base = os.path.normcase(os.path.abspath(root))
+        if os.path.dirname(target) != base:
+            return "failed", "登记的媒体库目录不是该绑定下的作品目录，拒绝删除"
+        if not allow_shared and self._shared_destination_keys(snapshot, key, row):
+            return "failed", ("媒体库目录仍被其他刮削记录引用，未删除；"
+                              "如需连同共用该目录的其他记录一并清理，请勾选“同时清理共用目录的其他记录”")
         try:
             existed = remove_path(lib_dir, root)
         except SafetyError as exc:
@@ -3475,10 +3737,18 @@ class ScrapeEngine:
         lib_dir = row.get("lib_dir")
         if not isinstance(lib_dir, str) or not lib_dir.strip():
             return "already_missing", ""
+        if not os.path.isabs(lib_dir):
+            return "failed", "登记的媒体库目录不是绝对路径，拒绝移动"
+        target = os.path.abspath(lib_dir)
+        try:
+            mode = os.lstat(target)
+        except FileNotFoundError:
+            return "already_missing", ""
+        except OSError as exc:
+            return "failed", f"无法检查媒体库目录（{type(exc).__name__}）"
         if binding is None:
             return "failed", "所属目录绑定已移除或停用，无法验证媒体库目录"
         root = binding.library_root
-        target = os.path.abspath(lib_dir)
         if os.path.dirname(target) != os.path.abspath(root):
             return "failed", "登记的媒体库目录不是该绑定下的作品目录，拒绝移动"
         for other_key, other in (snapshot.get("items") or {}).items():
@@ -3489,12 +3759,6 @@ class ScrapeEngine:
                     and os.path.normcase(os.path.abspath(other_dir))
                     == os.path.normcase(target)):
                 return "shared", ""
-        try:
-            mode = os.lstat(target)
-        except FileNotFoundError:
-            return "already_missing", ""
-        except OSError as exc:
-            return "failed", f"无法检查媒体库目录（{type(exc).__name__}）"
         if stat.S_ISLNK(mode.st_mode) or not stat.S_ISDIR(mode.st_mode):
             return "failed", "登记的媒体库路径不是普通作品目录，拒绝移动"
         try:
@@ -3791,6 +4055,8 @@ class ScrapeEngine:
                 "status": status, "stage": stage, "reason": _one_line(reason),
                 "attempts": attempts, "next_retry": next_retry,
                 "updated_at": int(now), "manifest": manifest,
+                "manifest_revision": MANIFEST_REVISION if manifest
+                else int(old.get("manifest_revision") or 0),
                 "retry_manifest": manifest if status == "failed" else "",
                 "lib_dir": lib_dir or old.get("lib_dir", ""), "poster": poster or old.get("poster", ""),
                 "source_is_dir": bool(entry.is_dir),
@@ -3852,10 +4118,25 @@ class ScrapeEngine:
 
     def _fail(self, entry: DownloadEntry, stage: str, reason: str, attempts: int,
               *, code: str = "", manifest: str = "", lib_dir: str = "", meta: Optional[Dict[str, Any]] = None) -> None:
-        delay = min(300.0 * (2 ** max(attempts - 1, 0)), 86400.0)
+        text = f"{stage} {reason}".casefold()
+        transient = any(token in text for token in (
+            "timeout", "timed out", "超时", "connection", "连接断开",
+            "connectionreset", "connectionrefused", "网络异常", "网络或服务",
+            "network", "服务暂时", "临时", "限流", "429", "502", "503", "504",
+            "disk full", "no space left", "enospc", "稍后自动重试",
+        ))
+        auto_retry = transient and attempts < 3
+        delay = (2.0 if attempts <= 1 else 5.0) if auto_retry else 0.0
+        if transient and attempts >= 3:
+            reason = f"{reason}（已自动尝试 3 次仍失败）"
         self._record(entry, status="failed", stage=stage, reason=reason, attempts=attempts,
-                     next_retry=self.clock() + delay, code=code, manifest=manifest,
-                     lib_dir=lib_dir, meta=meta)
+                     next_retry=(self.clock() + delay) if auto_retry else 0, code=code, manifest=manifest,
+                     lib_dir=lib_dir, meta=meta,
+                     extra={"failure_stage": stage, "failure_reason": _one_line(reason),
+                            "auto_retried": max(0, attempts - 1),
+                            "retryable": bool(auto_retry),
+                            "next_step": ("已安排自动重试" if auto_retry else
+                                          "不会自动重试，请核对源或文件后手动重试")})
         self._log(f"{entry.label} 失败（{stage}）：{_one_line(reason)}", "warning")
 
     @staticmethod
@@ -3921,7 +4202,7 @@ class ScrapeEngine:
         options: List[Dict[str, str]] = [{
             "value": "use_source",
             "label": "使用此下载源替换媒体库",
-            "description": "将当前媒体库作品目录完整移入恢复区后，用此下载源重新生成硬链接和刮削文件；源文件不会被删除。",
+            "description": "把当前媒体库文件夹整个移到回收文件夹，再按这里的下载文件重新整理；下载的原视频不会被删除。",
         }]
         if existing:
             options.append({
@@ -4205,6 +4486,131 @@ class ScrapeEngine:
             if not _acquired:
                 self._end_task()
 
+    def prepare_canonical_asset_normalization(self) -> None:
+        """Queue the one-time v1 artwork/NFO normalization without touching tests' fresh states."""
+        snapshot = self.store.snapshot()
+        if "canonical_asset_revision" in snapshot:
+            return
+
+        def mutate(state):
+            if "canonical_asset_revision" not in state:
+                state["canonical_asset_revision"] = 0
+            return True
+
+        self.store.mutate(mutate)
+
+    def _actor_profiles_for_meta(self, meta):
+        """Fetch (or reuse) actress profiles for the actors on one work."""
+        if not isinstance(meta, dict):
+            return {}
+        profiles = {}
+        for actor in meta.get("actors") or []:
+            if not isinstance(actor, str) or not actor.strip():
+                continue
+            try:
+                profile = self._actor_profiles.get(actor)
+            except Exception as exc:
+                self._log(f"{actor} 女优资料读取失败：{type(exc).__name__}", "warning")
+                continue
+            if isinstance(profile, dict):
+                profiles[actor] = profile
+        return profiles
+
+    def _sync_actor_profiles(self, meta, profiles=None):
+        """Best-effort sync to existing, exactly-named Emby Person entries.
+
+        This is deliberately independent from work success: an unavailable
+        Wiki/Emby person never changes a movie's state or its files.
+        """
+        profiles = profiles if isinstance(profiles, dict) else self._actor_profiles_for_meta(meta)
+        if not profiles:
+            return {"updated": 0, "skipped": 0, "failed": 0}
+        totals = {"updated": 0, "skipped": 0, "failed": 0}
+        try:
+            from app.sdk.services import MediaServerHelper
+            services = MediaServerHelper().get_services(type_filter="emby") or {}
+        except Exception as exc:
+            self._log(f"女优资料同步跳过：无法读取 Emby 服务（{type(exc).__name__}）", "warning")
+            return totals
+        for service in services.values():
+            connection = emby_service_connection(service)
+            if not connection:
+                continue
+            result = sync_actor_profiles(
+                connection["host"], connection["apikey"], connection["username"], profiles)
+            for field in totals:
+                totals[field] += int(result.get(field) or 0)
+        if any(totals.values()):
+            self._log(
+                f"女优资料同步到 Emby：更新 {totals['updated']}，"
+                f"跳过/未匹配 {totals['skipped']}，失败 {totals['failed']}")
+        return totals
+
+    def normalize_existing_assets(self, compiled) -> int:
+        """One-time rewrite/cleanup for previously delivered adult records.
+
+        Only paths recorded by this plugin are touched.  Each record keeps its
+        video; its stored metadata is rewritten in the single canonical shape
+        and artwork is consolidated before legacy aliases are removed.
+        """
+        snapshot = self.store.snapshot()
+        if snapshot.get("canonical_asset_revision") == 2:
+            return 0
+        changed = 0
+        for key, row in (snapshot.get("items") or {}).items():
+            if not isinstance(row, dict) or row.get("status") != "done":
+                continue
+            binding = self._binding_for_row(compiled, row)
+            lib_dir = row.get("lib_dir")
+            files = row.get("files")
+            if binding is None or not isinstance(lib_dir, str) or not isinstance(files, dict):
+                continue
+            try:
+                if not os.path.isabs(lib_dir):
+                    continue
+                root = os.path.realpath(binding.library_root)
+                actual = os.path.realpath(lib_dir)
+                if os.path.commonpath([root, actual]) != root:
+                    continue
+                stems = []
+                for rel in files.values():
+                    normal = _safe_relative_file(rel)
+                    if normal and os.path.splitext(normal)[1].lower() in VIDEO_EXTS:
+                        stem = os.path.join(actual, os.path.splitext(normal)[0])
+                        if stem not in stems:
+                            stems.append(stem)
+                if not stems:
+                    continue
+                primary = artwork.primary_version_stem(stems)
+                if primary in stems:
+                    stems = [primary] + [stem for stem in stems if stem != primary]
+                meta = row.get("meta") if isinstance(row.get("meta"), dict) else None
+                code = str(row.get("code") or "")
+                profiles = self._actor_profiles_for_meta(meta) if meta else {}
+                if meta and meta.get("title") and code:
+                    try:
+                        thumbs = artwork.actor_thumbs(
+                            self.requester, meta, actual, root, profiles=profiles)
+                    except Exception:
+                        thumbs = {}
+                    artwork.write_metadata_files(
+                        actual, stems, meta, code, thumbs,
+                        root=root, profile="emby", episode_map=None)
+                else:
+                    canonicalize_work_assets(actual, stems, root)
+                if profiles:
+                    self._sync_actor_profiles(meta, profiles)
+                changed += 1
+            except Exception as exc:
+                self._log(f"{row.get('name') or key} 历史文件规范整理失败：{type(exc).__name__}", "warning")
+        def mark(state):
+            state["canonical_asset_revision"] = 2
+            return True
+        self.store.mutate(mark)
+        if changed:
+            self._log(f"历史刮削文件已按新规范整理 {changed} 条，媒体库视频未改动")
+        return changed
+
     def _run_locked(self, *, force: bool, limit: Optional[int], started: float) -> Dict[str, Any]:
         if not self.config.get("enabled"):
             return {"started": False, "message": "插件未启用"}
@@ -4228,6 +4634,11 @@ class ScrapeEngine:
             repaired_artwork = 0
             self._log(f"多版本封面别名修复中止（{type(exc).__name__}），下次扫描将继续",
                       "warning")
+        try:
+            normalized_assets = self.normalize_existing_assets(compiled)
+        except Exception as exc:
+            normalized_assets = 0
+            self._log(f"历史文件规范整理中止（{type(exc).__name__}）", "warning")
         entries: List[DownloadEntry] = []
         for binding in compiled.bindings:
             found, problems = discover_downloads(binding)
@@ -4238,6 +4649,7 @@ class ScrapeEngine:
         items = snapshot.get("items", {})
         now = self.clock()
         manifest_by_key: Dict[str, str] = {}
+        migrated_manifests: Dict[str, Tuple[str, str]] = {}
         for entry in entries:
             try:
                 manifest_by_key[entry.key] = manifest_of(entry)
@@ -4253,10 +4665,19 @@ class ScrapeEngine:
             if old.get("manifest") == manifest and old_status in (
                     "done", "unsupported", "skipped"):
                 continue
-            # Stored failed rows belong to an older manifest unless retry_manifest matches.
-            if not force and old_status == "failed" and old.get("retry_manifest") == manifest \
-                    and float(old.get("next_retry") or 0) > now:
+            # 0.3.38 及更早的完成记录没有清单版本。清单失配但源文件与已交付
+            # 媒体库仍是同一硬链接时，说明作品没有变化，只是历史清单需要迁移；
+            # 绝不能让这些旧片挤占新增文件的名额或触发整库重复刮削。
+            if old_status == "done" and not old.get("manifest_revision") \
+                    and delivered_links_intact(entry, old):
+                migrated_manifests[entry.key] = (str(old.get("manifest") or ""), manifest)
                 continue
+            # Stored failed rows belong to an older manifest unless retry_manifest matches.
+            if not force and old_status == "failed" and old.get("retry_manifest") == manifest:
+                # ``retryable`` is set by _fail.  Explicit misses and bad paths
+                # stay failed until the user presses retry or the download changes.
+                if not old.get("retryable", False) or float(old.get("next_retry") or 0) > now:
+                    continue
             if old_status == "choice_required" and old.get("manifest") == manifest:
                 decision = old.get("decision") if isinstance(old.get("decision"), dict) else {}
                 if decision.get("manifest") == manifest and decision.get("action") == "keep_library":
@@ -4266,6 +4687,17 @@ class ScrapeEngine:
                                  extra={"decision": decision})
                     continue
             active[entry.key] = (entry, manifest, old)
+
+        if migrated_manifests:
+            def commit_manifests(state):
+                stored = state.setdefault("items", {})
+                for key, (previous, current) in migrated_manifests.items():
+                    row = stored.get(key)
+                    if isinstance(row, dict) and row.get("status") == "done" \
+                            and str(row.get("manifest") or "") == previous:
+                        row["manifest"] = current
+                        row["manifest_revision"] = MANIFEST_REVISION
+            self.store.mutate(commit_manifests)
 
         # Detect same-code candidates before any network lookup or file write.
         # Every ambiguous candidate stays in a distinct waiting state until
@@ -4309,15 +4741,31 @@ class ScrapeEngine:
                 waiting += 1
                 continue
             todo.append((entry, manifest, old))
-        todo.sort(key=lambda item: (float(item[2].get("next_retry") or 0)
-                                    if item[2].get("retry_manifest") == item[1] else 0, item[0].key))
-        max_items = self.config["run_limit"] if limit is None else max(1, min(int(limit), 50))
+        def _scan_order(item):
+            entry, manifest, old = item
+            # 新文件优先于待重试和历史条目，避免历史积压把刚下载的文件
+            # 永远挡在每轮 run_limit 的窗口之外。
+            if not old.get("manifest") or old.get("status") == "pending":
+                priority = 0
+            elif old.get("retry_manifest") == manifest \
+                    or old.get("status") == "choice_required":
+                priority = 1
+            else:
+                priority = 2
+            retry_at = float(old.get("next_retry") or 0) \
+                if old.get("retry_manifest") == manifest else 0
+            return (priority, retry_at, entry.key)
+
+        todo.sort(key=_scan_order)
+        max_items = self.config["run_limit"] if limit is None else max(
+            MIN_RUN_LIMIT, min(int(limit), MAX_RUN_LIMIT))
         batch = todo[:max_items]
         summary = {"processed": 0, "done": 0, "failed": 0, "unsupported": 0,
                    "not_found": 0, "scanned": len(entries), "busy": False,
                    "waiting": waiting,
                    "migrated_versions": migrated_versions,
-                   "repaired_artwork": repaired_artwork}
+                   "repaired_artwork": repaired_artwork,
+                   "normalized_assets": normalized_assets}
         lookup_cache: Dict[str, Any] = {}
         abort = False
         for entry, manifest, old in batch:
@@ -4485,12 +4933,36 @@ class ScrapeEngine:
                 summary["done"] += 1
                 rel_files = {os.path.relpath(src, entry.path if entry.is_dir else os.path.dirname(entry.path)):
                              rel for src, rel in plan.dest_rels.items()}
+                cover_extra: Dict[str, Any] = {}
+                if poster:
+                    cover_extra["cover_managed_by"] = "raccoonadult"
+                    # 官方成品图/官方原图才视为当前封面管线产物；预览与抽帧
+                    # 只是临时兜底，不盖版本戳，后续巡检会继续换成官方图。
+                    if poster != "frame" and not str(poster).endswith("-preview"):
+                        cover_extra["cover_pipeline_rev"] = COVER_PIPELINE_REVISION
+                        digest = _poster_digest(
+                            os.path.join(plan.lib_dir, name) for name in plan.stems)
+                        if digest:
+                            cover_extra["cover_fingerprint"] = digest
+                cover_extra.update(self._delivered_stats(plan))
                 self._record(entry, status="done", stage="完成", code=code, meta=meta, manifest=manifest,
                              lib_dir=plan.lib_dir, poster=poster or "", attempts=0,
                              files=rel_files, summary_cache_error=summary_diagnostics.get(
-                                 "summary_cache_error", ""))
+                                 "summary_cache_error", ""), extra=cover_extra)
                 self._log(f"{entry.label} → {code}：已入库，标题《{_one_line(meta.get('title'), 80)}》"
                           + (f"，海报 {poster}" if poster else ""))
+
+        # 旧版本封面（含被误标成 primary 的抽帧）分批替换为官方成品图。
+        # 每批逐张落盘，失败记录冷却；下一轮先处理未修复的作品；
+        # 已修复条目不再重复请求，也不阻塞本轮的摘要维护。
+        cover_maintained = {"attempted": 0, "updated": 0, "failed": 0}
+        if not self._stop.is_set() and not abort:
+            try:
+                cover_maintained = self.refresh_covers(
+                    limit=COVER_REPAIR_BATCH_SIZE, _acquired=True, _automatic=True)
+            except Exception as exc:
+                self._log(f"自动修复旧封面中止（{type(exc).__name__}），下次扫描将继续",
+                          "warning")
 
         # Complete synopsis maintenance is part of the normal scheduled scan,
         # not a separate manual operation.  We still hold ``_active`` here;
@@ -4515,7 +4987,10 @@ class ScrapeEngine:
                    "summary_attempted": int(maintained.get("attempted") or 0),
                    "summary_updated": int(maintained.get("updated") or 0),
                    "summary_failed": int(maintained.get("failed") or 0),
-                   "summary_skipped": int(maintained.get("skipped") or 0)}
+                   "summary_skipped": int(maintained.get("skipped") or 0),
+                   "cover_attempted": int(cover_maintained.get("attempted") or 0),
+                   "cover_updated": int(cover_maintained.get("updated") or 0),
+                   "cover_failed": int(cover_maintained.get("failed") or 0)}
             state["last_run"] = run
             stats = state.setdefault("stats", {"runs": 0, "linked": 0, "failed": 0})
             stats["runs"] = int(stats.get("runs") or 0) + 1
@@ -5334,7 +5809,9 @@ class ScrapeEngine:
                 tool_runner=self.tool_runner, alias_out=artwork_aliases)
             if extracted:
                 poster = "frame"
-        thumbs = artwork.actor_thumbs(self.requester, meta, plan.lib_dir, root)
+        profiles = self._actor_profiles_for_meta(meta)
+        thumbs = artwork.actor_thumbs(
+            self.requester, meta, plan.lib_dir, root, profiles=profiles)
         # plan.episode_map is keyed by bare stems, while artwork expects the
         # same absolute stems it receives in ``stems`` (otherwise TV-form NFO
         # targets are relative paths and fail the library-root safety check).
@@ -5353,9 +5830,36 @@ class ScrapeEngine:
             plan.lib_dir, stems, meta, code, thumbs, root=root, profile=profile,
             episode_map=episode_map, replace_root_aliases=replace_root_aliases)
         artwork_aliases.extend(written or ())
+        if profiles:
+            self._sync_actor_profiles(meta, profiles)
+        _sync_cover_hardlinks(
+            binding, plan.lib_dir,
+            ((source, os.path.join(plan.lib_dir, normal), normal)
+             for source, relative in plan.dest_rels.items()
+             if (normal := _safe_relative_file(relative)) is not None))
         self._remove_stale_delivery(
             plan, root, stale_owned, extra_protected=artwork_aliases)
         return poster
+
+    @staticmethod
+    def _delivered_stats(plan: DestinationPlan) -> Dict[str, Any]:
+        """Describe the hard-link delivery that just completed in this plan."""
+        total_size = 0
+        for relative in sorted(set(plan.dest_rels.values())):
+            normal = _safe_relative_file(relative)
+            if normal is None:
+                return {}
+            target = os.path.normpath(os.path.join(plan.lib_dir, normal))
+            if not is_within(target, plan.lib_dir, include_root=False):
+                return {}
+            try:
+                info = os.lstat(target)
+            except OSError:
+                return {}
+            if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                return {}
+            total_size += int(info.st_size)
+        return {"total_size": total_size, "link_mode": "link"}
 
     def _remove_stale_delivery(self, plan: DestinationPlan, root: str,
                                stale_rels: Iterable[str], *,

@@ -372,7 +372,10 @@ def _serialize_nfo_doc(meta, code, actor_thumbs, root, episode=None,
         parts.append(f"<episode>{int(episode[1])}</episode>")
     plot = str(meta.get("plot") or "").strip()
     if plot:
-        parts.append(f"<plot>{_xml_safe(plot)}</plot><outline>{_xml_safe(plot)}</outline>")
+        safe_plot = _xml_safe(plot)
+        # Emby reads summary; Kodi/MoviePilot and other clients read plot.
+        # Keep both useful fields, but never write the obsolete outline copy.
+        parts.append(f"<plot>{safe_plot}</plot><summary>{safe_plot}</summary>")
     date = str(meta.get("date") or "")
     date_ok = False
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):

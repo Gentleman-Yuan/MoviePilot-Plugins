@@ -2,6 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   DEFAULT_FEATURES,
+  DEFAULT_RUN_LIMIT,
+  DEFAULT_SCAN_INTERVAL,
+  MAX_RUN_LIMIT,
+  MAX_SCAN_INTERVAL,
   canonicalMetaTubeUrl,
   canonicalSignature,
   canonicalizeSettings,
@@ -131,4 +135,16 @@ test('features omitted from an older stored config fall back to backend defaults
   assert.equal(wanted.translation_engine, 'baidu')
   assert.equal(wanted.scan_interval, 7)
   assert.equal(wanted.run_limit, 3)
+})
+
+test('new installs poll the in-memory signal every 2 seconds and handle up to 20 items per batch', () => {
+  const wanted = canonicalizeSettings({ bindings: [] })
+  assert.equal(wanted.scan_interval, DEFAULT_SCAN_INTERVAL)
+  assert.equal(wanted.scan_interval, 2)
+  assert.equal(wanted.run_limit, DEFAULT_RUN_LIMIT)
+  assert.equal(wanted.run_limit, 20)
+  assert.equal(MAX_SCAN_INTERVAL, 3600)
+  assert.equal(MAX_RUN_LIMIT, 200)
+  assert.equal(canonicalizeSettings({ scan_interval: 5000, run_limit: 5000 }).run_limit, 200)
+  assert.equal(canonicalizeSettings({ scan_interval: 0, run_limit: 0 }).scan_interval, 1)
 })

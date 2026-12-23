@@ -23,6 +23,8 @@ from .adult import (adult_category_of, adult_code_conflict,
                     western_fallback_meta, western_identity_name,
                     western_parse_name, western_performer_candidates,
                     western_site_hint)
+from .actor_profiles import emby_service_connection, sync_actor_profiles
+from .artwork_canonical import canonicalize_work_assets
 from .common import (FALLBACK_RETRY_SECONDS, PLOT_RETRY_DELAYS, _PREFETCH_UNSET,
                      _pass_serialized, _state_guard, logger)
 from .javdb import (JavDBClient, JavDBError, JavDBOutcomeKind,
@@ -1283,7 +1285,12 @@ class AdultScrapeMixin:
                      for stem in stems]
             return {stem: assignment for stem, assignment
                     in zip(stems, episode_assignments(names))}
-        return None
+        # Every other multi-video landing is one series as well.  The old
+        # movie-per-file shape duplicated cards and metadata for the same
+        # work.  Assign deterministic episode numbers from local names.
+        names = [self._adult_classification_name(stem) for stem in stems]
+        return {stem: assignment for stem, assignment
+                in zip(stems, episode_assignments(names))}
 
     def _adult_cover_stems(self, lib_dir, stems):
         """The stems cover placement should target: a TV-form
@@ -1330,7 +1337,6 @@ class AdultScrapeMixin:
                 serialize_episode_nfo(
                     meta, code, season, episode, thumbs).encode("utf-8"))
             verify_written_file(target, root)
-        self._adult_alias_series_images(lib_dir)
 
     def _adult_alias_series_images(self, lib_dir):
         """Expose a TV-form work's series artwork under the
@@ -1379,7 +1385,6 @@ class AdultScrapeMixin:
         """
         payload = nfo_text.encode("utf-8")
         profile = getattr(self, "_media_profile", "feiniu")
-        write_emby = profile == "emby"
         # The video-named NFO is written under every profile: Feiniu
         # reads only it, and Emby reads it as well.
         first = None
@@ -1400,20 +1405,68 @@ class AdultScrapeMixin:
                     target, self._adult_library_root,
                     (first_stat.st_dev, first_stat.st_ino))
         legacy = os.path.join(lib_dir, "movie.nfo")
-        if write_emby and stems and first is not None:
-            os.makedirs(lib_dir, exist_ok=True)
-            if os.path.lexists(legacy):
-                os.unlink(legacy)
-            os.link(first, legacy)
-            first_stat = os.lstat(first)
-            verify_written_file(
-                legacy, self._adult_library_root,
-                (first_stat.st_dev, first_stat.st_ino))
-        elif os.path.lexists(legacy):
+        if os.path.lexists(legacy):
             try:
                 os.unlink(legacy)
             except OSError:
                 logger.warning("浣熊 成人旧 movie.nfo 清理失败")
+
+    def _adult_actor_profile(self, actor):
+        """An actress's cached public biography/portrait, or None.
+
+        This is metadata-only: it never changes plugin UI state and is
+        shared by the local avatar pool and the Emby Person sync.
+        """
+        cache = getattr(self, "_actor_profiles", None)
+        if cache is None or not actor:
+            return None
+        try:
+            return cache.get(actor)
+        except Exception as exc:
+            logger.warning(f"浣熊 女优资料读取失败 {actor}: {type(exc).__name__}")
+            return None
+
+    def _adult_sync_actor_profiles(self, meta):
+        """Push actress portraits/biographies to enabled Emby Persons.
+
+        Runs only after the title's NFO write succeeded. Best-effort: an
+        unavailable MediaServerHelper or Emby must never fail a scrape.
+        """
+        if not self._side_effects_allowed():
+            return
+        actors = []
+        for actor in meta.get("actors") or []:
+            actor = str(actor or "").strip()
+            if actor and actor not in actors:
+                actors.append(actor)
+        if not actors:
+            return
+        profiles = {}
+        for actor in actors:
+            profile = self._adult_actor_profile(actor)
+            if profile and (profile.get("overview")
+                            or profile.get("image_url")):
+                profiles[actor] = profile
+        if not profiles:
+            return
+        try:
+            from app.sdk.services import MediaServerHelper
+            services = MediaServerHelper().get_services(type_filter="emby")
+        except Exception as exc:
+            logger.debug(f"浣熊 女优资料同步跳过：Emby 服务不可用 "
+                         f"({type(exc).__name__})")
+            return
+        for service_name, service in (services or {}).items():
+            try:
+                connection = emby_service_connection(service)
+                if not connection:
+                    continue
+                sync_actor_profiles(
+                    connection["host"], connection["apikey"],
+                    connection["username"], profiles)
+            except Exception as exc:
+                logger.warning(f"浣熊 女优资料同步异常 "
+                               f"{service_name or 'Emby'}: {type(exc).__name__}")
 
     def _adult_write_metadata(self, lib_dir, stems, meta, code, thumbs):
         """Serialize and write the NFOs for one title under the active
@@ -1434,9 +1487,18 @@ class AdultScrapeMixin:
             # part (RT34).
             self._adult_write_tv_nfos(
                 lib_dir, episode_map, meta, code, thumbs)
-            return
-        self._adult_write_nfos(
-            lib_dir, stems, serialize_nfo(meta, code, thumbs))
+        else:
+            self._adult_write_nfos(
+                lib_dir, stems, serialize_nfo(meta, code, thumbs))
+        try:
+            canonicalize_work_assets(
+                lib_dir, stems, self._adult_library_root)
+        except Exception as exc:
+            logger.warning(f"浣熊 规范图片落盘失败: {type(exc).__name__}: {exc}")
+        try:
+            self._adult_sync_actor_profiles(meta)
+        except Exception as exc:
+            logger.warning(f"浣熊 女优资料同步未执行: {type(exc).__name__}")
 
     def _adult_residue_conclusion(self, name):
         """The JavDB residue lookup for one code-less title

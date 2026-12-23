@@ -42,7 +42,7 @@ from .metadata import CoverFetchError
 _DELIVERED_SIDECAR_SUFFIXES = ("-poster.jpg", "-fanart.jpg",
                                ".nfo", ".jpg")
 _DELIVERED_FOLDER_FILES = ("movie.nfo", "tvshow.nfo", "poster.jpg",
-                           "folder.jpg", "backdrop.jpg")
+                           "folder.jpg", "fanart.jpg", "backdrop.jpg")
 
 
 class AdultMixin:
@@ -1339,9 +1339,6 @@ class AdultMixin:
         unlinks the Feiniu name there). Movie form: per-stem
         NFO/poster/jacket, plus the Emby profile's fanart,
         movie.nfo and folder-level names."""
-        from .mediaprofile import PROFILE_EMBY
-        emby = getattr(self, "_media_profile", "feiniu") \
-            == PROFILE_EMBY
         expected = set()
         for pair in (self._state.get("adult_links", {})
                      or {}).values():
@@ -1354,30 +1351,12 @@ class AdultMixin:
         episode_map = self._adult_episode_map(lib_dir, stems)
         if episode_map:
             expected.add(os.path.join(lib_dir, "tvshow.nfo"))
-            for stem in episode_map:
-                expected.add(stem + ".nfo")
-            series = os.path.join(
-                lib_dir,
-                os.path.basename(os.path.normpath(lib_dir)))
-            expected.add(series + "-poster.jpg")
-            if emby:
-                expected.add(series + "-fanart.jpg")
-            else:
-                expected.add(series + ".jpg")
-            for art in ("poster.jpg", "folder.jpg", "backdrop.jpg"):
-                expected.add(os.path.join(lib_dir, art))
-        else:
-            for stem in stems:
-                expected.add(stem + ".nfo")
-                expected.add(stem + "-poster.jpg")
-                expected.add(stem + ".jpg")
-                if emby:
-                    expected.add(stem + "-fanart.jpg")
-            if emby:
-                expected.add(os.path.join(lib_dir, "movie.nfo"))
-                for art in ("poster.jpg", "folder.jpg",
-                            "backdrop.jpg"):
-                    expected.add(os.path.join(lib_dir, art))
+        for stem in stems:
+            expected.add(stem + ".nfo")
+        # One fixed folder-level poster/backdrop set for both movie and
+        # series form.  The backdrop is optional and may not exist.
+        for art in ("poster.jpg", "backdrop.jpg"):
+            expected.add(os.path.join(lib_dir, art))
         return {os.path.normpath(path) for path in expected}
 
     def _adult_plugin_attributable(self, lib_dir, path,

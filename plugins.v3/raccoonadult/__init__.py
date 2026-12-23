@@ -10,7 +10,8 @@ from app.sdk.plugin import _PluginBase
 from starlette.responses import Response
 
 from .bindings import effective_specs, legacy_binding_spec, raw_specs
-from .engine import ScrapeEngine, normalize_config
+from .engine import (DEFAULT_RUN_LIMIT, DEFAULT_SCAN_INTERVAL, MAX_RUN_LIMIT,
+                     MIN_RUN_LIMIT, ScrapeEngine, normalize_config)
 from .mediaprofile import normalize_profile
 from .metatube_features import DEFAULT_FEATURES
 from .watch import DirectoryWatcher
@@ -28,8 +29,8 @@ DEFAULT_CONFIG = {
     "tpdb_token": "",
     "bindings": [],
     "media_profile": "feiniu",
-    "scan_interval": 5,
-    "run_limit": 5,
+    "scan_interval": DEFAULT_SCAN_INTERVAL,
+    "run_limit": DEFAULT_RUN_LIMIT,
     **DEFAULT_FEATURES,
 }
 
@@ -38,7 +39,7 @@ class RaccoonAdult(_PluginBase):
     plugin_name = "浣熊成人刮削增强版"
     plugin_desc = "JavDB / MetaTube / ThePornDB 多源刮削，多下载/媒体库目录绑定，硬链接入库"
     plugin_icon = "raccoonadult.png"
-    plugin_version = "0.3.33"
+    plugin_version = "0.3.58"
     plugin_author = "Gentleman-Yuan"
     author_url = "https://github.com/Gentleman-Yuan/MoviePilot-Plugins"
     plugin_config_prefix = "raccoonadult_"
@@ -181,6 +182,11 @@ class RaccoonAdult(_PluginBase):
         self._enabled = enabled
         self._view_config = view
         self._engine = engine
+        if engine is not None and enabled:
+            try:
+                engine.prepare_canonical_asset_normalization()
+            except Exception as exc:
+                logger.warning(f"浣熊 历史文件规范整理排队失败：{type(exc).__name__}: {exc}")
         self._stop_owned_watcher(getattr(self, "_watcher", None))
         roots: List[str] = []
         for binding in view.get("bindings") or []:
@@ -198,6 +204,9 @@ class RaccoonAdult(_PluginBase):
             except Exception as exc:
                 logger.warning(f"浣熊 目录事件监听启动失败：{type(exc).__name__}: {exc}")
         self._watcher = watcher
+        # 插件重载/容器重启期间落盘的文件不会产生 watcher 事件；启动后补一次
+        # 扫描，已有且清单未变的完成记录会被直接跳过。
+        self._startup_scan_pending = watcher is not None
 
     def _persist_javdb_token(self, token: Optional[str]) -> None:
         """Persist a JavDB token generated (or invalidated) by the client.
@@ -263,7 +272,8 @@ class RaccoonAdult(_PluginBase):
         return [{
             "id": "RaccoonAdultTick", "name": "浣熊多源刮削新增监听触发",
             "trigger": "interval", "func": self._scheduled_tick,
-            "kwargs": {"seconds": int(self._view_config.get("scan_interval") or 5)},
+            "kwargs": {"seconds": int(
+                self._view_config.get("scan_interval") or DEFAULT_SCAN_INTERVAL)},
         }]
 
     def _scheduled_tick(self) -> None:
@@ -273,15 +283,25 @@ class RaccoonAdult(_PluginBase):
             if self._engine.running:
                 return
             watcher = self._watcher
-            if watcher is None or not watcher.changed():
+            if watcher is None:
+                return
+            last_run = self._engine.status(include_items=False).get("last_run") or {}
+            try:
+                backlog = not bool(last_run.get("aborted")) and (
+                    int(last_run.get("todo") or 0) > int(last_run.get("processed") or 0))
+            except (TypeError, ValueError):
+                backlog = False
+            startup = bool(getattr(self, "_startup_scan_pending", False))
+            if not watcher.changed() and not backlog and not startup:
                 return
             started = self._engine.start_run()
             if started.get("started"):
+                self._startup_scan_pending = False
                 watcher.acknowledge()
             elif self._engine.retired:
                 return
             else:
-                logger.info(f"浣熊 检测到新增视频，但暂未启动整理：{started.get('message')}")
+                logger.info(f"浣熊 检测到待扫描视频或未完成批次，但暂未启动整理：{started.get('message')}")
         except Exception as exc:
             logger.error(f"浣熊 新增监听调度异常：{type(exc).__name__}: {exc}")
 
@@ -333,6 +353,8 @@ class RaccoonAdult(_PluginBase):
              "auth": "bear", "summary": "处理同番号待选择记录：使用下载源或保留媒体库"},
             {"path": "/items", "endpoint": self.api_delete, "methods": ["DELETE"],
              "auth": "bear", "summary": "删除刮削记录；独占媒体库目录默认移入恢复区"},
+            {"path": "/items/batch-delete", "endpoint": self.api_batch_delete, "methods": ["POST"],
+             "auth": "bear", "summary": "批量删除刮削记录；独占媒体库目录默认移入恢复区"},
             {"path": "/orphans", "endpoint": self.api_orphans, "methods": ["GET"],
              "auth": "bear", "summary": "只读检查无刮削记录的媒体库目录"},
             {"path": "/orphans/repair", "endpoint": self.api_repair_orphans, "methods": ["POST"],
@@ -342,7 +364,7 @@ class RaccoonAdult(_PluginBase):
             {"path": "/search", "endpoint": self.api_search, "methods": ["POST"],
              "auth": "bear", "summary": "搜索多源候选影片"},
             {"path": "/candidate", "endpoint": self.api_candidate, "methods": ["POST"],
-             "auth": "bear", "summary": "只读获取候选影片详情以比较标题、简介和演员"},
+            "auth": "bear", "summary": "只读获取候选影片详情以比较标题与简介"},
             {"path": "/manual_match", "endpoint": self.api_manual_match, "methods": ["POST"],
              "auth": "bear", "summary": "按指定番号或候选条目重新匹配"},
             {"path": "/settings", "endpoint": self.api_settings, "methods": ["GET"],
@@ -488,7 +510,8 @@ class RaccoonAdult(_PluginBase):
         body = payload if isinstance(payload, dict) else {}
         limit = body.get("limit")
         try:
-            limit = None if limit in (None, "") else max(1, min(int(limit), 50))
+            limit = None if limit in (None, "") else max(
+                MIN_RUN_LIMIT, min(int(limit), MAX_RUN_LIMIT))
         except (TypeError, ValueError):
             return {"started": False, "message": "单轮条数必须是整数"}
         return self._engine.start_run(force=bool(body.get("force")), limit=limit)
@@ -543,11 +566,55 @@ class RaccoonAdult(_PluginBase):
         body = payload or {}
         delete_source = body.get("delete_source", False)
         delete_destination = body.get("delete_destination", False)
-        if not isinstance(delete_source, bool) or not isinstance(delete_destination, bool):
+        delete_shared_destination = body.get("delete_shared_destination", False)
+        record_only = body.get("record_only", False)
+        if (not isinstance(delete_source, bool)
+                or not isinstance(delete_destination, bool)
+                or not isinstance(delete_shared_destination, bool)
+                or not isinstance(record_only, bool)):
             return fail("是否删除文件的参数必须是布尔值")
+        if record_only and (delete_source or delete_destination
+                            or delete_shared_destination):
+            return fail("仅移除记录不能同时删除源文件或媒体库文件")
         result = self._engine.delete(
             body.get("key") if isinstance(body.get("key"), str) else "",
-            delete_source=delete_source, delete_destination=delete_destination)
+            delete_source=delete_source, delete_destination=delete_destination,
+            delete_shared_destination=delete_shared_destination,
+            record_only=record_only)
+        return {"success": bool(result.get("success")),
+                "message": str(result.get("message") or ""), "data": result}
+
+    def api_batch_delete(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        def fail(message: str) -> Dict[str, Any]:
+            return {"success": False, "message": message,
+                    "data": {"success": False, "queued": False, "message": message,
+                             "total": 0, "deleted": 0, "failed": 0,
+                             "deleted_keys": [], "failures": []}}
+
+        if self._engine is None:
+            return fail("引擎尚未初始化")
+        if not isinstance(payload, dict):
+            return fail("批量删除参数格式无效")
+        keys = payload.get("keys")
+        if (not isinstance(keys, list) or not keys
+                or not all(isinstance(key, str) and key.strip() for key in keys)):
+            return fail("keys 必须是由非空字符串组成的记录键列表")
+        delete_source = payload.get("delete_source", False)
+        delete_destination = payload.get("delete_destination", False)
+        delete_shared_destination = payload.get("delete_shared_destination", False)
+        record_only = payload.get("record_only", False)
+        if (not isinstance(delete_source, bool)
+                or not isinstance(delete_destination, bool)
+                or not isinstance(delete_shared_destination, bool)
+                or not isinstance(record_only, bool)):
+            return fail("是否删除文件的参数必须是布尔值")
+        if record_only and (delete_source or delete_destination
+                            or delete_shared_destination):
+            return fail("仅移除记录不能同时删除源文件或媒体库文件")
+        result = self._engine.delete_many(
+            keys, delete_source=delete_source, delete_destination=delete_destination,
+            delete_shared_destination=delete_shared_destination,
+            record_only=record_only)
         return {"success": bool(result.get("success")),
                 "message": str(result.get("message") or ""), "data": result}
 

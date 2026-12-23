@@ -34,6 +34,7 @@ try:  # package import
                         serialize_tvshow_nfo)
     from .facedetect import detect_faces
     from .safety import SafetyError, validate_path, verify_written_file
+    from .artwork_canonical import canonicalize_work_assets
 except ImportError:  # standalone import for offline unit tests
     import metadata as _metadata
     from adult import (atomic_write_bytes, frame_candidate_timestamps,
@@ -41,6 +42,7 @@ except ImportError:  # standalone import for offline unit tests
                        serialize_tvshow_nfo)
     from facedetect import detect_faces
     from safety import SafetyError, validate_path, verify_written_file
+    from artwork_canonical import canonicalize_work_assets
 
 logger = logging.getLogger(__name__)
 
@@ -575,6 +577,8 @@ def place_metatube_cover(requester, lib_dir, stems, root, profile="feiniu",
         poster_bytes, poster_source = override, "primary"
         backdrop_bytes = backdrop or poster_bytes
         first = {}
+        wrote_any = False
+        wrote_poster = False
         for stem in stems:
             for suffix, payload in (("-poster.jpg", poster_bytes),
                                     (".jpg", backdrop_bytes)):
@@ -594,19 +598,25 @@ def place_metatube_cover(requester, lib_dir, stems, root, profile="feiniu",
                     atomic_write_bytes(target, payload)
                     verify_written_file(target, root)
                     first[suffix] = target
+                    wrote_any = True
+                    wrote_poster = wrote_poster or suffix == "-poster.jpg"
                 elif not os.path.lexists(target):
                     os.makedirs(os.path.dirname(target), exist_ok=True)
                     if suffix not in first:
                         atomic_write_bytes(target, payload)
                         verify_written_file(target, root)
                         first[suffix] = target
+                        wrote_any = True
+                        wrote_poster = wrote_poster or suffix == "-poster.jpg"
                     else:
                         _link_verified(first[suffix], target, root, replace=False)
         for index, stem in enumerate(stems):
             _alias_emby_images(lib_dir, stem, root, profile,
                                folder_aliases=(index == 0), alias_out=alias_out)
         _cleanup_feiniu_folder(lib_dir, root, profile)
-        return poster_source
+        # 普通投递遇到已有海报时一个字节都没写，不能把旧图（可能是抽帧）
+        # 重新标记成官方 primary。只有调用方要求刷新或确实写入才报告来源。
+        return poster_source if (refresh_existing or wrote_poster) else None
     if not isinstance(cover_url, str) or not cover_url.strip():
         return None
     cover_url = cover_url.strip()
@@ -633,6 +643,8 @@ def place_metatube_cover(requester, lib_dir, stems, root, profile="feiniu",
     # Place <stem>-poster.jpg and <stem>.jpg without replacing existing files,
     # unless this is the explicit repair path for previously placed artwork.
     first = {}
+    wrote_any = False
+    wrote_poster = False
     for stem in stems:
         for suffix, payload in (("-poster.jpg", poster_bytes),
                                 (".jpg", backdrop_bytes)):
@@ -645,6 +657,8 @@ def place_metatube_cover(requester, lib_dir, stems, root, profile="feiniu",
                 atomic_write_bytes(target, payload)
                 verify_written_file(target, root)
                 first[suffix] = target
+                wrote_any = True
+                wrote_poster = wrote_poster or suffix == "-poster.jpg"
                 continue
             if os.path.lexists(target):
                 continue
@@ -653,6 +667,8 @@ def place_metatube_cover(requester, lib_dir, stems, root, profile="feiniu",
                 atomic_write_bytes(target, payload)
                 verify_written_file(target, root)
                 first[suffix] = target
+                wrote_any = True
+                wrote_poster = wrote_poster or suffix == "-poster.jpg"
             else:
                 _link_verified(first[suffix], target, root, replace=False)
 
@@ -660,7 +676,7 @@ def place_metatube_cover(requester, lib_dir, stems, root, profile="feiniu",
         _alias_emby_images(lib_dir, stem, root, profile,
                            folder_aliases=(index == 0), alias_out=alias_out)
     _cleanup_feiniu_folder(lib_dir, root, profile)
-    return source
+    return source if (refresh_existing or wrote_poster) else None
 
 
 def place_preview_poster(requester, lib_dir, stems, root, profile="feiniu",
@@ -680,6 +696,7 @@ def place_preview_poster(requester, lib_dir, stems, root, profile="feiniu",
         return None
     poster_bytes, source, _detail = selected
     first = {}
+    wrote_any = False
     for stem in stems:
         for suffix in ("-poster.jpg", ".jpg"):
             target = stem + suffix
@@ -691,13 +708,14 @@ def place_preview_poster(requester, lib_dir, stems, root, profile="feiniu",
                 atomic_write_bytes(target, poster_bytes)
                 verify_written_file(target, root)
                 first[suffix] = target
+                wrote_any = True
             else:
                 _link_verified(first[suffix], target, root, replace=False)
     for index, stem in enumerate(stems):
         _alias_emby_images(lib_dir, stem, root, profile,
                            folder_aliases=(index == 0), alias_out=alias_out)
     _cleanup_feiniu_folder(lib_dir, root, profile)
-    return source
+    return source if wrote_any else None
 
 
 # ---------------------------------------------------------------------------
@@ -971,14 +989,15 @@ def extract_frame_poster(source_video, lib_dir, stems, root, profile="feiniu",
         if not built:
             return None
         poster, fanart, has_face = built
+        wrote_any = False
         for stem in stems:
-            _write_new_image(stem + "-poster.jpg", poster, root)
-            _write_new_image(stem + ".jpg", fanart, root)
+            wrote_any = _write_new_image(stem + "-poster.jpg", poster, root) or wrote_any
+            wrote_any = _write_new_image(stem + ".jpg", fanart, root) or wrote_any
         for index, stem in enumerate(stems):
             _alias_emby_images(lib_dir, stem, root, profile,
                                folder_aliases=(index == 0), alias_out=alias_out)
         _cleanup_feiniu_folder(lib_dir, root, profile)
-        return {"face": has_face}
+        return {"face": has_face} if wrote_any else None
     except Exception as exc:
         logger.warning("抽帧海报失败，不影响元数据: %s: %s",
                        type(exc).__name__, exc)
@@ -1048,7 +1067,7 @@ def _http_url(value):
     return text
 
 
-def prepare_actor_thumbs(requester, meta, lib_dir, root):
+def prepare_actor_thumbs(requester, meta, lib_dir, root, *, profiles=None):
     """Resolve reusable thumbs and download missing avatar bytes in memory.
 
     MetaTube normally carries no avatar URLs; in that case only an
@@ -1073,10 +1092,22 @@ def prepare_actor_thumbs(requester, meta, lib_dir, root):
         if pooled:
             thumbs[actor] = pooled
             continue
-        url = _http_url(avatars.get(actor))
-        if not url:
-            continue
-        data = _fetch_or_none(url, requester)
+        profile = (profiles or {}).get(actor) if isinstance(profiles, dict) else None
+        profile_url = _http_url((profile or {}).get("image_url"))
+        data = None
+        if profile_url:
+            # Wikipedia portraits are not MetaTube's obfuscated CDN images,
+            # so they must never pass through the MetaTube XOR decoder.
+            try:
+                from .actor_profiles import fetch_profile_image
+                data = fetch_profile_image(profile_url)
+            except Exception as exc:
+                logger.warning("女优维基头像下载失败 %s: %s", actor, type(exc).__name__)
+        if not data:
+            url = _http_url(avatars.get(actor))
+            if not url:
+                continue
+            data = _fetch_or_none(url, requester)
         if not data or not _valid_avatar(data):
             continue
         target = os.path.join(actors_dir, _actor_filename(actor))
@@ -1102,14 +1133,15 @@ def commit_actor_thumbs(root, thumbs, pending):
             logger.warning("演员头像写池失败 %s: %s", actor, exc)
 
 
-def actor_thumbs(requester, meta, lib_dir, root):
-    """Resolve actor thumbnails from the local pool or meta.actor_avatars.
+def actor_thumbs(requester, meta, lib_dir, root, *, profiles=None):
+    """Resolve actor thumbnails from the local pool, Wiki profiles, or MetaTube.
 
-    MetaTube normally carries no avatar URLs; in that case only an
-    already-pooled local photo is reused, otherwise the actor is skipped.
-    Nothing here ever searches JavDB or any other metadata source.
+    The profile image is an optional fallback after the pooled photo, and its
+    failure never blocks metadata delivery.  A pooled photo always wins so
+    repeated scrapes do not churn existing actor thumbnails.
     """
-    thumbs, pending = prepare_actor_thumbs(requester, meta, lib_dir, root)
+    thumbs, pending = prepare_actor_thumbs(
+        requester, meta, lib_dir, root, profiles=profiles)
     commit_actor_thumbs(root, thumbs, pending)
     return thumbs
 
@@ -1128,26 +1160,15 @@ def write_movie_nfos(lib_dir, stems, nfo_text, root, profile="feiniu"):
     stems = [str(stem) for stem in (stems or [])]
     payload = nfo_text.encode("utf-8") if isinstance(nfo_text, str) else bytes(nfo_text)
     written = []
-    first = None
     for stem in stems:
         target = stem + ".nfo"
         _validate(target, root)
         os.makedirs(os.path.dirname(target), exist_ok=True)
-        if first is None:
-            atomic_write_bytes(target, payload)
-            verify_written_file(target, root)
-            first = target
-            written.append(target)
-        else:
-            _link_verified(first, target, root)
-            written.append(target)
+        atomic_write_bytes(target, payload)
+        verify_written_file(target, root)
+        written.append(target)
     legacy = os.path.join(lib_dir, "movie.nfo")
-    if _profile(profile) == _EMBY and first is not None:
-        _validate(legacy, root)
-        os.makedirs(lib_dir, exist_ok=True)
-        _link_verified(first, legacy, root)
-        written.append(legacy)
-    elif os.path.lexists(legacy):
+    if os.path.lexists(legacy):
         _validate(legacy, root)
         try:
             os.unlink(legacy)
@@ -1239,10 +1260,7 @@ def write_tv_nfos(lib_dir, episodes, tvshow_text, root, profile="feiniu",
         atomic_write_bytes(target, episode_payload)
         verify_written_file(target, root)
         written.append(target)
-    if alias_images and _profile(profile) == _FEINIU:
-        alias_stems = list(stems) if stems is not None else list((episodes or {}).keys())
-        written.extend(alias_series_images(
-            lib_dir, root, alias_stems, replace_paths=replace_root_aliases))
+    canonicalize_work_assets(lib_dir, list((episodes or {}).keys()), root)
     return written
 
 
@@ -1257,6 +1275,10 @@ def write_metadata_files(lib_dir, stems, meta, code, actor_thumbs=None, *,
     one same-name episode NFO per stem.  Returns written paths.
     """
     stems = [str(stem) for stem in (stems or [])]
+    if not episode_map and len(stems) > 1:
+        # A directory with several video files is one series card.
+        episode_map = {stem: (1, index)
+                       for index, stem in enumerate(stems, 1)}
     if episode_map:
         ordered = []
         seen = set()

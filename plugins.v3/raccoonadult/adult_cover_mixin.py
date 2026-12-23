@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 from .adult import (ADULT_VIDEO_EXTS, atomic_write_bytes,
                     frame_candidate_timestamps)
+from .actor_profiles import fetch_profile_image
 from .common import logger
 from .facedetect import detect_faces
 from .javrate import cover_url_candidates
@@ -549,12 +550,18 @@ class AdultCoverMixin:
                 thumbs[actor] = pooled
                 continue
             url = avatars.get(actor)
+            profile_portrait = False
+            if not url and hasattr(self, "_adult_actor_profile"):
+                profile = self._adult_actor_profile(actor)
+                url = (profile or {}).get("image_url")
+                profile_portrait = bool(url)
             if not url:
                 continue
             safe = re.sub(r'[\\/:*?"<>|]', "_", str(actor)).strip() or "actor"
             target = os.path.join(actors_dir, safe + ".jpg")
             try:
-                data = self._adult_fetch_cover(url)
+                data = fetch_profile_image(url) if profile_portrait \
+                    else self._adult_fetch_cover(url)
             except Exception:
                 data = None
             if data:

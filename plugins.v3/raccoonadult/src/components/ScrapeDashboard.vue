@@ -2,6 +2,9 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { createRequestGate, stopFeedback, unwrapDashboardResponse as unwrap } from '../utils/dashboardRuntime.js'
 import { buildFolderGroups, buildFolderRows } from '../utils/dashboardFolders.js'
+import { displayStatusOf, formatDeliverySize, linkModeLabel, localCategoryName } from '../utils/dashboardDisplay.js'
+import { DEFAULT_RUN_LIMIT } from '../utils/settingsCanonical.js'
+import { DELETE_OPTIONS, deletePayloadForOption } from '../utils/dashboardDelete.js'
 // Vuetify 控件由宿主全局注册（MoviePilot-Frontend createVuetify components），
 // 模板直接使用 <v-*> 标签，不再在插件内打包第二份 Vuetify（开发指南 8.2/8.3）。
 
@@ -33,18 +36,15 @@ const toast = reactive({ show: false, text: '', color: 'success' })
 // The backend serves only the artwork recorded for this history key.  Read
 // it through the host API client so the same auth/session remains in use.
 const posterState = reactive({})
-
+const batchMode = ref(false)
+const selectedKeys = reactive(new Set())
+const selectedCount = computed(() => selectedKeys.size)
 const deleteOpen = ref(false)
 const deleteTarget = ref(null)
-const deleteSource = ref(false)
-const deleteDestination = ref(false)
+const deleteBatchMode = ref(false)
+const deleteSharedDestination = ref(false)
 const deleteSubmitting = ref(false)
-const deleteSubmitLabel = computed(() => {
-  if (deleteSource.value && deleteDestination.value) return '删除记录和文件'
-  if (deleteSource.value) return '删除记录和源文件'
-  if (deleteDestination.value) return '删除记录和媒体库文件'
-  return '删除记录并移出独占目录'
-})
+const deleteChoice = ref('')
 // 无状态行的媒体库目录只在显式请求下改变；检查本身严格只读。
 const orphans = ref([])
 const orphanLoading = ref(false)
@@ -79,36 +79,26 @@ const loadTimers = new Set()
 const STATUS = {
   done: { label: '成功', color: 'success', icon: 'mdi-check-circle-outline' },
   failed: { label: '失败', color: 'error', icon: 'mdi-alert-circle-outline' },
-  pending: { label: '待处理', color: 'info', icon: 'mdi-clock-outline' },
-  choice_required: { label: '待选择', color: 'warning', icon: 'mdi-source-branch' },
-  skipped: { label: '已跳过', color: 'grey', icon: 'mdi-skip-next-circle-outline' },
-  unsupported: { label: '无法识别', color: 'warning', icon: 'mdi-help-circle-outline' },
 }
 const FILTERS = [
   { value: 'all', label: '全部', icon: 'mdi-filter-multiple-outline', color: 'primary' },
   { value: 'done', label: '成功', icon: 'mdi-check-circle', color: 'success' },
   { value: 'failed', label: '失败', icon: 'mdi-alert-circle', color: 'error' },
-  { value: 'pending', label: '待处理', icon: 'mdi-clock-outline', color: 'info' },
-  { value: 'choice_required', label: '待选择', icon: 'mdi-source-branch', color: 'warning' },
-  { value: 'skipped', label: '已跳过', icon: 'mdi-skip-next-circle-outline', color: 'grey' },
-  { value: 'unsupported', label: '无法识别', icon: 'mdi-help-circle-outline', color: 'warning' },
 ]
 const SORT_OPTIONS = [
-  { title: '标题', value: 'title' },
   { title: '番号', value: 'code' },
   { title: '路径', value: 'path' },
   { title: '状态', value: 'status' },
   { title: '时间', value: 'updated_at' },
-  { title: '处理次数', value: 'attempts' },
 ]
-const STATUS_SORT_ORDER = { failed: 0, choice_required: 1, unsupported: 2, pending: 3, skipped: 4, done: 5 }
+const STATUS_SORT_ORDER = { failed: 0, done: 1 }
 
 function errorText(e) {
   const d = e?.response?.data || {}
   return typeof (d.detail || d.message) === 'string' ? (d.detail || d.message) : (e?.message || '请求失败')
 }
 function statusInfo(item) {
-  return STATUS[item?.status] || { label: item?.status || '未知', color: 'grey', icon: 'mdi-help-circle-outline' }
+  return STATUS[displayStatusOf(item)]
 }
 function notify(text, color = 'success') {
   toast.text = text
@@ -140,8 +130,35 @@ function names(value) {
 }
 
 const items = computed(() => Array.isArray(status.value?.items) ? status.value.items : [])
+function normalizeLibDir(value) {
+  return String(value || '').replace(/\\/g, '/').replace(/\/+$/, '')
+}
+const deleteSharedInfo = computed(() => {
+  const targetKeys = deleteBatchMode.value
+    ? new Set(selectedKeys)
+    : new Set(deleteTarget.value?.key ? [deleteTarget.value.key] : [])
+  const dirs = new Set()
+  for (const item of items.value) {
+    if (targetKeys.has(item?.key) && item?.lib_dir) dirs.add(normalizeLibDir(item.lib_dir))
+  }
+  if (!dirs.size) return { sharedDirs: 0, records: 0 }
+  const counts = new Map()
+  for (const item of items.value) {
+    const dir = normalizeLibDir(item?.lib_dir)
+    if (dir && dirs.has(dir)) counts.set(dir, (counts.get(dir) || 0) + 1)
+  }
+  let sharedDirs = 0
+  let records = 0
+  for (const count of counts.values()) {
+    if (count > 1) {
+      sharedDirs += 1
+      records += count
+    }
+  }
+  return { sharedDirs, records }
+})
 const bindings = computed(() => Array.isArray(status.value?.bindings) ? status.value.bindings : [])
-const counts = computed(() => status.value?.counts || {})
+const counts = computed(() => status.value?.display_counts || status.value?.counts || {})
 const running = computed(() => Boolean(status.value?.running))
 const enabled = computed(() => Boolean(status.value?.enabled))
 // 新后端的 status 带 task_kind（scan/manual），/stop 也接受手动任务的取消
@@ -155,8 +172,8 @@ const manualActive = computed(() => {
 const manualStopUnsupported = computed(() => manualActive.value && !hasTaskKind.value)
 const runButtonLabel = computed(() => {
   if (manualStopUnsupported.value || (manualActive.value && !running.value)) return '手动匹配中'
-  if (running.value) return manualRunning.value ? '停止手动匹配' : '停止巡检'
-  return '立即巡检'
+  if (running.value) return manualRunning.value ? '停止手动匹配' : '停止整理'
+  return '立即整理'
 })
 const runButtonIcon = computed(() => {
   if (manualStopUnsupported.value || (manualActive.value && !running.value)) return 'mdi-timer-sand'
@@ -176,20 +193,24 @@ const runButtonDisabled = computed(() => {
 const runButtonTitle = computed(() => {
   if (manualStopUnsupported.value) return '手动匹配进行中，当前后端暂不支持停止；请等待任务完成'
   if (manualActive.value && !running.value) return '正在启动手动匹配'
-  if (running.value) return manualRunning.value ? '停止手动匹配' : '停止当前巡检'
-  return '立即巡检一次'
+  if (running.value) return manualRunning.value ? '停止手动匹配' : '停止当前整理'
+  return '立即整理一次'
 })
 const problems = computed(() => Array.isArray(status.value?.problems) ? status.value.problems : [])
-const retryableCount = computed(() => Number(counts.value.failed || 0) + Number(counts.value.unsupported || 0))
+const successCount = computed(() => items.value.filter(item => displayStatusOf(item) === 'done').length)
+const failedCount = computed(() => items.value.length - successCount.value)
+const retryableCount = computed(() => failedCount.value)
 const filtered = computed(() => {
   const q = keyword.value.trim().toLowerCase()
   return items.value.filter(item => {
-    if (filter.value !== 'all' && item.status !== filter.value) return false
+    if (filter.value !== 'all' && displayStatusOf(item) !== filter.value) return false
     if (!q) return true
     return [item.name, item.code, item.title, item.binding_name, item.reason]
       .some(value => String(value || '').toLowerCase().includes(q))
   })
 })
+const allFilteredSelected = computed(() => filtered.value.length > 0
+  && filtered.value.every(item => selectedKeys.has(item.key)))
 const currentFilter = computed(() => FILTERS.find(f => f.value === filter.value) || FILTERS[0])
 const filterButtonColor = computed(() => filter.value === 'all' ? 'grey' : currentFilter.value.color)
 const sorted = computed(() => {
@@ -199,12 +220,10 @@ const sorted = computed(() => {
   const direction = sortOrder.value === 'desc' ? -1 : 1
   const valueFor = item => {
     switch (key) {
-      case 'title': return displayTitle(item)
       case 'code': return item.code || ''
       case 'path': return sourcePath(item)
-      case 'status': return STATUS_SORT_ORDER[item.status] ?? 99
+      case 'status': return STATUS_SORT_ORDER[displayStatusOf(item)] ?? 99
       case 'updated_at': return Number(item.updated_at) || 0
-      case 'attempts': return Number(item.attempts) || 0
       default: return ''
     }
   }
@@ -249,7 +268,7 @@ const rangeText = computed(() => {
   const end = Math.min(page.value * pageSize.value, sorted.value.length)
   return `显示 ${start}–${end} / 共 ${sorted.value.length} 条`
 })
-const FOLDER_STATUS_KEYS = ['failed', 'choice_required', 'unsupported', 'pending', 'skipped', 'done', 'unknown']
+const FOLDER_STATUS_KEYS = ['failed', 'done']
 function folderStats(group) {
   return FOLDER_STATUS_KEYS.map(status => {
     const info = STATUS[status] || { label: '未知', color: 'grey', icon: 'mdi-help-circle-outline' }
@@ -258,8 +277,8 @@ function folderStats(group) {
 }
 const lastRunText = computed(() => {
   const run = status.value?.last_run || {}
-  if (!run.finished_at) return '尚无巡检记录'
-  return `上次巡检 ${formatTime(run.finished_at)}：扫描 ${run.scanned || 0} 条，处理 ${run.processed || 0} 条，`
+  if (!run.finished_at) return '尚无整理记录'
+  return `上次整理 ${formatTime(run.finished_at)}：扫描 ${run.scanned || 0} 条，处理 ${run.processed || 0} 条，`
     + `成功 ${run.done || 0}，失败 ${run.failed || 0}`
 })
 
@@ -270,9 +289,20 @@ watch([sorted, pageSize], () => {
 watch(keyword, () => {
   page.value = 1
 })
+watch(items, (list) => {
+  const active = new Set(list.map(item => item.key))
+  for (const key of [...selectedKeys]) {
+    if (!active.has(key)) selectedKeys.delete(key)
+  }
+  if (!list.length) {
+    batchMode.value = false
+    selectedKeys.clear()
+  }
+})
 
 function filterCount(value) {
-  return value === 'all' ? items.value.length : Number(counts.value[value] || 0)
+  if (value === 'all') return items.value.length
+  return value === 'done' ? successCount.value : failedCount.value
 }
 function onFilter(value) {
   filter.value = value
@@ -303,6 +333,27 @@ function expandAllFolders() {
 function collapseAllFolders() {
   expandedFolders.clear()
 }
+function toggleBatchMode() {
+  if (deleteSubmitting.value) return
+  batchMode.value = !batchMode.value
+  selectedKeys.clear()
+}
+function toggleSelectItem(key) {
+  if (!key || deleteSubmitting.value) return
+  if (selectedKeys.has(key)) selectedKeys.delete(key)
+  else selectedKeys.add(key)
+}
+function toggleSelectFiltered() {
+  if (deleteSubmitting.value) return
+  if (allFilteredSelected.value) {
+    for (const item of filtered.value) selectedKeys.delete(item.key)
+  } else {
+    for (const item of filtered.value) selectedKeys.add(item.key)
+  }
+}
+function clearSelection() {
+  selectedKeys.clear()
+}
 function bindingFor(item) {
   return bindings.value.find(row => row.id === item?.binding_id) || null
 }
@@ -311,9 +362,15 @@ function displayTitle(item) {
 }
 function subtitle(item) {
   const bits = [item?.code || '待识别']
-  if (item?.binding_name) bits.push(item.binding_name)
+  if (item?.binding_name) bits.push(localCategoryName(item.binding_name))
   if (item?.attempts) bits.push(`第 ${item.attempts} 次`)
   return bits.join(' · ')
+}
+function deliverySize(item) {
+  return formatDeliverySize(item?.total_size)
+}
+function deliveryMode(item) {
+  return linkModeLabel(item?.link_mode)
 }
 function sourcePath(item) {
   const root = String(bindingFor(item)?.download_root || '').replace(/\/+$/, '')
@@ -321,7 +378,7 @@ function sourcePath(item) {
   return item?.name || item?.key || ''
 }
 function hasError(item) {
-  return ['failed', 'unsupported'].includes(item?.status)
+  return displayStatusOf(item) === 'failed'
 }
 function fileIssues(item) {
   return Array.isArray(item?.file_issues) ? item.file_issues : []
@@ -434,7 +491,7 @@ function clearLoadTimers() {
   loadTimers.clear()
 }
 async function post(path, payload = {}) {
-  return unwrap(await props.api.post(`${base.value}${path}`, payload))
+  return unwrap(await props.api.post(`${base.value}${path}`, payload, { feedback: 'silent' }))
 }
 async function refreshDashboard() {
   await Promise.all([load(), loadOrphans()])
@@ -444,11 +501,11 @@ async function runNow() {
   action.value = 'run'
   try {
     const res = await post('/run', { limit: status.value?.run_limit })
-    if (res?.started) notify(res.message || '已开始巡检')
-    else notify(res?.message || '无法开始巡检', 'error')
+    if (res?.started) notify(res.message || '已开始整理')
+    else notify(res?.message || '无法开始整理', 'error')
     await load(true)
   } catch (e) {
-    notify('开始巡检失败：' + errorText(e), 'error')
+    notify('开始整理失败：' + errorText(e), 'error')
   } finally {
     action.value = ''
   }
@@ -491,7 +548,7 @@ async function retryRows(keys) {
     } else if (res?.queued) {
       notify(res?.message || `已加入队列，将在当前任务结束后重试 ${changed} 条记录`)
     } else if (!res?.started) {
-      notify(`已重置 ${changed} 条记录，但未能启动巡检：${res?.message || '未知原因'}`, 'warning')
+      notify(`已重置 ${changed} 条记录，但未能启动整理：${res?.message || '未知原因'}`, 'warning')
     } else {
       notify(res?.message || `已重置 ${changed} 条记录，正在重试`)
     }
@@ -579,38 +636,75 @@ function loadVisiblePosters() {
 function askDelete(item) {
   if (!item || action.value || retrying.value || deleteSubmitting.value) return
   deleteTarget.value = item
-  deleteSource.value = false
-  deleteDestination.value = false
+  deleteBatchMode.value = false
+  deleteSharedDestination.value = false
+  deleteChoice.value = ''
   deleteOpen.value = true
 }
-async function confirmDelete() {
-  if (!deleteTarget.value || deleteSubmitting.value || retrying.value) return
-  const removedKey = deleteTarget.value.key
+function askBatchDelete() {
+  if (!batchMode.value || !selectedCount.value || action.value || retrying.value || deleteSubmitting.value) return
+  deleteTarget.value = null
+  deleteBatchMode.value = true
+  deleteSharedDestination.value = false
+  deleteChoice.value = ''
+  deleteOpen.value = true
+}
+async function confirmDelete(option) {
+  if (!option || (!deleteBatchMode.value && !deleteTarget.value) || deleteSubmitting.value || retrying.value) return
+  if (!deleteBatchMode.value && option.delete_destination && !deleteTarget.value.lib_dir) return
+  const batch = deleteBatchMode.value
+  const selected = [...selectedKeys]
+  const removedKey = batch ? null : deleteTarget.value.key
+  const flags = deletePayloadForOption(option, { shared: deleteSharedDestination.value })
   deleteSubmitting.value = true
+  deleteChoice.value = option.key
   try {
-    const result = unwrap(await props.api.delete(`${base.value}/items`, {
-      data: {
-        key: deleteTarget.value.key,
-        delete_source: deleteSource.value,
-        delete_destination: deleteDestination.value,
-      },
-      feedback: 'silent',
-    }))
+    const result = batch
+      ? await post('/items/batch-delete', { keys: selected, ...flags })
+      : unwrap(await props.api.delete(`${base.value}/items`, {
+        data: { key: deleteTarget.value.key, ...flags },
+        feedback: 'silent',
+      }))
     if (!result?.success) {
-      notify(result?.message || '删除失败', 'error')
+      notify(result?.message || (batch ? '批量删除失败' : '删除失败'), 'error')
       await load(true)
       return
     }
-    deleteOpen.value = false
-    deleteTarget.value = null
-    if (!result.queued) invalidatePosters([removedKey])
-    notify(result.message || '已删除刮削记录')
+    if (batch) {
+      const succeeded = Array.isArray(result.deleted_keys) ? result.deleted_keys : []
+      const failures = Array.isArray(result.failures) ? result.failures : []
+      const failedKeys = failures.map(item => item?.key).filter(key => typeof key === 'string' && key)
+      if (!result.queued) invalidatePosters(succeeded)
+      if (result.queued || !failures.length) {
+        selectedKeys.clear()
+        deleteOpen.value = false
+        deleteBatchMode.value = false
+        batchMode.value = false
+      } else {
+        // 只保留真正失败的记录，用户修正后可直接再次批量删除。
+        for (const key of succeeded) selectedKeys.delete(key)
+        if (failedKeys.length) {
+          for (const key of [...selectedKeys]) {
+            if (!failedKeys.includes(key)) selectedKeys.delete(key)
+          }
+        }
+      }
+      notify(result.message || (failures.length ? `批量删除完成，${failures.length} 条失败` : '批量删除完成'),
+        failures.length ? 'warning' : 'success')
+    } else {
+      deleteOpen.value = false
+      deleteTarget.value = null
+      deleteBatchMode.value = false
+      if (!result.queued) invalidatePosters([removedKey])
+      notify(result.message || '已删除刮削记录')
+    }
     await load(true)
     await loadOrphans()
   } catch (e) {
-    notify('删除失败：' + errorText(e), 'error')
+    notify((batch ? '批量删除失败：' : '删除失败：') + errorText(e), 'error')
   } finally {
     deleteSubmitting.value = false
+    deleteChoice.value = ''
   }
 }
 
@@ -668,7 +762,7 @@ async function runSearch() {
     } else if (!candidates.value.length) {
       searchHint.value = res.message || '没有找到候选结果，可更换关键词或改用番号重试'
     } else {
-      // 详情会按需翻译标题、简介、演员和标签。少量并发既能逐张显示结果，
+      // 详情只按需翻译标题和简介，演员及其他署名保留来源原文。少量并发既能逐张显示结果，
       // 又能避免一次搜索同时向翻译服务发出大量请求触发限流。
       const queue = [...candidates.value]
       await Promise.all(Array.from({ length: Math.min(3, queue.length) }, async () => {
@@ -802,7 +896,7 @@ onBeforeUnmount(() => {
         </h2>
         <div class="ra-count-line">
           <v-chip size="small" variant="tonal" class="ra-count-chip" :title="lastRunText">
-            共 {{ items.length }} 条记录<template v-if="status"> · 成功 {{ Number(counts.done || 0) }} · 失败 {{ Number(counts.failed || 0) }} · 无法识别 {{ Number(counts.unsupported || 0) }}</template>
+            共 {{ items.length }} 条记录<template v-if="status"> · 成功 {{ successCount }} · 失败 {{ failedCount }}</template>
           </v-chip>
           <v-btn
             v-if="retryableCount"
@@ -829,7 +923,7 @@ onBeforeUnmount(() => {
             :aria-label="runButtonTitle"
             @click="running ? stopNow() : runNow()"
           >{{ runButtonLabel }}</v-btn>
-          <span v-if="status" class="ra-run-note" :title="lastRunText">监听下载目录新增 · 自动整理 · 每次最多 {{ status.run_limit || 5 }} 条</span>
+          <span v-if="status" class="ra-run-note" :title="lastRunText">监听新增 · 自动整理 · 每批最多 {{ status.run_limit || DEFAULT_RUN_LIMIT }} 条，余下自动续跑</span>
         </div>
       </div>
       <div class="ra-tools">
@@ -964,8 +1058,48 @@ onBeforeUnmount(() => {
         >
           <v-icon icon="mdi-refresh" />
         </v-btn>
+        <v-btn
+          v-if="items.length"
+          variant="tonal"
+          class="ra-tool-button ra-batch-toggle"
+          :color="batchMode ? 'primary' : undefined"
+          :prepend-icon="batchMode ? 'mdi-close' : 'mdi-checkbox-multiple-marked-outline'"
+          :disabled="Boolean(action) || Boolean(retrying) || deleteSubmitting"
+          :title="batchMode ? '退出批量管理' : '批量管理刮削记录'"
+          @click="toggleBatchMode"
+        >{{ batchMode ? '退出批量' : '批量管理' }}</v-btn>
       </div>
     </header>
+
+    <div v-if="batchMode && items.length" class="ra-batch-bar">
+      <div class="ra-batch-summary">
+        <v-icon icon="mdi-checkbox-multiple-marked-outline" size="18" color="primary" />
+        <strong>已选 {{ selectedCount }} 条</strong>
+        <span>当前筛选结果共 {{ filtered.length }} 条</span>
+      </div>
+      <div class="ra-batch-actions">
+        <v-btn
+          size="small"
+          variant="text"
+          :disabled="!filtered.length || deleteSubmitting"
+          @click="toggleSelectFiltered"
+        >{{ allFilteredSelected ? '取消全选筛选结果' : `全选筛选结果 (${filtered.length})` }}</v-btn>
+        <v-btn
+          size="small"
+          variant="text"
+          :disabled="!selectedCount || deleteSubmitting"
+          @click="clearSelection"
+        >清空选择</v-btn>
+        <v-btn
+          size="small"
+          color="error"
+          variant="flat"
+          prepend-icon="mdi-delete-outline"
+          :disabled="!selectedCount || Boolean(action) || Boolean(retrying) || deleteSubmitting"
+          @click="askBatchDelete"
+        >批量删除{{ selectedCount ? ` (${selectedCount})` : '' }}</v-btn>
+      </div>
+    </div>
 
     <v-progress-linear v-if="running" indeterminate color="primary" rounded />
     <v-alert v-if="loadError" type="error" variant="tonal" density="compact" closable @click:close="loadError = ''">{{ loadError }}</v-alert>
@@ -981,9 +1115,9 @@ onBeforeUnmount(() => {
       <div class="ra-orphans-head">
         <v-icon icon="mdi-folder-alert-outline" color="warning" />
         <div>
-          <div class="font-weight-medium">发现 {{ orphans.length }} 个未登记的媒体库残留目录</div>
+          <div class="font-weight-medium">发现 {{ orphans.length }} 个媒体库里有文件、但插件没有记录的文件夹</div>
           <div class="text-caption text-medium-emphasis">
-            磁盘上有产物，但当前没有正常的刮削记录。磁盘产物不能恢复成正常刮削记录，它们不会计入成功，也不会自动入库；可确认后把整个目录移入恢复区，文件不会删除；也可二次确认后永久删除该目录。
+            这些文件夹里有视频或图片，但插件里找不到对应的记录，所以不会自动放进媒体库，也不算整理成功。你可以先把整个文件夹移到回收文件夹（文件不会删除），或者确认后永久删除。
           </div>
         </div>
         <v-progress-circular v-if="orphanLoading" size="18" width="2" indeterminate />
@@ -991,7 +1125,7 @@ onBeforeUnmount(() => {
       <div v-for="item in orphans" :key="item.binding_id + ':' + item.lib_dir" class="ra-orphan-row">
         <div class="ra-orphan-info">
           <div class="font-weight-medium">{{ item.title || item.name }} <span class="text-medium-emphasis">· {{ item.code }}</span></div>
-          <div class="text-caption text-medium-emphasis">{{ item.binding_name }} · {{ item.video_count }} 个视频 / {{ item.file_count }} 个文件</div>
+          <div class="text-caption text-medium-emphasis">{{ localCategoryName(item.binding_name) }} · {{ item.video_count }} 个视频 / {{ item.file_count }} 个文件</div>
           <div class="text-caption text-medium-emphasis ra-orphan-path" :title="item.lib_dir">{{ item.lib_dir }}</div>
         </div>
         <div class="ra-orphan-actions">
@@ -1002,17 +1136,17 @@ onBeforeUnmount(() => {
             prepend-icon="mdi-folder-move-outline"
             :loading="orphanBusy === 'quarantine:' + item.code"
             :disabled="Boolean(orphanBusy)"
-            title="把整个目录移出媒体库到可恢复区，不删除文件"
+            title="把整个文件夹移到媒体库旁边的隐藏文件夹，里面的文件不会删除"
             @click="askOrphan(item)"
-          >移入恢复区</v-btn>
+          >移到回收文件夹</v-btn>
           <v-btn
             size="small"
             variant="tonal"
             color="error"
-            prepend-icon="mdi-delete-forever-outline"
+            prepend-icon="mdi-delete-outline"
             :loading="orphanBusy === 'delete:' + item.code"
             :disabled="Boolean(orphanBusy)"
-            title="永久删除该媒体库残留目录及其中的文件，不可恢复"
+            title="永久删除这个媒体库文件夹及里面的文件，删除后无法恢复"
             @click="askOrphanDelete(item)"
           >永久删除</v-btn>
         </div>
@@ -1038,8 +1172,8 @@ onBeforeUnmount(() => {
                 class="ra-folder-head"
                 :class="{ 'ra-folder-head--history': !row.group.bound }"
                 :aria-expanded="row.expanded"
-                :aria-label="`${row.expanded ? '收起' : '展开'}文件夹 ${row.group.name}，共 ${row.group.items.length} 条记录`"
-                :title="`${row.expanded ? '收起' : '展开'}文件夹 ${row.group.name}`"
+                :aria-label="`${row.expanded ? '收起' : '展开'}文件夹 ${localCategoryName(row.group.name)}，共 ${row.group.items.length} 条记录`"
+                :title="`${row.expanded ? '收起' : '展开'}文件夹 ${localCategoryName(row.group.name)}`"
                 @click="toggleFolder(row.group.key)"
               >
                 <span class="ra-folder-chevron" aria-hidden="true">
@@ -1050,7 +1184,7 @@ onBeforeUnmount(() => {
                 </span>
                 <span class="ra-folder-main">
                   <span class="ra-folder-title-line">
-                    <strong class="ra-folder-name">{{ row.group.name }}</strong>
+                    <strong class="ra-folder-name">{{ localCategoryName(row.group.name) }}</strong>
                     <v-chip :color="row.group.bound ? 'primary' : 'warning'" size="x-small" variant="tonal">{{ row.group.items.length }} 条</v-chip>
                     <v-chip v-if="!row.group.bound" color="warning" size="x-small" variant="outlined">历史记录 · 未绑定当前目录</v-chip>
                   </span>
@@ -1068,8 +1202,20 @@ onBeforeUnmount(() => {
           </tr>
           <tr v-else class="ra-record-row" :class="{ 'ra-record-row--nested': Boolean(row.folderKey) }">
             <td>
-              <article class="ra-record" :class="`ra-record--${row.item.status || 'pending'}`">
+              <article class="ra-record" :class="[`ra-record--${displayStatusOf(row.item)}`, { 'ra-record--batch': batchMode }]">
                 <div class="ra-row-state" :title="statusInfo(row.item).label">
+                  <v-checkbox-btn
+                    v-if="batchMode"
+                    class="ra-select-checkbox"
+                    :model-value="selectedKeys.has(row.item.key)"
+                    :disabled="deleteSubmitting"
+                    color="primary"
+                    density="compact"
+                    hide-details
+                    :aria-label="`选择 ${displayTitle(row.item)}`"
+                    :title="`选择 ${displayTitle(row.item)}`"
+                    @update:model-value="toggleSelectItem(row.item.key)"
+                  />
                   <v-icon :icon="statusInfo(row.item).icon" :color="statusInfo(row.item).color" size="20" />
                 </div>
                 <div class="ra-cell">
@@ -1080,6 +1226,8 @@ onBeforeUnmount(() => {
                       :src="posterState[row.item.key].url"
                       alt=""
                       draggable="false"
+                      loading="lazy"
+                      decoding="async"
                     >
                     <div v-else class="ra-poster-placeholder" aria-hidden="true">
                       <v-progress-circular
@@ -1099,11 +1247,11 @@ onBeforeUnmount(() => {
                 <div class="ra-paths">
                   <div
                     class="ra-path ra-path--source"
-                    :class="{ 'ra-path--linked': row.item.status === 'done' }"
+                    :class="{ 'ra-path--linked': displayStatusOf(row.item) === 'done' }"
                     :title="sourcePath(row.item)"
                   >
                     <span class="ra-path-node" aria-hidden="true"></span>
-                    <span class="ra-storage">{{ row.item.binding_name || '下载' }}</span>
+                    <span class="ra-storage">{{ localCategoryName(row.item.binding_name) || '下载' }}</span>
                     <span class="ra-path-text">{{ sourcePath(row.item) }}</span>
                   </div>
                   <div
@@ -1161,19 +1309,20 @@ onBeforeUnmount(() => {
                     >{{ option.label }}</v-btn>
                   </div>
                   <div class="text-caption text-medium-emphasis">
-                    使用此下载源时，旧媒体库作品目录会完整移入恢复区，不会删除源文件；保留媒体库则跳过本次下载，不修改现有文件。
+                    如果改用这里下载的文件，媒体库里原来的作品文件夹会整个移到回收文件夹，文件不会被删除；如果选择保留媒体库，就跳过这次下载，现有文件都不动。
                   </div>
                 </div>
-                <div v-if="row.item.status === 'done' && fileIssues(row.item).length" class="ra-integrity">
+                <div v-if="displayStatusOf(row.item) === 'failed' && fileIssues(row.item).length" class="ra-integrity">
                   <div class="ra-integrity-title">
-                    <v-icon icon="mdi-link-variant-off" size="18" color="warning" />
-                    发现 {{ fileIssues(row.item).length }} 个文件异常，需要检查源文件或硬链接
+                    <v-icon icon="mdi-link-off" size="18" color="error" />
+                    失败原因：有 {{ fileIssues(row.item).length }} 项需要处理
                   </div>
                   <div v-for="(issue, idx) in fileIssues(row.item)" :key="idx" class="ra-integrity-row">
                     {{ issue.message }}
                   </div>
                   <div class="text-caption text-medium-emphasis">
-                    如果源文件已删除或移走，请恢复原下载文件；如果媒体库硬链接丢失，可在源文件恢复后重新刮削或手动匹配此条以重新建立硬链接。
+                    {{ row.item.next_step || '检查并补齐上述缺失文件或刮削信息后重试。' }}
+                    <template v-if="Number(row.item.attempts || 0) > 1"> 已尝试 {{ row.item.attempts }} 次。</template>
                   </div>
                 </div>
                 <div class="ra-facts">
@@ -1192,7 +1341,7 @@ onBeforeUnmount(() => {
                         <v-list>
                           <v-list-item
                             :disabled="Boolean(action) || Boolean(retrying) || deleteSubmitting"
-                            v-if="['failed', 'unsupported'].includes(row.item.status)"
+                            v-if="displayStatusOf(row.item) === 'failed'"
                             @click="retryRows([row.item.key])"
                           >
                             <template #prepend><v-icon icon="mdi-refresh" /></template>
@@ -1218,8 +1367,16 @@ onBeforeUnmount(() => {
                     </v-btn>
                   </div>
                   <div class="ra-metadata num">
-                    <v-chip v-if="row.item.stage" size="x-small" variant="tonal">{{ row.item.stage }}</v-chip>
-                    <span v-if="row.item.code">{{ row.item.code }}</span>
+                    <div v-if="deliveryMode(row.item) || deliverySize(row.item)" class="ra-transfer">
+                      <span v-if="deliveryMode(row.item)" class="ra-transfer-mode">
+                        <v-icon icon="mdi-link-variant" size="14" aria-hidden="true" />{{ deliveryMode(row.item) }}
+                      </span>
+                      <span
+                        v-if="deliverySize(row.item)"
+                        class="ra-transfer-size"
+                        :title="`交付文件总大小：${Number(row.item.total_size)} 字节`"
+                      >{{ deliverySize(row.item) }}</span>
+                    </div>
                     <time :datetime="fullTime(row.item.updated_at)" :title="fullTime(row.item.updated_at)">{{ formatTime(row.item.updated_at) }}</time>
                   </div>
                 </div>
@@ -1289,14 +1446,14 @@ onBeforeUnmount(() => {
         <v-card-item>
           <template #prepend>
             <v-avatar color="primary" variant="tonal" rounded="lg" size="44">
-              <v-icon icon="mdi-movie-open-cog" size="26" />
+              <v-icon icon="mdi-movie-search-outline" size="26" />
             </v-avatar>
           </template>
           <v-card-title class="text-subtitle-1 font-weight-bold">重新匹配刮削结果</v-card-title>
           <v-card-subtitle class="text-truncate">{{ matchTarget.name }} · {{ matchTarget.code || '待识别' }}</v-card-subtitle>
         </v-card-item>
         <v-tabs v-model="matchTab" color="primary" density="comfortable" @update:model-value="onMatchTabChange">
-          <v-tab value="code" prepend-icon="mdi-barcode">按番号重新匹配</v-tab>
+          <v-tab value="code" prepend-icon="mdi-movie-search-outline">按番号重新匹配</v-tab>
           <v-tab value="search" prepend-icon="mdi-movie-search">搜索候选影片</v-tab>
         </v-tabs>
         <v-divider />
@@ -1309,7 +1466,7 @@ onBeforeUnmount(() => {
                 @update:model-value="codeError = ''"
                 label="标准番号"
                 variant="outlined"
-                prepend-inner-icon="mdi-barcode"
+                prepend-inner-icon="mdi-movie-search-outline"
                 placeholder="例如 ABC-123 或 FC2-PPV-1234567"
                 hint="按番号在已启用的刮削源中重新获取标题、演员、标签、NFO 和封面"
                 persistent-hint
@@ -1359,7 +1516,7 @@ onBeforeUnmount(() => {
                         <span v-if="c._detail?.director">导演：{{ c._detail.director }}</span>
                       </div>
                       <div v-if="c._detailState === 'loading'" class="ra-candidate-loading">
-                        <v-progress-circular indeterminate size="16" width="2" /> 正在读取并翻译标题、简介、演员和标签…
+                        <v-progress-circular indeterminate size="16" width="2" /> 正在读取并翻译标题和简介（演员等其他信息保留原文）…
                       </div>
                       <template v-else-if="c._detailState === 'ready'">
                         <p v-if="c._detail.plot" class="ra-candidate-plot">{{ c._detail.plot }}</p>
@@ -1397,79 +1554,86 @@ onBeforeUnmount(() => {
       </v-card>
     </v-dialog>
 
-    <v-dialog v-model="deleteOpen" max-width="620" :persistent="deleteSubmitting" scrollable>
-      <v-card v-if="deleteTarget" rounded="lg">
+    <v-dialog v-model="deleteOpen" max-width="780" :persistent="deleteSubmitting" scrollable>
+      <v-card v-if="deleteBatchMode || deleteTarget" rounded="lg">
         <v-card-item>
           <template #prepend>
             <v-avatar color="error" variant="tonal" rounded="lg" size="44">
-              <v-icon icon="mdi-delete-alert-outline" size="26" />
+              <v-icon icon="mdi-delete-outline" size="26" />
             </v-avatar>
           </template>
-          <v-card-title class="text-subtitle-1 font-weight-bold">删除刮削记录</v-card-title>
-          <v-card-subtitle class="text-truncate">{{ displayTitle(deleteTarget) }} · {{ deleteTarget.code || '待识别' }}</v-card-subtitle>
+          <v-card-title class="text-subtitle-1 font-weight-bold">{{ deleteBatchMode ? '批量移除或删除刮削记录' : '移除或删除刮削记录' }}</v-card-title>
+          <v-card-subtitle v-if="deleteBatchMode">已选择 {{ selectedCount }} 条记录 · 逐条处理，失败项会保留以便重试</v-card-subtitle>
+          <v-card-subtitle v-else class="text-truncate">{{ displayTitle(deleteTarget) }} · {{ deleteTarget.code || '待识别' }}</v-card-subtitle>
         </v-card-item>
         <v-divider />
         <v-card-text>
           <v-alert type="warning" variant="tonal" density="compact" class="mb-4">
-            请选择是否同时删除下载源和媒体库文件。不勾选“删除媒体库文件”时，独占的作品目录会从媒体库移入恢复区，不会被销毁；仍被其他记录引用的目录会保留。
+            <template v-if="deleteBatchMode">
+              下面会按你点的按钮，一条条处理选中的 {{ selectedCount }} 条记录。某一条失败，不会影响其他记录。请先看清按钮：“仅移除记录”不会动任何文件；其他按钮会删除按钮上写明的文件，删除后无法恢复。
+            </template>
+            <template v-else>
+              请选择怎么处理。“仅移除记录”不会移动、删除或改动任何文件；其他按钮会删除按钮上写明的文件，删除后无法恢复。
+            </template>
           </v-alert>
-          <div class="ra-delete-option">
+          <div v-if="!deleteBatchMode" class="ra-delete-target">
+            <div v-if="sourcePath(deleteTarget)" class="ra-delete-path" :title="sourcePath(deleteTarget)">
+              <span class="ra-delete-path-label">下载的原视频</span>{{ sourcePath(deleteTarget) }}
+            </div>
+            <div v-if="deleteTarget.lib_dir" class="ra-delete-path" :title="deleteTarget.lib_dir">
+              <span class="ra-delete-path-label">媒体库文件夹</span>{{ deleteTarget.lib_dir }}
+            </div>
+          </div>
+          <div v-if="deleteSharedInfo.sharedDirs" class="ra-delete-sharing">
+            <v-alert type="warning" variant="tonal" density="compact" class="mb-2">
+              这些媒体库文件夹同时还被其他记录使用（共 {{ deleteSharedInfo.records }} 条记录）。“仅移除记录”不会动它们。只有选了删除媒体库文件的方式，才会清理这些共用文件夹；如果不想动其他记录共用的文件夹，请不要勾选下面的选项。
+            </v-alert>
             <v-checkbox
-              v-model="deleteSource"
+              v-model="deleteSharedDestination"
               density="compact"
               hide-details
               :disabled="deleteSubmitting"
               color="error"
             >
               <template #label>
-                <span class="font-weight-medium">同时删除源文件</span>
-                <span class="text-caption text-medium-emphasis ms-1">（下载目录中的该条目）</span>
+                <span class="font-weight-medium">同时清理共用这个文件夹的其他记录</span>
+                <span class="text-caption text-medium-emphasis ms-1">（会一起删掉共用这个文件夹的所有记录和文件夹；其他记录下载的文件不会自动删除）</span>
               </template>
             </v-checkbox>
-            <div class="ra-delete-path" :title="sourcePath(deleteTarget)">{{ sourcePath(deleteTarget) }}</div>
           </div>
-          <div class="ra-delete-option">
-            <v-checkbox
-              v-model="deleteDestination"
-              density="compact"
-              hide-details
-              :disabled="deleteSubmitting || !deleteTarget.lib_dir"
-              color="error"
-            >
-              <template #label>
-                <span class="font-weight-medium">同时删除媒体库文件</span>
-                <span class="text-caption text-medium-emphasis ms-1">
-                  {{ deleteTarget.lib_dir ? '（整个作品目录，含视频、NFO、海报）' : '（该记录暂无媒体库目录）' }}
-                </span>
-              </template>
-            </v-checkbox>
-            <div v-if="deleteTarget.lib_dir" class="ra-delete-path" :title="deleteTarget.lib_dir">{{ deleteTarget.lib_dir }}</div>
+          <div class="ra-delete-choices" role="group" aria-label="删除方式">
+            <v-btn
+              v-for="option in DELETE_OPTIONS"
+              :key="option.key"
+              :color="option.color"
+              variant="flat"
+              rounded="lg"
+              class="ra-delete-choice"
+              :disabled="deleteSubmitting || (!deleteBatchMode && option.delete_destination && !deleteTarget.lib_dir)"
+              :loading="deleteSubmitting && deleteChoice === option.key"
+              @click="confirmDelete(option)"
+            >{{ option.label }}</v-btn>
           </div>
-          <div class="text-caption text-medium-emphasis mt-3">
-            不勾选任何文件时，下载源不动；独占的媒体库目录会移入同级的隐藏目录 <code>.raccoonadult-recovery</code>，不再出现在 Emby/飞牛媒体库中。恢复区文件目前需要从磁盘手动取回。
+          <div class="text-caption text-medium-emphasis mt-3 ra-delete-help">
+            <div><strong>仅移除记录：</strong>只从插件里删掉这条记录，所有视频、图片和文件夹都不移动、不删除、也不修改。</div>
+            <div><strong>删除下载的视频和这条记录：</strong>会删除下载目录里的原视频；已经整理进 Emby / 飞牛的媒体库文件不会删除，但作品文件夹会移到媒体库旁边的回收文件夹，所以媒体库里暂时看不到了。</div>
+            <div><strong>删除媒体库文件和记录：</strong>会删除整理进 Emby / 飞牛的媒体库文件，下载目录里的原视频保留。</div>
+            <div><strong>删除这条记录和两处文件：</strong>下载目录里的原视频和 Emby / 飞牛媒体库里的文件都会真正删除，删除后无法恢复。</div>
           </div>
         </v-card-text>
         <v-card-actions class="pa-4 pt-0">
-          <span class="text-caption text-medium-emphasis">源文件与媒体库是硬链接，删除一侧不会影响另一侧。</span>
           <v-spacer />
           <v-btn variant="text" :disabled="deleteSubmitting" @click="deleteOpen = false">取消</v-btn>
-          <v-btn
-            color="error"
-            variant="flat"
-            prepend-icon="mdi-delete-outline"
-            :loading="deleteSubmitting"
-            @click="confirmDelete"
-          >{{ deleteSubmitLabel }}</v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>
 
     <v-dialog :model-value="Boolean(orphanConfirm)" max-width="560" @update:model-value="v => { if (!v) orphanConfirm = null }">
       <v-card v-if="orphanConfirm" rounded="lg">
-        <v-card-title class="text-subtitle-1 font-weight-bold">把未登记残留目录移入恢复区？</v-card-title>
+        <v-card-title class="text-subtitle-1 font-weight-bold">把这个找不到记录的文件夹移到回收文件夹？</v-card-title>
         <v-card-text>
-          <p class="mb-2">{{ orphanConfirm.binding_name }} / {{ orphanConfirm.name }}（{{ orphanConfirm.file_count }} 个文件）会从媒体库移出，不再出现在 Emby/飞牛中。</p>
-          <p class="text-medium-emphasis mb-0">文件不会被删除，可在媒体库根目录同级的 <code>.raccoonadult-recovery</code> 中取回。本操作不会改动下载源或其他记录。</p>
+        <p class="mb-2">{{ localCategoryName(orphanConfirm.binding_name) }} / {{ orphanConfirm.name }}（{{ orphanConfirm.video_count }} 个视频，共 {{ orphanConfirm.file_count }} 个文件）会从媒体库移到旁边一个隐藏的回收文件夹，Emby / 飞牛里就看不到了。</p>
+          <p class="text-medium-emphasis mb-0">里面的文件不会删除。以后需要时，可以到媒体库根目录旁边的 <code>.raccoonadult-recovery</code> 文件夹里找回来。这个操作不会改动下载目录里的原片，也不会影响其他记录。</p>
         </v-card-text>
         <v-card-actions class="pa-4 pt-0">
           <v-spacer />
@@ -1480,18 +1644,18 @@ onBeforeUnmount(() => {
             prepend-icon="mdi-folder-move-outline"
             :loading="orphanBusy === 'quarantine:' + orphanConfirm.code"
             @click="repairOrphan(orphanConfirm)"
-          >移入恢复区</v-btn>
+          >移到回收文件夹</v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>
 
     <v-dialog :model-value="Boolean(orphanDeleteConfirm)" max-width="580" :persistent="Boolean(orphanBusy)" @update:model-value="v => { if (!v) orphanDeleteConfirm = null }">
       <v-card v-if="orphanDeleteConfirm" rounded="lg">
-        <v-card-title class="text-subtitle-1 font-weight-bold">永久删除这个未登记残留目录？</v-card-title>
+        <v-card-title class="text-subtitle-1 font-weight-bold">永久删除这个找不到记录的文件夹？</v-card-title>
         <v-card-text>
-          <p class="mb-2">{{ orphanDeleteConfirm.binding_name }} / {{ orphanDeleteConfirm.name }}（{{ orphanDeleteConfirm.video_count }} 个视频 / {{ orphanDeleteConfirm.file_count }} 个文件）将从磁盘永久删除。</p>
+          <p class="mb-2">{{ localCategoryName(orphanDeleteConfirm.binding_name) }} / {{ orphanDeleteConfirm.name }} 会被永久删除。这个文件夹里有 {{ orphanDeleteConfirm.video_count }} 个视频，共 {{ orphanDeleteConfirm.file_count }} 个文件。</p>
           <div class="text-caption text-medium-emphasis mb-2 ra-orphan-path" :title="orphanDeleteConfirm.lib_dir">{{ orphanDeleteConfirm.lib_dir }}</div>
-          <p class="text-error mb-2">此操作不可恢复，不会移入恢复区。只删除该媒体库残留目录，不改动下载源、Transmission 任务、其他媒体库目录或刮削记录。</p>
+          <p class="text-error mb-2">删除后无法恢复，也不会移到回收文件夹。这里只会删除当前这个媒体库文件夹和里面的文件，不会动下载目录里的原片、下载任务、其他媒体库文件夹或记录。</p>
         </v-card-text>
         <v-card-actions class="pa-4 pt-0">
           <v-spacer />
@@ -1499,7 +1663,7 @@ onBeforeUnmount(() => {
           <v-btn
             color="error"
             variant="flat"
-            prepend-icon="mdi-delete-forever-outline"
+            prepend-icon="mdi-delete-outline"
             :loading="orphanBusy === 'delete:' + orphanDeleteConfirm.code"
             :disabled="Boolean(orphanBusy)"
             @click="deleteOrphan(orphanDeleteConfirm)"
@@ -1533,7 +1697,14 @@ onBeforeUnmount(() => {
 .ra-search :deep(.v-field__prepend-inner){color:rgba(var(--v-theme-on-surface),.45)}
 [data-theme="glass"] .ra-search :deep(.v-field__prepend-inner),[data-theme="glass"] .ra-search :deep(input::placeholder){color:var(--mp-muted-fg,rgba(var(--v-theme-on-surface),.62))!important;opacity:1}
 .ra-tool-button{flex:0 0 auto}
+.ra-batch-toggle{letter-spacing:0;text-transform:none}
 [data-theme="glass"] .ra-page .ra-tool-button{border:1px solid var(--mp-reading-border,rgba(var(--v-theme-on-surface),.14));background:var(--mp-reading-surface,rgba(var(--v-theme-surface),.62))!important}
+.ra-batch-bar{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.5rem .75rem;padding:.5rem .75rem;border:1px solid rgba(var(--v-theme-primary),.22);border-radius:12px;background:rgba(var(--v-theme-primary),.06)}
+.ra-batch-summary{display:flex;align-items:center;flex-wrap:wrap;gap:.35rem .6rem;font-size:.84rem;color:rgba(var(--v-theme-on-surface),.86)}
+.ra-batch-summary strong{font-variant-numeric:tabular-nums}
+.ra-batch-summary span{font-size:.78rem;color:rgba(var(--v-theme-on-surface),.65)}
+.ra-batch-actions{display:flex;align-items:center;flex-wrap:wrap;gap:.25rem .4rem}
+.ra-batch-actions .v-btn{text-transform:none;letter-spacing:0}
 .ra-menu-count{margin-inline-start:auto;padding-inline-start:1rem;font-size:.78rem;font-variant-numeric:tabular-nums;color:rgba(var(--v-theme-on-surface),.55)}
 .ra-page .ra-history-table{flex:1 1 auto;min-block-size:140px;overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain;color:rgba(var(--v-theme-on-surface),.92);border:var(--app-grouped-list-border,1px solid rgba(var(--v-theme-on-surface),.1));border-radius:var(--app-surface-radius,16px);background:var(--app-grouped-list-background,rgba(var(--v-theme-surface),.62));box-shadow:var(--app-card-rest-shadow,none);backdrop-filter:var(--app-grouped-list-backdrop-filter,none);-webkit-backdrop-filter:var(--app-grouped-list-backdrop-filter,none)}
 [data-theme="glass"] .ra-page .ra-history-table{border:1px solid var(--glass-border)!important;background:var(--glass-v3-card-background)!important;box-shadow:var(--glass-v3-surface-edge,inset 0 1px 0 var(--glass-highlight)),var(--glass-v3-shadow)!important;backdrop-filter:var(--glass-native-surface-backdrop-filter)!important;-webkit-backdrop-filter:var(--glass-native-surface-backdrop-filter)!important}
@@ -1571,6 +1742,9 @@ onBeforeUnmount(() => {
 .ra-page .ra-record-row--nested .ra-record{padding-inline-start:3rem;background:rgba(var(--v-theme-on-surface),.012)}
 .ra-page .ra-record-row--nested .ra-record:hover{background:var(--mp-list-row-hover,rgba(var(--v-theme-on-surface),.04))}
 .ra-row-state{grid-column:1;grid-row:1;display:flex;align-items:center;justify-content:center;min-block-size:36px}
+.ra-page .ra-record--batch{grid-template-columns:64px minmax(16rem,32rem) minmax(0,1fr) minmax(14rem,19rem)}
+.ra-record--batch .ra-row-state{gap:.25rem}
+.ra-select-checkbox{flex:0 0 auto}
 .ra-cell{grid-column:2;grid-row:1;display:flex;align-items:center;gap:.625rem;min-inline-size:0;padding-block:.375rem}
 .ra-poster-frame{overflow:hidden;flex:0 0 2.625rem;inline-size:2.625rem;block-size:3.9375rem;max-inline-size:2.625rem;max-block-size:3.9375rem;min-inline-size:2.625rem;min-block-size:3.9375rem;background:rgba(var(--v-theme-on-surface),.08)}
 .ra-poster-image{display:block;inline-size:100%;block-size:100%;object-fit:cover;object-position:center;user-select:none}
@@ -1599,16 +1773,36 @@ onBeforeUnmount(() => {
 .ra-choice-file small{display:block;font-size:.7rem;color:rgba(var(--v-theme-on-surface),.58);word-break:break-all}
 .ra-choice-actions{display:flex;flex-wrap:wrap;gap:.4rem;margin-block-start:.15rem}
 .ra-choice-actions .v-btn{text-transform:none;letter-spacing:0}
-.ra-integrity{grid-column:1 / -1;display:flex;flex-direction:column;gap:.35rem;padding:.6rem .75rem;border:1px solid rgba(var(--v-theme-warning),.3);border-radius:10px;background:rgba(var(--v-theme-warning),.05);min-inline-size:0}
-.ra-integrity-title{display:flex;align-items:center;gap:.35rem;font-size:.83rem;font-weight:650;color:rgba(var(--v-theme-on-surface),.92)}
+.ra-integrity{grid-column:1 / -1;display:flex;flex-direction:column;gap:.35rem;padding:.6rem .75rem;border:1px solid rgba(var(--v-theme-error),.34);border-radius:10px;background:rgba(var(--v-theme-error),.055);min-inline-size:0}
+.ra-integrity-title{display:flex;align-items:center;gap:.35rem;font-size:.83rem;font-weight:650;color:rgba(var(--v-theme-error),.95)}
 .ra-integrity-row{font-size:.78rem;line-height:1.5;color:rgba(var(--v-theme-on-surface),.82);overflow-wrap:anywhere;word-break:break-word}
 .ra-facts{grid-column:4;grid-row:1;display:flex;flex-direction:column;gap:.5rem;min-inline-size:0}
+.ra-unverified-note{display:block;align-self:flex-start;max-inline-size:100%;min-inline-size:0;font-size:.73rem;line-height:1.4;color:rgba(var(--v-theme-on-surface),.68)}
+.ra-unverified-note>summary{display:inline-flex;align-items:center;gap:.25rem;max-inline-size:100%;cursor:pointer;list-style:none;overflow-wrap:anywhere;border-radius:4px}
+.ra-unverified-note>summary::-webkit-details-marker{display:none}
+.ra-unverified-note>summary::after{content:'▸';flex:0 0 auto;margin-inline-start:.05rem;font-size:.7rem;opacity:.65}
+.ra-unverified-note[open]>summary::after{transform:rotate(90deg)}
+.ra-unverified-note>summary:focus-visible{outline:2px solid rgba(var(--v-theme-warning),.9);outline-offset:2px}
+.ra-unverified-note .v-icon{flex:0 0 auto}
+.ra-unverified-detail{margin-block-start:.25rem;padding:.35rem .5rem;border-inline-start:2px solid rgba(var(--v-theme-warning),.55);color:rgba(var(--v-theme-on-surface),.8);white-space:pre-wrap;overflow-wrap:anywhere}
 .ra-status{display:flex;align-items:center;justify-content:space-between;gap:.5rem}
-.ra-metadata{display:grid;grid-template-columns:max-content max-content minmax(0,1fr);align-items:center;gap:.5rem;min-inline-size:0;font-size:var(--mp-text-subbody,.82rem);color:rgba(var(--v-theme-on-surface),var(--v-medium-emphasis-opacity))}
-.ra-metadata time{grid-column:3;min-inline-size:max-content;text-align:end;white-space:nowrap}
+.ra-metadata{display:flex;align-items:center;justify-content:space-between;gap:.5rem;min-inline-size:0;font-size:var(--mp-text-subbody,.82rem);color:rgba(var(--v-theme-on-surface),var(--v-medium-emphasis-opacity))}
+.ra-metadata time{flex:0 0 auto;margin-inline-start:auto;min-inline-size:max-content;text-align:end;white-space:nowrap}
+.ra-transfer{display:flex;align-items:center;gap:.45rem;min-inline-size:0;white-space:nowrap}
+.ra-transfer-mode{display:inline-flex;align-items:center;gap:.2rem;padding:.125rem .45rem;border-radius:999px;background:rgba(var(--v-theme-primary),.1);color:rgb(var(--v-theme-primary));font-size:.74rem;font-weight:650;line-height:1.5}
+.ra-transfer-size{font-variant-numeric:tabular-nums;font-weight:650;color:rgba(var(--v-theme-on-surface),.84)}
+.ra-page .ra-record--abnormal{background:rgba(var(--v-theme-error),.045);box-shadow:inset 3px 0 0 rgba(var(--v-theme-error),.72)}
+.ra-page .ra-record--abnormal:hover{background:rgba(var(--v-theme-error),.075)}
+.ra-page .ra-record--unverified{background:rgba(var(--v-theme-warning),.035);box-shadow:inset 3px 0 0 rgba(var(--v-theme-warning),.5)}
+.ra-page .ra-record--unverified:hover{background:rgba(var(--v-theme-warning),.06)}
 .ra-record--pending .ra-identity strong{font-weight:600}
-.ra-delete-option{margin-bottom:14px}
-.ra-delete-path{margin:4px 0 0 32px;padding:8px 10px;border-radius:8px;background:rgba(var(--v-theme-on-surface),.05);font-size:.78rem;line-height:1.5;overflow-wrap:anywhere;color:rgba(var(--v-theme-on-surface),.78)}
+.ra-delete-target{display:flex;flex-direction:column;gap:6px;margin-bottom:16px}
+.ra-delete-path{display:flex;align-items:flex-start;gap:8px;margin:0;padding:8px 10px;border-radius:8px;background:rgba(var(--v-theme-on-surface),.05);font-size:.78rem;line-height:1.5;overflow-wrap:anywhere;color:rgba(var(--v-theme-on-surface),.78)}
+.ra-delete-path-label{flex:0 0 auto;padding:1px 6px;border-radius:4px;background:rgba(var(--v-theme-on-surface),.08);font-size:.7rem;font-weight:600;color:rgba(var(--v-theme-on-surface),.68)}
+.ra-delete-sharing{margin-bottom:16px}
+.ra-delete-choices{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.ra-delete-choice{width:100%;min-height:44px;text-transform:none;letter-spacing:0;font-weight:600}
+@media(max-width:600px){.ra-delete-choices{grid-template-columns:1fr}}
 .ra-pagination{flex:0 0 auto;display:flex;align-items:center;flex-wrap:wrap;gap:.75rem}
 .ra-page-size{flex:0 0 100px;inline-size:100px}
 .ra-page-size :deep(.v-field){border:0!important;border-radius:9999px;background:rgba(var(--v-theme-surface-variant),.04)!important;box-shadow:none!important;min-block-size:2.625rem}
@@ -1635,6 +1829,7 @@ onBeforeUnmount(() => {
 }
 @media (max-width:1100px){
   .ra-page .ra-record{grid-template-columns:32px minmax(12rem,32rem) minmax(0,1fr) minmax(14rem,19rem);gap:.625rem}
+  .ra-page .ra-record--batch{grid-template-columns:60px minmax(12rem,32rem) minmax(0,1fr) minmax(14rem,19rem)}
 }
 @media (max-width:900px){
   .ra-run-note{display:none}
@@ -1645,6 +1840,8 @@ onBeforeUnmount(() => {
   .ra-tools{inline-size:100%;justify-content:flex-end}
   .ra-search{flex:1 1 10rem;inline-size:auto}
   .ra-page .ra-record{grid-template-columns:28px minmax(0,1fr) auto;row-gap:.5rem;padding:.55rem .75rem}
+  .ra-page .ra-record--batch{grid-template-columns:56px minmax(0,1fr) auto}
+  .ra-record--batch .ra-row-state{gap:0}
   .ra-row-state{align-self:start;min-block-size:24px;padding-block-start:.15rem}
   .ra-cell{grid-column:2;grid-row:1}
   .ra-facts{grid-column:3;grid-row:1;align-self:start}

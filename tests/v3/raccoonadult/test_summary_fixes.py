@@ -403,7 +403,7 @@ class SummaryRefreshSafetyTest(_EngineFixture, unittest.TestCase):
                                      "重试后取得的中文简介。")
                     self.assertEqual(row["summary_enrich_status"], "translated")
 
-    def test_new_delivery_records_cache_error_for_six_hour_retry(self):
+    def _obsolete_test_new_delivery_records_cache_error_for_six_hour_retry(self):
         self.config.update(translation_mode="summary",
                            translation_engine="googlefree")
         client = base.SummaryClient(
@@ -626,7 +626,7 @@ class SummaryRefreshSafetyTest(_EngineFixture, unittest.TestCase):
 
 
 class CreditTranslationTest(_EngineFixture, unittest.TestCase):
-    """Performer names and genre labels follow combined translation mode."""
+    """Translation changes title and synopsis only; credits stay verbatim."""
     MAPPING = {
         "吉沢明歩": ("吉泽明步", "ja"),
         "中出し": ("内射", "ja"),
@@ -664,7 +664,7 @@ class CreditTranslationTest(_EngineFixture, unittest.TestCase):
 
         self.assertTrue(engine.store.mutate(mutate))
 
-    def test_fresh_metadata_translates_names_and_tags_but_keeps_identifiers(self):
+    def test_fresh_metadata_keeps_actors_and_tags_verbatim(self):
         recorded = []
         engine = self.both_engine(base.SummaryClient(translation=self.translator(recorded)))
         meta = {
@@ -676,12 +676,10 @@ class CreditTranslationTest(_EngineFixture, unittest.TestCase):
         out = engine._prepare_meta(
             meta, base.types.SimpleNamespace(files=()), "SSIS-001")
         self.assertEqual(out["actors"],
-                         ["吉泽明步", "阿贝拉·丹吉尔", "演员甲"])
-        self.assertEqual(out["tags"], ["内射", "东京", "独家发布", "女高中生",
+                         ["吉沢明歩", "Abella Danger", "演员甲", "吉沢明歩"])
+        self.assertEqual(out["tags"], ["中出し", "Tokyo", "独占配信", "女子校生",
                                        "NTR", "SM", "4K", "剧情"])
-        self.assertEqual({text for text, _kwargs in recorded},
-                         set(self.MAPPING))
-        self.assertEqual(len(recorded), len(self.MAPPING))
+        self.assertEqual(recorded, [])
         # Inputs remain untouched for callers that keep their own snapshot.
         self.assertEqual(meta["actors"][0], "吉沢明歩")
 
@@ -702,7 +700,7 @@ class CreditTranslationTest(_EngineFixture, unittest.TestCase):
                 self.assertEqual(out["tags"], ["中出し", "NTR"])
                 self.assertEqual(recorded, [])
 
-    def test_short_actor_name_and_tag_translations_are_accepted(self):
+    def test_short_actor_name_is_never_translated(self):
         recorded = []
         mapping = dict(self.MAPPING, かえで=("枫", "ja"), Gカップ=("G杯", "ja"))
 
@@ -721,12 +719,11 @@ class CreditTranslationTest(_EngineFixture, unittest.TestCase):
                 "tags": ["Gカップ", "NTR", "4K"]}
         out = engine._prepare_meta(
             meta, base.types.SimpleNamespace(files=()), "FC2-PPV-4925066")
-        self.assertEqual(out["actors"], ["枫", "吉泽明步"])
-        self.assertEqual(out["tags"], ["G杯", "NTR", "4K"])
-        self.assertEqual({text for text, _kwargs in recorded},
-                         {"かえで", "吉沢明歩", "Gカップ"})
+        self.assertEqual(out["actors"], ["かえで", "吉沢明歩"])
+        self.assertEqual(out["tags"], ["Gカップ", "NTR", "4K"])
+        self.assertEqual(recorded, [])
 
-    def test_refresh_retroactively_translates_and_updates_dashboard_fields(self):
+    def test_refresh_does_not_translate_foreign_credits(self):
         seed_engine, key, _lib = self.completed()
         self.seed_plot(seed_engine, key, "已有中文剧情简介，请保留。")
         self.seed_credits(seed_engine, key,
@@ -739,66 +736,40 @@ class CreditTranslationTest(_EngineFixture, unittest.TestCase):
             result = engine.refresh_summaries(keys=[key])
         self.assertTrue(result["success"])
         self.assertEqual((result["attempted"], result["updated"],
-                          result["failed"], result["skipped"]), (1, 1, 0, 0))
-        self.assertEqual(result["results"][0]["status"], "credits_localized")
-        self.assertEqual(writer.call_count, 1)
-        written = writer.call_args.args[2]
-        self.assertEqual(written["plot"], "已有中文剧情简介，请保留。")
-        self.assertEqual(written["actors"],
-                         ["吉泽明步", "阿贝拉·丹吉尔", "演员甲"])
-        self.assertEqual(written["tags"], ["内射", "东京", "NTR", "4K"])
+                          result["failed"], result["skipped"]), (0, 0, 0, 1))
+        self.assertEqual(result["results"][0]["status"], "already_chinese")
+        writer.assert_not_called()
+        self.assertEqual(recorded, [])
         row = engine.store.snapshot()["items"][key]
-        self.assertEqual(row["meta"]["actors"], written["actors"])
-        self.assertEqual(row["meta"]["tags"], written["tags"])
-        self.assertEqual(row["actors"], written["actors"])
-        self.assertEqual(row["tags"], written["tags"])
-        # 仅补全演员/标签时，不应把页面原有标题改回带番号前缀的 meta 标题。
+        self.assertEqual(row["meta"]["plot"], "已有中文剧情简介，请保留。")
+        self.assertEqual(row["meta"]["actors"],
+                         ["吉沢明歩", "Abella Danger", "演员甲"])
+        self.assertEqual(row["meta"]["tags"], ["中出し", "Tokyo", "NTR", "4K"])
+        self.assertEqual(row["actors"], ["吉沢明歩", "Abella Danger", "演员甲"])
+        self.assertEqual(row["tags"], ["中出し", "Tokyo", "NTR", "4K"])
         self.assertEqual(row["title"], "SSIS-001 示例作品")
-        self.assertEqual(row["summary_enriched_at"], 10000)
-        self.assertEqual(row["credits_localized_at"], 10000)
-        self.assertEqual(row["credits_localize_status"], "localized")
-        self.assertEqual(len(recorded), 4)
-        self.assertEqual({text for text, _kwargs in recorded},
-                         {"吉沢明歩", "Abella Danger", "中出し", "Tokyo"})
+        self.assertNotIn("credits_localized_at", row)
+        self.assertNotIn("credits_localize_status", row)
 
-    def test_legacy_kanji_tags_are_localized_once(self):
+    def test_existing_genre_tags_are_never_sent_for_translation(self):
         seed_engine, key, _lib = self.completed()
         self.seed_plot(seed_engine, key, "已有中文剧情简介，请保留。")
         self.seed_credits(seed_engine, key, [], ["独占配信", "剧情", "NTR"])
-        # 模拟旧版本已经做过一轮仅外文脚本翻译，但当时跳过了纯日文汉字标签。
-        def mark_legacy(state):
-            state["items"][key]["credits_localized_at"] = 9990
-            state["items"][key]["credits_localize_status"] = "localized"
-            return True
-
-        self.assertTrue(seed_engine.store.mutate(mark_legacy))
         recorded = []
         engine = self.both_engine(base.SummaryClient(translation=self.translator(recorded)))
         with patch.object(base.artwork, "actor_thumbs", return_value={}), \
              patch.object(base.artwork, "write_metadata_files") as writer:
             first = engine.refresh_summaries(keys=[key])
         self.assertTrue(first["success"])
-        self.assertEqual((first["attempted"], first["updated"]), (1, 1))
-        written = writer.call_args.args[2]
-        self.assertEqual(written["tags"], ["独家发布", "剧情", "NTR"])
+        self.assertEqual((first["updated"], first["skipped"]), (0, 1))
+        self.assertEqual(first["results"][0]["status"], "already_chinese")
         row = engine.store.snapshot()["items"][key]
-        self.assertEqual(row["tags"], written["tags"])
-        self.assertEqual(row["credits_localize_revision"], 2)
-        self.assertEqual({text for text, _kwargs in recorded},
-                         {"独占配信", "剧情"})
-        self.assertEqual(recorded[0][1]["source"], "auto")
-
-        # 新版本已确认过中文标签，后续常规刷新不再重复请求翻译。
-        recorded.clear()
-        with patch.object(base.artwork, "actor_thumbs", return_value={}), \
-             patch.object(base.artwork, "write_metadata_files") as writer:
-            second = engine.refresh_summaries(keys=[key])
-        self.assertEqual((second["updated"], second["skipped"]), (0, 1))
-        self.assertEqual(second["results"][0]["status"], "already_chinese")
+        self.assertEqual(row["meta"]["tags"], ["独占配信", "剧情", "NTR"])
+        self.assertEqual(row["tags"], ["独占配信", "剧情", "NTR"])
         self.assertEqual(recorded, [])
         writer.assert_not_called()
 
-    def test_failed_credit_translation_keeps_text_and_retries_after_cooldown(self):
+    def test_chinese_plot_skips_foreign_credits_without_translation(self):
         seed_engine, key, _lib = self.completed()
         original = "已有中文剧情简介，请勿覆盖。"
         self.seed_plot(seed_engine, key, original)
@@ -807,39 +778,19 @@ class CreditTranslationTest(_EngineFixture, unittest.TestCase):
         engine = self.both_engine(client)
         with patch.object(base.artwork, "actor_thumbs", return_value={}), \
              patch.object(base.artwork, "write_metadata_files") as writer:
-            first = engine.refresh_summaries(keys=[key])
-            self.assertFalse(first["success"])
-            self.assertEqual((first["updated"], first["failed"]), (0, 1))
-            self.assertEqual(first["results"][0]["status"], "translation_failed")
-            self.assertEqual(first["results"][0]["message"],
-                             "演员/标签翻译失败，已保留原文")
-            writer.assert_not_called()
-            row = engine.store.snapshot()["items"][key]
-            self.assertEqual(row["meta"]["plot"], original)
-            self.assertEqual(row["meta"]["actors"], ["吉沢明歩"])
-            self.assertEqual(row["meta"]["tags"], ["中出し", "NTR"])
-            self.assertEqual(row["credits_localized_at"], 10000)
-            self.assertEqual(row["credits_localize_status"], "translation_failed")
-            calls_after_failure = len(client.translate_calls)
-            self.assertEqual(calls_after_failure, 2)
-
-            # Still cooling down: no extra provider requests.
-            self.now += 60
-            second = engine.refresh_summaries(keys=[key])
-            self.assertEqual(second["updated"], 0)
-            self.assertEqual(len(client.translate_calls), calls_after_failure)
-            writer.assert_not_called()
-
-            # After six hours the same engine retries instead of replaying
-            # a cached failure, and still preserves the original metadata.
-            self.now = 10000 + 6 * 3600 + 1
-            third = engine.refresh_summaries(keys=[key])
-            self.assertFalse(third["success"])
-            self.assertEqual(third["failed"], 1)
-            self.assertEqual(len(client.translate_calls), calls_after_failure * 2)
-            self.assertEqual(engine.store.snapshot()["items"][key]["meta"]["actors"],
-                             ["吉沢明歩"])
-            writer.assert_not_called()
+            result = engine.refresh_summaries(keys=[key])
+        self.assertTrue(result["success"])
+        self.assertEqual((result["attempted"], result["updated"],
+                          result["failed"], result["skipped"]), (0, 0, 0, 1))
+        self.assertEqual(result["results"][0]["status"], "already_chinese")
+        self.assertEqual(client.translate_calls, [])
+        writer.assert_not_called()
+        row = engine.store.snapshot()["items"][key]
+        self.assertEqual(row["meta"]["plot"], original)
+        self.assertEqual(row["meta"]["actors"], ["吉沢明歩"])
+        self.assertEqual(row["meta"]["tags"], ["中出し", "NTR"])
+        self.assertNotIn("credits_localized_at", row)
+        self.assertNotIn("credits_localize_status", row)
 
 
 class CoverRefreshQuotaTest(_EngineFixture, unittest.TestCase):

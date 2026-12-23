@@ -202,17 +202,16 @@ class PrepareMetaTest(unittest.TestCase):
         entry = types.SimpleNamespace(files=("/dl/DASS-968.mp4", "/dl/DASS-968.chs.srt"))
         meta = self._meta()
         out = engine._prepare_meta(meta, entry, "DASS-968")
-        # Even an already-Chinese tag is checked once with automatic language
-        # detection; the translator returns it unchanged.
-        self.assertEqual([c[0] for c in calls], ["剧情", "Original", "Plot text"])
+        # Genre labels stay verbatim and are not sent to the translator.
+        self.assertEqual([c[0] for c in calls], ["Original", "Plot text"])
         call_kwargs = {text: kwargs for text, kwargs in calls}
-        self.assertEqual(call_kwargs["剧情"]["source"], "auto")
         self.assertEqual(call_kwargs["Original"]["target"], "zh-CN")
         self.assertEqual(out["title"], "DASS-968 原创标题")
         self.assertEqual(out["original_title"], "Original")
         self.assertEqual(out["plot"], "中文剧情简介")
         self.assertEqual(out["tagline"], "配信開始日 2026-05-21")
         self.assertEqual(out["metatube_rating"], 8.4)
+        self.assertIn("剧情", out["tags"])
         self.assertIn("中文字幕", out["tags"])
         # Source metadata must not be mutated by preparation.
         self.assertEqual(meta["title"], "Original")

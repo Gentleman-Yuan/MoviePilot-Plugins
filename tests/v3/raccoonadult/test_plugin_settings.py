@@ -220,8 +220,8 @@ class PluginActionContractsTest(unittest.TestCase):
         self.assertIn("codes: [item.code],", dashboard)
         self.assertIn("永久删除", dashboard)
         self.assertIn("确认永久删除", dashboard)
-        self.assertIn("此操作不可恢复", dashboard)
-        self.assertIn("未登记的媒体库残留目录", dashboard)
+        self.assertIn("删除后无法恢复", dashboard)
+        self.assertIn("媒体库里有文件、但插件没有记录的文件夹", dashboard)
         self.assertIn("磁盘产物不能恢复成正常刮削记录", (PLUGIN_DIR / "README.md").read_text(
             encoding="utf-8"))
         self.assertNotIn("item.recoverable", dashboard)
@@ -371,7 +371,7 @@ class PluginIdentityTest(unittest.TestCase):
         repo_readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
         self.assertEqual(plugin.plugin_name, "浣熊成人刮削增强版")
-        self.assertEqual(plugin.plugin_version, "0.3.33")
+        self.assertEqual(plugin.plugin_version, "0.3.58")
         self.assertEqual(registry["name"], plugin.plugin_name)
         self.assertEqual(registry["version"], plugin.plugin_version)
         self.assertEqual(package["version"], plugin.plugin_version)
@@ -412,6 +412,163 @@ class PluginSavedToastTest(unittest.TestCase):
         # 没有宿主 Toast 时不能立即关闭，否则唯一的页内成功反馈会消失。
         # 因此整个成功分支中有且仅有一个条件内的 close 调用。
         self.assertEqual(branch.count("emit('close')"), 1)
+
+
+class DeleteApiContractTest(unittest.TestCase):
+    class Engine:
+        def __init__(self):
+            self.calls = []
+
+        def delete(self, key, **kwargs):
+            self.calls.append(("delete", key, kwargs))
+            return {"success": True, "message": "ok"}
+
+        def delete_many(self, keys, **kwargs):
+            self.calls.append(("delete_many", list(keys), kwargs))
+            return {"success": True, "message": "ok"}
+
+    def _plugin(self):
+        plugin = object.__new__(plugin_mod.RaccoonAdult)
+        plugin._engine = self.Engine()
+        return plugin
+
+    def test_single_record_only_reaches_engine_without_file_flags(self):
+        plugin = self._plugin()
+        result = plugin.api_delete({"key": "SSIS-001", "record_only": True})
+        self.assertTrue(result["success"])
+        self.assertEqual(plugin._engine.calls, [(
+            "delete", "SSIS-001",
+            {"delete_source": False, "delete_destination": False,
+             "delete_shared_destination": False, "record_only": True},
+        )])
+
+    def test_single_rejects_any_file_flag_or_non_boolean_record_only(self):
+        plugin = self._plugin()
+        for payload in (
+            {"key": "SSIS-001", "record_only": True, "delete_source": True},
+            {"key": "SSIS-001", "record_only": True, "delete_destination": True},
+            {"key": "SSIS-001", "record_only": True,
+             "delete_shared_destination": True},
+            {"key": "SSIS-001", "record_only": "true"},
+            {"key": "SSIS-001", "record_only": 1},
+        ):
+            result = plugin.api_delete(payload)
+            self.assertFalse(result["success"], payload)
+            self.assertFalse(result["data"]["success"], payload)
+        self.assertEqual(plugin._engine.calls, [])
+
+    def test_batch_record_only_reaches_engine_and_conflicts_are_rejected(self):
+        plugin = self._plugin()
+        result = plugin.api_batch_delete({"keys": ["a", "b"], "record_only": True})
+        self.assertTrue(result["success"])
+        self.assertEqual(plugin._engine.calls, [(
+            "delete_many", ["a", "b"],
+            {"delete_source": False, "delete_destination": False,
+             "delete_shared_destination": False, "record_only": True},
+        )])
+        for payload in (
+            {"keys": ["a"], "record_only": True, "delete_source": True},
+            {"keys": ["a"], "record_only": True, "delete_destination": True},
+            {"keys": ["a"], "record_only": True,
+             "delete_shared_destination": True},
+            {"keys": ["a"], "record_only": "yes"},
+        ):
+            result = plugin.api_batch_delete(payload)
+            self.assertFalse(result["success"], payload)
+            self.assertIn("message", result["data"])
+        self.assertEqual(len(plugin._engine.calls), 1)
+
+
+class ScheduledTickTest(unittest.TestCase):
+    class Watcher:
+        def __init__(self, changed=False):
+            self.dirty = changed
+            self.acked = 0
+
+        def changed(self):
+            return self.dirty
+
+        def acknowledge(self):
+            self.acked += 1
+
+    class Engine:
+        def __init__(self, last_run=None, started=True):
+            self.running = False
+            self.retired = False
+            self.last_run = last_run or {"todo": 0, "processed": 0, "aborted": False}
+            self.start_result = {"started": started, "message": "busy"}
+            self.starts = 0
+
+        def status(self, include_items=True):
+            return {"last_run": dict(self.last_run)}
+
+        def start_run(self):
+            self.starts += 1
+            return dict(self.start_result)
+
+    def _plugin(self, watcher=None, engine=None, startup=False):
+        plugin = object.__new__(plugin_mod.RaccoonAdult)
+        plugin.get_state = lambda: True
+        plugin._watcher = watcher if watcher is not None else self.Watcher()
+        plugin._engine = engine if engine is not None else self.Engine()
+        plugin._startup_scan_pending = startup
+        return plugin
+
+    def test_tick_is_noop_without_change_backlog_or_startup(self):
+        watcher, engine = self.Watcher(), self.Engine()
+        plugin = self._plugin(watcher, engine)
+        plugin._scheduled_tick()
+        self.assertEqual(engine.starts, 0)
+        self.assertEqual(watcher.acked, 0)
+
+    def test_changed_watcher_starts_and_acknowledges_once(self):
+        watcher, engine = self.Watcher(True), self.Engine()
+        plugin = self._plugin(watcher, engine)
+        plugin._scheduled_tick()
+        self.assertEqual(engine.starts, 1)
+        self.assertEqual(watcher.acked, 1)
+
+    def test_unfinished_batch_restarts_without_new_filesystem_event(self):
+        watcher = self.Watcher(False)
+        engine = self.Engine({"todo": 66, "processed": 5, "aborted": False})
+        plugin = self._plugin(watcher, engine)
+        plugin._scheduled_tick()
+        self.assertEqual(engine.starts, 1)
+        self.assertEqual(watcher.acked, 1)
+
+    def test_aborted_batch_does_not_auto_resume(self):
+        engine = self.Engine({"todo": 66, "processed": 5, "aborted": True})
+        plugin = self._plugin(self.Watcher(False), engine)
+        plugin._scheduled_tick()
+        self.assertEqual(engine.starts, 0)
+
+    def test_startup_scan_runs_once_even_without_events(self):
+        watcher, engine = self.Watcher(False), self.Engine()
+        plugin = self._plugin(watcher, engine, startup=True)
+        plugin._scheduled_tick()
+        self.assertEqual(engine.starts, 1)
+        self.assertEqual(watcher.acked, 1)
+        self.assertFalse(plugin._startup_scan_pending)
+        plugin._scheduled_tick()
+        self.assertEqual(engine.starts, 1)
+
+    def test_busy_start_keeps_startup_and_dirty_signal_pending(self):
+        watcher = self.Watcher(True)
+        engine = self.Engine(started=False)
+        plugin = self._plugin(watcher, engine, startup=True)
+        plugin._scheduled_tick()
+        self.assertEqual(engine.starts, 1)
+        self.assertEqual(watcher.acked, 0)
+        self.assertTrue(plugin._startup_scan_pending)
+
+    def test_running_engine_is_never_started_again(self):
+        watcher, engine = self.Watcher(True), self.Engine()
+        engine.running = True
+        plugin = self._plugin(watcher, engine, startup=True)
+        plugin._scheduled_tick()
+        self.assertEqual(engine.starts, 0)
+        self.assertEqual(watcher.acked, 0)
+        self.assertTrue(plugin._startup_scan_pending)
 
 
 if __name__ == "__main__":

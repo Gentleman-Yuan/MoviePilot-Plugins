@@ -30,7 +30,7 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     target: 'esnext',
-    minify: false,
+    minify: 'esbuild',
     cssCodeSplit: true,
   },
   css: {

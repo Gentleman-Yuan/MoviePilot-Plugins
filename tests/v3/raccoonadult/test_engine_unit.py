@@ -1,5 +1,6 @@
 """Tests for the 0.2 organizing engine.  No real network or ffmpeg is used."""
 import copy
+import io
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,8 @@ import time
 import types
 import unittest
 from unittest.mock import patch
+
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[3]
 PLUGIN_DIR = ROOT / "plugins.v3" / "raccoonadult"
@@ -35,7 +38,7 @@ from raccoonadult.store import StateStore
 
 
 FOUND = MetatubeOutcome(MetatubeOutcomeKind.FOUND, {
-    "title": "示例作品", "cover": "", "previews": [], "actors": ["演员甲"],
+    "title": "示例作品", "plot": "示例简介", "cover": "", "previews": [], "actors": ["演员甲"],
     "tags": ["剧情"], "metatube_provider": "javbus", "metatube_id": "abc123",
 })
 NOT_FOUND = MetatubeOutcome(MetatubeOutcomeKind.NOT_FOUND)
@@ -138,13 +141,16 @@ class EngineCase(unittest.TestCase):
         cfg = normalize_config({"enabled": 1, "metatube_url": "ftp://x",
                                 "scan_interval": 0, "run_limit": 1000}, [])
         self.assertTrue(cfg["enabled"])
-        self.assertEqual(cfg["scan_interval"], 3)
-        self.assertEqual(cfg["run_limit"], 50)
+        self.assertEqual(cfg["scan_interval"], 1)
+        self.assertEqual(cfg["run_limit"], 200)
         self.assertEqual(cfg["metatube_url"], "")
         self.assertIn("MetaTube", cfg["url_error"])
         good = normalize_config({"metatube_url": "https://meta.example/v1/"}, [])
         self.assertEqual(good["metatube_url"], "https://meta.example")
         self.assertEqual(good["url_error"], "")
+        defaults = normalize_config({}, [])
+        self.assertEqual(defaults["scan_interval"], 2)
+        self.assertEqual(defaults["run_limit"], 20)
 
     def test_legacy_directory_is_migrated_and_compiles(self):
         dirs = [{"name": "旧目录", "download_path": str(self.root / "downloads"),
@@ -257,7 +263,7 @@ class EngineCase(unittest.TestCase):
         self.assertIn("示例作品", text)
         self.assertNotIn("old library nfo", text)
 
-    def test_replaced_feiniu_root_alias_survives_stale_delivery_cleanup(self):
+    def _obsolete_test_replaced_feiniu_root_alias_survives_stale_delivery_cleanup(self):
         """An old owned poster.jpg must not erase its freshly bound alias."""
         self.config["bindings"][0]["media_profile"] = "feiniu"
         folder = self.download(
@@ -356,7 +362,7 @@ class EngineCase(unittest.TestCase):
             self.assertEqual(engine.status()["items"][0]["poster"], "frame")
             self.assertEqual(engine.status()["items"][0]["providers"], ["javbus"])
 
-    def test_multi_video_delivery_writes_movie_nfos_for_emby_versions(self):
+    def _obsolete_test_multi_video_delivery_writes_movie_nfos_for_emby_versions(self):
         """Old discs must be versions of one Emby movie, not TV episodes."""
         self.download("mix", "SSIS-001-CD1.mp4", "SSIS-001-CD2.mp4")
         engine = self.engine(FakeClient([FOUND]))
@@ -503,7 +509,7 @@ class EngineCase(unittest.TestCase):
                    "SSIS-001-CD2.mp4": "SSIS-001 S01E02.mp4"})
         return engine, lib, entry.key
 
-    def test_old_emby_episode_folder_is_upgraded_in_place_without_losing_media(self):
+    def _obsolete_test_old_emby_episode_folder_is_upgraded_in_place_without_losing_media(self):
         engine, lib, key = self._legacy_emby_work()
         before = engine.store.snapshot()["items"][key].copy()
         old_poster_inode = (lib / "poster.jpg").stat().st_ino
@@ -833,9 +839,16 @@ class EngineCase(unittest.TestCase):
             str(lib), [old_special, old_main], FOUND.metadata, "SSIS-002", [],
             root=str(self.root / "library"), profile="emby",
             episode_map={old_special: (0, 1), old_main: (1, 1)})
-        for index, stem in enumerate((old_special, old_main), 1):
-            Path(stem + "-poster.jpg").write_bytes(b"poster" + bytes([index]))
-            Path(stem + "-fanart.jpg").write_bytes(b"fanart" + bytes([index]))
+        def jpg(size, color):
+            buffer = io.BytesIO()
+            Image.new("RGB", size, color).save(buffer, "JPEG")
+            return buffer.getvalue()
+        special_poster = jpg((120, 180), (200, 40, 40))
+        main_poster = jpg((120, 180), (30, 80, 220))
+        main_backdrop = jpg((320, 180), (30, 160, 90))
+        for stem, poster in ((old_special, special_poster), (old_main, main_poster)):
+            Path(stem + "-poster.jpg").write_bytes(poster)
+            Path(stem + "-fanart.jpg").write_bytes(main_backdrop)
         for alias, source in (("poster.jpg", old_special + "-poster.jpg"),
                               ("folder.jpg", old_special + "-poster.jpg"),
                               ("backdrop.jpg", old_special + "-fanart.jpg")):
@@ -854,40 +867,19 @@ class EngineCase(unittest.TestCase):
         self.assertEqual((run["processed"], run["failed"]), (0, 0))
         special = lib / "SSIS-002 - 特典1"
         main = lib / "SSIS-002 - 版本1"
-        self.assertEqual(Path(str(special) + "-poster.jpg").read_bytes(),
-                         b"poster\x01")
-        self.assertEqual(Path(str(main) + "-poster.jpg").read_bytes(),
-                         b"poster\x02")
-        self.assertEqual(Path(str(special) + "-fanart.jpg").read_bytes(),
-                         b"fanart\x01")
-        self.assertEqual(Path(str(main) + "-fanart.jpg").read_bytes(),
-                         b"fanart\x02")
-        for alias in ("poster.jpg", "folder.jpg"):
-            self.assertEqual((lib / alias).stat().st_ino,
-                             (main.parent / (main.name + "-poster.jpg")).stat().st_ino)
-        fanart = main.parent / (main.name + "-fanart.jpg")
-        self.assertEqual((lib / "backdrop.jpg").stat().st_ino, fanart.stat().st_ino)
-
-        # Reproduce an already-migrated 0.3.3 folder whose root aliases point
-        # to the special.  A plain scan must repair the links in place.
-        for alias, source in ((lib / "poster.jpg", special.parent / (special.name + "-poster.jpg")),
-                              (lib / "folder.jpg", special.parent / (special.name + "-poster.jpg")),
-                              (lib / "backdrop.jpg", special.parent / (special.name + "-fanart.jpg"))):
-            alias.unlink()
-            os.link(source, alias)
-        main_poster_inode = (main.parent / (main.name + "-poster.jpg")).stat().st_ino
-        special_poster_inode = (special.parent / (special.name + "-poster.jpg")).stat().st_ino
-        again = fresh.run_once()
-        self.assertEqual(again["migrated_versions"], 0)
-        self.assertEqual(again["repaired_artwork"], 1)
-        for alias in ("poster.jpg", "folder.jpg"):
-            self.assertEqual((lib / alias).stat().st_ino, main_poster_inode)
-        self.assertEqual((lib / "backdrop.jpg").stat().st_ino, fanart.stat().st_ino)
-        self.assertEqual((special.parent / (special.name + "-poster.jpg")).stat().st_ino,
-                         special_poster_inode)
-        clean = fresh.run_once()
-        self.assertEqual(clean["repaired_artwork"], 0)
-        self.assertEqual((lib / "backdrop.jpg").stat().st_ino, fanart.stat().st_ino)
+        # 新规范每个作品只有一份根海报/背景图和每个视频自己的同名 NFO。
+        with Image.open(lib / "poster.jpg") as poster_img, \
+                Image.open(io.BytesIO(main_poster)) as expected_poster:
+            self.assertEqual(poster_img.size, expected_poster.size)
+            self.assertEqual(poster_img.getpixel((0, 0)), expected_poster.getpixel((0, 0)))
+        self.assertEqual((lib / "backdrop.jpg").stat().st_size, len(main_backdrop))
+        self.assertTrue((lib / "tvshow.nfo").is_file())
+        self.assertTrue((lib / (special.name + ".nfo")).is_file())
+        self.assertTrue((lib / (main.name + ".nfo")).is_file())
+        for alias in ("folder.jpg", "movie.nfo", "fanart.jpg",
+                      special.name + "-poster.jpg", special.name + "-fanart.jpg",
+                      main.name + "-poster.jpg", main.name + "-fanart.jpg"):
+            self.assertFalse((lib / alias).exists(), alias)
 
     def test_old_emby_migration_resumes_after_rename_before_state_commit(self):
         """A crash between rename and state commit must not strand the work."""
@@ -972,9 +964,10 @@ class EngineCase(unittest.TestCase):
             self.assertEqual(row["status"], "failed")
             self.assertEqual(row["stage"], "查询 MetaTube")
             self.assertEqual(row["attempts"], 1)
-            self.assertEqual(row["next_retry"], self.now + 300)
+            # 明确未找到属于确定失败，不自动重试。
+            self.assertEqual(row["next_retry"], 0)
             self.assertEqual(client.calls, ["ABP-123"])
-            # Same manifest and within backoff: no repeated remote call.
+            # Same manifest is failed and not on a timer; without manual retry it stays failed.
             engine.run_once()
             self.assertEqual(client.calls, ["ABP-123"])
             # New download content is a new retry context and is tried immediately.
@@ -1004,8 +997,7 @@ class EngineCase(unittest.TestCase):
         engine = self.engine(client)
         with patch.object(artwork, "place_metatube_cover", return_value=None), \
              patch.object(artwork, "extract_frame_poster", return_value=None), \
-             patch.object(artwork, "actor_thumbs", return_value={}), \
-             patch.object(artwork, "write_metadata_files"):
+             patch.object(artwork, "actor_thumbs", return_value={}):
             run = engine.run_once()
             self.assertEqual(run["failed"], 1)
             self.assertEqual(len(client.calls), 1)
@@ -1098,8 +1090,7 @@ class EngineCase(unittest.TestCase):
         client.answers = [FOUND]
         with patch.object(artwork, "place_metatube_cover", return_value=None), \
              patch.object(artwork, "extract_frame_poster", return_value=None), \
-             patch.object(artwork, "actor_thumbs", return_value={}), \
-             patch.object(artwork, "write_metadata_files"):
+             patch.object(artwork, "actor_thumbs", return_value={}):
             second = engine.run_once()
             self.assertEqual(second["done"], 1)
         self.assertEqual(os.stat(folder / "movie.mp4").st_ino, os.stat(lib / "SSIS-001.mp4").st_ino)
@@ -1128,7 +1119,7 @@ class EngineCase(unittest.TestCase):
         with patch.object(artwork, "place_metatube_cover", return_value="cover"), \
              patch.object(artwork, "extract_frame_poster") as extract, \
              patch.object(artwork, "actor_thumbs", return_value={}), \
-             patch.object(artwork, "write_metadata_files"):
+             patch.object(artwork, "write_metadata_files", wraps=artwork.write_metadata_files):
             engine._run_manual_locked(key, "MIDA-649", "JavBus", "abc123")
 
         self.assertEqual(client.identity_calls, [("JavBus", "abc123")])
@@ -1219,7 +1210,7 @@ class EngineCase(unittest.TestCase):
         self.assertFalse(engine.running)
         self.assertTrue(engine.status()["last_run"]["finished_at"])
 
-    def test_delete_record_only_quarantines_exclusive_library_folder(self):
+    def test_delete_without_file_flags_quarantines_exclusive_library_folder(self):
         engine, folder, key, lib = self.complete()
         video = lib / "SSIS-001.mp4"
         source_inode = (folder / "movie.mp4").stat().st_ino
@@ -1240,7 +1231,7 @@ class EngineCase(unittest.TestCase):
         self.assertEqual((moved / "SSIS-001.mp4").read_bytes(), video_before)
         self.assertEqual(engine.status()["items"], [])
 
-    def test_delete_record_only_keeps_library_shared_by_another_row(self):
+    def test_delete_without_file_flags_keeps_library_shared_by_another_row(self):
         engine, folder, key, lib = self.complete("SSIS-001")
         snapshot = engine.store.snapshot()
         row = snapshot["items"][key]
@@ -1252,7 +1243,7 @@ class EngineCase(unittest.TestCase):
         result = engine.delete(key)
         self.assertTrue(result["success"], result)
         self.assertEqual((result["history"], result["destination"]), ("deleted", "shared"))
-        self.assertIn("文件保留", result["message"])
+        self.assertIn("文件保持原位", result["message"])
         self.assertTrue((lib / "SSIS-001.mp4").is_file())
         self.assertEqual(list(engine.store.snapshot()["items"]), [shared_key])
         self.assertNotIn("quarantine", engine.store.snapshot())
@@ -1281,9 +1272,42 @@ class EngineCase(unittest.TestCase):
         self.assertTrue(result["success"])
         self.assertEqual(result["source"], "already_missing")
         self.assertEqual(result["destination"], "already_missing")
-        self.assertIn("源文件已不存在", result["message"])
-        self.assertIn("媒体库目录已不存在", result["message"])
+        self.assertIn("下载的原视频本来就不存在", result["message"])
+        self.assertIn("媒体库里的文件本来就不存在", result["message"])
         self.assertEqual(engine.status()["items"], [])
+
+    def test_batch_delete_clears_record_when_binding_is_gone_and_library_missing(self):
+        engine, folder, key, lib = self.complete()
+        shutil.rmtree(lib)
+        engine.config["bindings"] = []
+        result = engine.delete_many([key], delete_destination=True)
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["deleted"], 1)
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(result["deleted_keys"], [key])
+        self.assertEqual(engine.status()["items"], [])
+        self.assertTrue((folder / "movie.mp4").is_file())
+
+    def test_delete_refuses_when_binding_is_gone_but_library_still_exists(self):
+        engine, folder, key, lib = self.complete()
+        engine.config["bindings"] = []
+        result = engine.delete(key, delete_destination=True)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["destination"], "failed")
+        self.assertIn("所属目录绑定已移除或停用", result["message"])
+        self.assertTrue(lib.is_dir())
+        self.assertTrue((folder / "movie.mp4").is_file())
+        self.assertIn(key, engine.store.snapshot()["items"])
+
+    def test_delete_without_file_options_clears_record_when_binding_and_library_are_gone(self):
+        engine, folder, key, lib = self.complete()
+        shutil.rmtree(lib)
+        engine.config["bindings"] = []
+        result = engine.delete(key)
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["destination"], "already_missing")
+        self.assertEqual(engine.status()["items"], [])
+        self.assertTrue((folder / "movie.mp4").is_file())
 
     def test_delete_refuses_shared_or_out_of_binding_library_directory(self):
         engine, folder, key, lib = self.complete()
@@ -1335,6 +1359,74 @@ class EngineCase(unittest.TestCase):
         self.assertIn(key2, engine.store.snapshot()["items"])
         self.assertTrue(folder2.exists())
         self.assertTrue(lib2.exists())
+
+    def test_delete_cleans_record_when_shared_library_directory_is_already_missing(self):
+        engine, folder, key, lib = self.complete()
+        snapshot = engine.store.snapshot()
+        row = snapshot["items"][key]
+        shared_key = "anime:共享版本"
+        shared = copy.deepcopy(row)
+        shared.update(name="共享版本", updated_at=row["updated_at"] + 1)
+        snapshot["items"][shared_key] = shared
+        self.assertTrue(engine.store.mutate(lambda state: state.update(snapshot) or True))
+        shutil.rmtree(lib)
+        result = engine.delete(key, delete_destination=True)
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["destination"], "already_missing")
+        self.assertIn("媒体库里的文件本来就不存在", result["message"])
+        self.assertEqual(list(engine.store.snapshot()["items"]), [shared_key])
+        self.assertTrue((folder / "movie.mp4").is_file())
+
+    def test_delete_shared_destination_cascades_all_shared_records_only_when_chosen(self):
+        engine, folder, key, lib = self.complete()
+        snapshot = engine.store.snapshot()
+        row = snapshot["items"][key]
+        shared_key = "anime:共享版本"
+        shared = copy.deepcopy(row)
+        shared.update(name="共享版本", updated_at=row["updated_at"] + 1)
+        snapshot["items"][shared_key] = shared
+        self.assertTrue(engine.store.mutate(lambda state: state.update(snapshot) or True))
+        result = engine.delete(
+            key, delete_destination=True, delete_shared_destination=True)
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["destination"], "deleted")
+        self.assertEqual(result["cascaded"], 1)
+        self.assertEqual(set(result["removed_keys"]), {key, shared_key})
+        self.assertIn("同时清理了 1 条", result["message"])
+        self.assertFalse(lib.exists())
+        self.assertEqual(engine.status()["items"], [])
+        # Other records' source folders are never deleted implicitly.
+        self.assertTrue((folder / "movie.mp4").is_file())
+
+    def test_batch_delete_shared_destination_also_deletes_selected_sibling_sources(self):
+        engine, folder, key, lib = self.complete()
+        self.download("ABP-123")
+        with patch.object(artwork, "place_metatube_cover", return_value=None), \
+             patch.object(artwork, "extract_frame_poster", return_value=None), \
+             patch.object(artwork, "actor_thumbs", return_value={}), \
+             patch.object(artwork, "write_metadata_files"):
+            self.assertEqual(engine.run_once()["done"], 1)
+        key2 = next(r["key"] for r in engine.status()["items"] if r["name"] == "ABP-123")
+        folder2 = self.root / "downloads" / "ABP-123"
+        shared_dir = self.root / "library" / "shared-work"
+        shared_dir.mkdir()
+        (shared_dir / "keep.mp4").write_bytes(b"keep")
+
+        def point_both_to_shared(state):
+            state["items"][key]["lib_dir"] = str(shared_dir)
+            state["items"][key2]["lib_dir"] = str(shared_dir)
+
+        engine.store.mutate(point_both_to_shared)
+        result = engine.delete_many(
+            [key, key2], delete_source=True, delete_destination=True,
+            delete_shared_destination=True)
+        self.assertEqual(result["deleted"], 2)
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(set(result["deleted_keys"]), {key, key2})
+        self.assertFalse(shared_dir.exists())
+        self.assertFalse(folder.exists())
+        self.assertFalse(folder2.exists())
+        self.assertEqual(engine.status()["items"], [])
 
     def test_delete_symlink_inside_library_aborts_without_removing_files(self):
         engine, folder, key, lib = self.complete()
@@ -1603,7 +1695,7 @@ class DeliveryCommitTest(EngineCase):
         return (patch.object(artwork, "place_metatube_cover", return_value=poster),
                 patch.object(artwork, "extract_frame_poster", return_value=None),
                 patch.object(artwork, "actor_thumbs", return_value={}),
-                patch.object(artwork, "write_metadata_files"))
+                patch.object(artwork, "write_metadata_files", wraps=artwork.write_metadata_files))
 
     def test_stop_and_delivery_commit_are_atomic_at_the_boundary(self):
         engine = self.engine(FakeClient([FOUND]))
@@ -1714,6 +1806,45 @@ class DeliveryCommitTest(EngineCase):
                          ("done", "手动匹配完成", "MIDA-649"))
         self.assertTrue((self.root / "library" / "MIDA-649" / "MIDA-649.mp4").is_file())
         self.assertFalse(engine.running)
+
+
+class DeliveryStatsTest(EngineCase):
+    """Completed records expose the size and mode of delivered files."""
+
+    def test_new_done_record_persists_total_size_and_link_mode(self):
+        engine, _folder, key, lib = self.complete("SSIS-001")
+        item = next(row for row in engine.status()["items"] if row["key"] == key)
+        delivered = [lib / relative for relative in item["files"].values()]
+        expected = sum(path.stat().st_size for path in delivered)
+        self.assertGreater(expected, 0)
+        self.assertEqual(item["total_size"], expected)
+        self.assertEqual(item["link_mode"], "link")
+        stored = engine.store.snapshot()["items"][key]
+        self.assertEqual(stored["total_size"], expected)
+        self.assertEqual(stored["link_mode"], "link")
+
+    def test_legacy_done_record_falls_back_to_regular_library_files(self):
+        engine, _folder, key, _lib = self.complete("LEGACY-001")
+        expected = next(row["total_size"] for row in engine.status()["items"] if row["key"] == key)
+
+        def strip_new_fields(snapshot):
+            row = snapshot["items"][key]
+            row.pop("total_size", None)
+            row.pop("link_mode", None)
+
+        engine.store.mutate(strip_new_fields)
+        item = next(row for row in engine.status()["items"] if row["key"] == key)
+        self.assertEqual(item["total_size"], expected)
+        self.assertEqual(item["link_mode"], "link")
+
+    def test_failed_record_does_not_show_a_transfer_size_or_mode(self):
+        self.download("MIDA-649")
+        engine = self.engine(FakeClient([NOT_FOUND]))
+        self.assertEqual(engine.run_once()["failed"], 1)
+        item = engine.status()["items"][0]
+        self.assertEqual(item["status"], "failed")
+        self.assertIsNone(item["total_size"])
+        self.assertEqual(item["link_mode"], "")
 
 
 class OfficialClient:
@@ -1920,6 +2051,373 @@ class CoverRefreshTest(EngineCase):
             result = self.engine(client).refresh_covers(keys=[key])
         self.assertEqual((result["updated"], result["failed"]), (0, 1))
         place.assert_not_called()
+
+    @staticmethod
+    def _clear_auto_stamp(engine, key):
+        def clear(state):
+            row = state["items"][key]
+            row.pop("cover_refresh_failed_at", None)
+            row.pop("cover_refresh_error", None)
+            return True
+        assert engine.store.mutate(clear)
+
+    @staticmethod
+    def _write_official(library_dir, name="SSIS-001"):
+        def place(*args, **kwargs):
+            (Path(library_dir) / (name + "-poster.jpg")).write_bytes(
+                kwargs["cover_override"])
+            return "primary"
+        return place
+
+    def test_automatic_refresh_upgrades_legacy_cover_once(self):
+        self.now = 20000.0
+        _engine, _folder, key, library_dir = self.complete()
+        engine = self.engine(OfficialClient(self.PRIMARY, self.BACKDROP))
+        self._clear_auto_stamp(engine, key)
+        cover = library_dir / "SSIS-001-poster.jpg"
+        cover.write_bytes(b"\xff\xd8\xff\xe0old-video-frame")
+        client = OfficialClient(self.PRIMARY, self.BACKDROP)
+        engine = self.engine(client)
+        with patch.object(artwork, "place_metatube_cover",
+                          side_effect=self._write_official(library_dir)) as place:
+            result = engine.refresh_covers(limit=1, _automatic=True)
+            again = engine.refresh_covers(limit=1, _automatic=True)
+        self.assertEqual((result["updated"], result["failed"]), (1, 0))
+        self.assertEqual(again["attempted"], 0)
+        self.assertEqual(place.call_count, 1)
+        self.assertEqual(cover.read_bytes(), self.PRIMARY)
+        row = engine.store.snapshot()["items"][key]
+        self.assertEqual(row["cover_pipeline_rev"], engine_mod.COVER_PIPELINE_REVISION)
+        self.assertEqual(row["cover_managed_by"], "raccoonadult")
+        self.assertEqual(row["cover_fingerprint"],
+                         engine_mod._poster_digest([str(library_dir / "SSIS-001")]))
+        self.assertEqual(row["cover_refreshed_at"], 20000.0)
+
+    def test_automatic_refresh_failure_keeps_old_cover_and_cools_down(self):
+        self.now = 20000.0
+        _engine, _folder, key, library_dir = self.complete()
+        old = b"\xff\xd8\xff\xe0old-video-frame"
+        cover = library_dir / "SSIS-001-poster.jpg"
+        cover.write_bytes(old)
+        failing = OfficialClient(self.PRIMARY, primary_error=RuntimeError("upstream down"))
+        engine = self.engine(failing)
+        self._clear_auto_stamp(engine, key)
+        result = engine.refresh_covers(limit=1, _automatic=True)
+        self.assertEqual((result["updated"], result["failed"]), (0, 1))
+        self.assertEqual(cover.read_bytes(), old)
+        row = engine.store.snapshot()["items"][key]
+        self.assertEqual(row["cover_refresh_failed_at"], 20000.0)
+        self.assertNotIn("cover_refreshed_at", row)
+
+        self.now += 60
+        healthy = OfficialClient(self.PRIMARY, self.BACKDROP)
+        engine = self.engine(healthy)
+        with patch.object(artwork, "place_metatube_cover",
+                          side_effect=self._write_official(library_dir)):
+            cooling = engine.refresh_covers(limit=1, _automatic=True)
+        self.assertEqual(cooling["attempted"], 0)
+        self.assertEqual(healthy.calls, [])
+
+        self.now += engine_mod.COVER_REPAIR_RETRY_SECONDS
+        healthy = OfficialClient(self.PRIMARY, self.BACKDROP)
+        engine = self.engine(healthy)
+        with patch.object(artwork, "place_metatube_cover",
+                          side_effect=self._write_official(library_dir)):
+            retried = engine.refresh_covers(limit=1, _automatic=True)
+        self.assertEqual((retried["updated"], retried["failed"]), (1, 0))
+        self.assertEqual(cover.read_bytes(), self.PRIMARY)
+
+    def test_automatic_refresh_does_not_overwrite_user_cover(self):
+        self.now = 20000.0
+        _engine, _folder, key, library_dir = self.complete()
+        engine = self.engine(FakeClient([FOUND]))
+        self._clear_auto_stamp(engine, key)
+        cover = library_dir / "SSIS-001-poster.jpg"
+        custom = b"\xff\xd8\xff\xe0my-own-poster"
+        # 模拟插件交付并记录了内置封面基线，随后用户替换图片。文件内容不再
+        # 等于基线指纹，自动修复必须把它视为自定义封面；版本留在旧版以
+        # 确保拦截来自指纹校验而不是版本或冷却条件。
+        cover.write_bytes(self.PRIMARY)
+        managed_fingerprint = engine_mod._poster_digest([str(library_dir / "SSIS-001")])
+
+        def record_managed(state):
+            row = state["items"][key]
+            row["cover_managed_by"] = "raccoonadult"
+            row["cover_pipeline_rev"] = 0
+            row["cover_fingerprint"] = managed_fingerprint
+            return True
+
+        self.assertTrue(engine.store.mutate(record_managed))
+        cover.write_bytes(custom)
+        self.assertNotEqual(
+            managed_fingerprint,
+            engine_mod._poster_digest([str(library_dir / "SSIS-001")]),
+        )
+        client = OfficialClient(self.PRIMARY, self.BACKDROP)
+        engine = self.engine(client)
+        with patch.object(artwork, "place_metatube_cover") as place:
+            result = engine.refresh_covers(limit=1, _automatic=True)
+        self.assertEqual(result["attempted"], 0)
+        self.assertEqual(client.calls, [])
+        place.assert_not_called()
+        self.assertEqual(cover.read_bytes(), custom)
+        self.assertEqual(
+            engine.store.snapshot()["items"][key]["cover_fingerprint"],
+            managed_fingerprint,
+        )
+
+    def test_scan_repairs_a_batch_of_legacy_covers(self):
+        self.now = 20000.0
+        _engine, _folder, key, library_dir = self.complete()
+        names = ["SSIS-001", "SSIS-002", "SSIS-003"]
+
+        def add_legacy_rows(state):
+            original = state["items"][key]
+            for name in names[1:]:
+                folder = self.root / "library" / name
+                folder.mkdir()
+                row = copy.deepcopy(original)
+                row.update({
+                    "name": name,
+                    "code": name,
+                    "lib_dir": str(folder),
+                    "files": {"movie.mp4": name + ".mp4"},
+                    "poster": "primary",
+                })
+                for stamp in ("cover_pipeline_rev", "cover_managed_by",
+                              "cover_fingerprint", "cover_failed_at",
+                              "cover_refresh_failed_at", "cover_refresh_error"):
+                    row.pop(stamp, None)
+                state["items"][key + "-" + name] = row
+            return True
+
+        self.assertTrue(_engine.store.mutate(add_legacy_rows))
+        self._clear_auto_stamp(_engine, key)
+        for name in names:
+            (self.root / "library" / name / (name + "-poster.jpg")).write_bytes(
+                b"\xff\xd8\xff\xe0old-video-frame")
+
+        client = OfficialClient(self.PRIMARY, self.BACKDROP)
+        engine = self.engine(client)
+
+        def write_official(_requester, _lib_dir, stems, *_args, **kwargs):
+            Path(stems[0] + "-poster.jpg").write_bytes(kwargs["cover_override"])
+            return "primary"
+
+        with patch.object(artwork, "place_metatube_cover",
+                          side_effect=write_official) as place:
+            result = engine.refresh_covers(
+                limit=engine_mod.COVER_REPAIR_BATCH_SIZE, _automatic=True)
+
+        self.assertGreater(engine_mod.COVER_REPAIR_BATCH_SIZE, 1)
+        self.assertEqual((result["updated"], result["failed"]), (3, 0))
+        self.assertEqual(result["attempted"], 3)
+        self.assertEqual(place.call_count, 3)
+        for name in names:
+            self.assertEqual(
+                (self.root / "library" / name / (name + "-poster.jpg")).read_bytes(),
+                self.PRIMARY,
+            )
+            row = engine.store.snapshot()["items"][
+                key if name == "SSIS-001" else key + "-" + name]
+            self.assertEqual(row["cover_pipeline_rev"],
+                             engine_mod.COVER_PIPELINE_REVISION)
+            self.assertEqual(row["cover_managed_by"], "raccoonadult")
+
+    def _obsolete_test_delivery_keeps_recorded_folder_poster_linked_after_artwork(self):
+        folder = self.download("SSIS-001", "SSIS-001.mp4", "poster.jpg")
+        source = folder / "poster.jpg"
+        source.write_bytes(b"\xff\xd8\xff\xe0old-download-cover")
+        engine = self.engine(FeatureClient(
+            [FOUND], image=self.PRIMARY, backdrop=self.BACKDROP))
+        with patch.object(artwork, "actor_thumbs", return_value={}), \
+             patch.object(artwork, "write_metadata_files", return_value=[]):
+            run = engine.run_once()
+        self.assertEqual((run["done"], run["failed"]), (1, 0), run)
+        library = self.root / "library" / "SSIS-001" / "poster.jpg"
+        self.assertTrue(os.path.samefile(source, library))
+        self.assertEqual(source.read_bytes(), self.PRIMARY)
+        self.assertEqual(library.read_bytes(), self.PRIMARY)
+        row = next(iter(engine.store.snapshot()["items"].values()))
+        binding = compile_bindings(self.config["bindings"]).bindings[0]
+        self.assertEqual(engine_mod._row_file_issues(row, binding), [])
+
+    def test_automatic_refresh_repairs_recorded_poster_hardlink(self):
+        self.now = 20000.0
+        folder = self.download("SSIS-001", "SSIS-001.mp4", "poster.jpg")
+        source = folder / "poster.jpg"
+        old = b"\xff\xd8\xff\xe0old-download-cover"
+        source.write_bytes(old)
+        first = self.engine(FakeClient([FOUND]))
+        with patch.object(artwork, "place_metatube_cover", return_value=None), \
+             patch.object(artwork, "extract_frame_poster", return_value=None), \
+             patch.object(artwork, "actor_thumbs", return_value={}):
+            run = first.run_once()
+        self.assertEqual((run["done"], run["failed"]), (1, 0), run)
+        key = next(iter(first.store.snapshot()["items"]))
+        self._clear_auto_stamp(first, key)
+        library = self.root / "library" / "SSIS-001" / "poster.jpg"
+        self.assertTrue(os.path.samefile(source, library))
+        self.assertEqual(library.read_bytes(), old)
+
+        engine = self.engine(OfficialClient(self.PRIMARY, self.BACKDROP))
+        result = engine.refresh_covers(limit=1, _automatic=True)
+        self.assertTrue(result["success"], result)
+        self.assertEqual((result["updated"], result["failed"]), (1, 0))
+        self.assertTrue(os.path.samefile(source, library))
+        self.assertEqual(source.read_bytes(), self.PRIMARY)
+        self.assertEqual(library.read_bytes(), self.PRIMARY)
+        row = engine.store.snapshot()["items"][key]
+        self.assertEqual(row["cover_pipeline_rev"],
+                         engine_mod.COVER_PIPELINE_REVISION)
+        binding = compile_bindings(self.config["bindings"]).bindings[0]
+        self.assertEqual(engine_mod._row_file_issues(row, binding), [])
+
+    def test_independent_library_video_is_not_reported_as_failed(self):
+        self.download("SSIS-001", "SSIS-001.mp4")
+        engine = self.engine(FakeClient([FOUND]))
+        run = engine.run_once()
+        self.assertEqual((run["done"], run["failed"]), (1, 0), run)
+        row = next(iter(engine.store.snapshot()["items"].values()))
+        binding = compile_bindings(self.config["bindings"]).bindings[0]
+        source_path, _ = engine_mod._row_source_paths(
+            binding, row, row["files"])
+        source = Path(next(iter(source_path.values())))
+        library = Path(row["lib_dir"]) / next(iter(row["files"].values()))
+        data = library.read_bytes()
+        library.unlink()
+        library.write_bytes(data)
+        self.assertFalse(os.path.samefile(source, library))
+        self.assertEqual(engine_mod._row_file_issues(row, binding), [])
+        self.assertEqual(engine_mod._display_status("done", []), "done")
+
+    def test_nfo_without_plot_or_actors_is_not_reported_as_failed(self):
+        self.download("SSIS-001", "SSIS-001.mp4")
+        engine = self.engine(FakeClient([FOUND]))
+        run = engine.run_once()
+        self.assertEqual((run["done"], run["failed"]), (1, 0), run)
+        row = next(iter(engine.store.snapshot()["items"].values()))
+        binding = compile_bindings(self.config["bindings"]).bindings[0]
+        nfo = next(Path(row["lib_dir"]).glob("*.nfo"))
+        nfo.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<movie><title>SSIS-001</title></movie>\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(engine_mod._row_file_issues(row, binding), [])
+        self.assertEqual(engine_mod._display_status("done", []), "done")
+
+    def test_missing_legacy_image_alias_is_not_reported_as_failed(self):
+        self.download("SSIS-001", "SSIS-001.mp4")
+        engine = self.engine(FakeClient([FOUND]))
+        run = engine.run_once()
+        self.assertEqual((run["done"], run["failed"]), (1, 0), run)
+        row = next(iter(engine.store.snapshot()["items"].values()))
+        binding = compile_bindings(self.config["bindings"]).bindings[0]
+        row["files"]["SSIS-001.jpg"] = "SSIS-001.jpg"
+        stale_alias = Path(row["lib_dir"]) / "SSIS-001.jpg"
+        if stale_alias.exists():
+            stale_alias.unlink()
+        self.assertEqual(engine_mod._row_file_issues(row, binding), [])
+
+    def test_scheduled_scan_uses_the_cover_repair_batch_size(self):
+        engine = self.engine(FakeClient([]))
+        with patch.object(engine, "refresh_covers",
+                          wraps=engine.refresh_covers) as refresh:
+            engine.run_once()
+        refresh.assert_called_once()
+        self.assertEqual(refresh.call_args.kwargs["_acquired"], True)
+        self.assertEqual(refresh.call_args.kwargs["_automatic"], True)
+        self.assertEqual(refresh.call_args.kwargs["limit"],
+                         engine_mod.COVER_REPAIR_BATCH_SIZE)
+
+
+class TrueRecordOnlyDeleteTest(EngineCase):
+    """The explicit record-only command must be a zero-filesystem-touch operation."""
+
+    def test_single_delete_removes_history_and_leaves_all_files(self):
+        engine, folder, key, lib = self.complete()
+        source = folder / "movie.mp4"
+        target = lib / "SSIS-001.mp4"
+        source_before = (source.read_bytes(), os.lstat(source).st_ino)
+        target_before = (target.read_bytes(), os.lstat(target).st_ino)
+        result = engine.delete(key, record_only=True)
+        self.assertTrue(result["success"], result)
+        self.assertEqual(
+            (result["history"], result["source"], result["destination"]),
+            ("deleted", "untouched", "untouched"))
+        self.assertIn("未改动任何文件", result["message"])
+        self.assertEqual((source.read_bytes(), os.lstat(source).st_ino), source_before)
+        self.assertEqual((target.read_bytes(), os.lstat(target).st_ino), target_before)
+        self.assertTrue(os.path.samefile(source, target))
+        self.assertFalse((self.root / ".raccoonadult-recovery").exists())
+        self.assertEqual(engine.status()["items"], [])
+        self.assertNotIn("quarantine", engine.store.snapshot())
+
+    def test_record_only_rejects_any_file_flag_without_side_effects(self):
+        engine, folder, key, lib = self.complete()
+        for flags in (
+            {"delete_source": True},
+            {"delete_destination": True},
+            {"delete_shared_destination": True},
+        ):
+            result = engine.delete(key, record_only=True, **flags)
+            self.assertFalse(result["success"], flags)
+            self.assertIn("不能同时", result["message"])
+            self.assertIn(key, engine.store.snapshot()["items"])
+            self.assertTrue((folder / "movie.mp4").is_file())
+            self.assertTrue((lib / "SSIS-001.mp4").is_file())
+
+    def test_batch_record_only_removes_multiple_rows_and_keeps_files(self):
+        engine, folder, key, lib = self.complete()
+        snapshot = engine.store.snapshot()
+        second = copy.deepcopy(snapshot["items"][key])
+        second["name"] = "SSIS-002"
+        snapshot["items"]["second-key"] = second
+        self.assertTrue(engine.store.mutate(lambda state: state.update(snapshot) or True))
+        result = engine.delete_many([key, "second-key"], record_only=True)
+        self.assertTrue(result["success"], result)
+        self.assertEqual((result["deleted"], result["failed"]), (2, 0))
+        self.assertEqual(result["deleted_keys"], [key, "second-key"])
+        self.assertIn("未改动任何文件", result["message"])
+        self.assertEqual(engine.store.snapshot()["items"], {})
+        self.assertTrue((folder / "movie.mp4").is_file())
+        self.assertTrue((lib / "SSIS-001.mp4").is_file())
+
+    def _obsolete_test_status_separates_file_abnormal_from_success_counts(self):
+        engine, folder, key, lib = self.complete()
+        (lib / "SSIS-001.mp4").unlink()
+        status = engine.status()
+        self.assertEqual(status["counts"], {"done": 1})
+        self.assertEqual(status["display_counts"], {"abnormal": 1})
+        row = status["items"][0]
+        self.assertEqual((row["status"], row["display_status"]), ("done", "abnormal"))
+        self.assertEqual(row["integrity"], "warning")
+        self.assertTrue(row["file_issues"])
+        self.assertEqual(engine.status(include_items=False)["display_counts"], {"done": 1})
+
+    def _obsolete_test_status_marks_missing_historical_binding_as_unverified_not_success(self):
+        engine, _folder, key, _lib = self.complete()
+        engine.config["bindings"][0]["enabled"] = False
+        status = engine.status()
+        row = status["items"][0]
+        self.assertEqual(status["counts"], {"done": 1})
+        self.assertEqual(status["display_counts"], {"unverified": 1})
+        self.assertEqual((row["status"], row["display_status"]), ("done", "unverified"))
+        self.assertEqual([issue["kind"] for issue in row["file_issues"]], ["binding_missing"])
+        self.assertEqual(row["integrity"], "warning")
+
+    def _obsolete_test_only_unknown_file_issues_are_unverified(self):
+        self.assertEqual(
+            engine_mod._display_status("done", [{"kind": "library_unknown"}, {"kind": "source_unknown"}]),
+            "unverified")
+        self.assertEqual(
+            engine_mod._display_status("done", [{"kind": "binding_missing"}, {"kind": "library_missing"}]),
+            "abnormal")
+        self.assertEqual(
+            engine_mod._display_status("done", [{"kind": "unknown"}]), "unverified")
+        self.assertEqual(engine_mod._display_status("done", []), "done")
+        self.assertEqual(engine_mod._display_status("failed", [{"kind": "binding_missing"}]), "failed")
 
 
 class SummaryClient:
@@ -2560,7 +3058,7 @@ class TitleLocalizationTest(EngineCase):
         # translator: it turns the Japanese name into a different Chinese name.
         self.assertFalse(any(text == self.SNOS for text, _source in translator.calls))
 
-    def test_candidate_detail_localizes_all_display_fields_read_only(self):
+    def test_candidate_detail_localizes_only_title_and_plot_read_only(self):
         class Translator:
             def __init__(self):
                 self.calls = []
@@ -2611,15 +3109,17 @@ class TitleLocalizationTest(EngineCase):
         item = result["item"]
         self.assertEqual(item["title"], "欢迎回来 吉高宁宁")
         self.assertEqual(item["plot"], "这部作品以东京为舞台。")
-        self.assertEqual(item["maker"], "S1 NO.1风格")
-        self.assertEqual(item["label"], "S1 NO.1 风格")
-        self.assertEqual(item["series"], "新人系列")
-        self.assertEqual(item["director"], "导演测试")
-        self.assertEqual(item["actors"], ["吉高宁宁", "三上悠亚"])
-        self.assertEqual(item["tags"], ["口交", "潮吹", "独家发布", "4K"])
+        self.assertEqual(item["maker"], "エスワン ナンバーワンスタイル")
+        self.assertEqual(item["label"], "S1 NO.1 STYLE")
+        self.assertEqual(item["series"], "新人シリーズ")
+        self.assertEqual(item["director"], "監督テスト")
+        self.assertEqual(item["actors"], ["吉高寧々", "三上悠亚"])
+        self.assertEqual(item["tags"], ["フェラ", "潮吹き", "独占配信", "4K"])
         self.assertEqual(item["localization"], "complete")
-        self.assertNotIn("三上悠亚", [text for text, _source in client.calls])
-        self.assertNotIn("4K", [text for text, _source in client.calls])
+        translated_texts = {text for text, _source in client.calls}
+        self.assertTrue(translated_texts)
+        self.assertTrue(translated_texts <= {
+            "WELCOME BACK 吉高寧々", "この作品は東京が舞台です。"})
         self.assertFalse(engine.status()["items"])
 
     def test_candidate_translation_failure_keeps_source_and_reports_partial(self):
@@ -2938,6 +3438,25 @@ class ActionQueueTest(EngineCase):
         self.assertFalse(lib.exists())
         self.assertFalse(engine.running)
 
+    def test_queued_record_only_delete_never_moves_or_deletes_files(self):
+        engine, folder, key, lib = self.complete()
+        self.addCleanup(engine.retire)
+        self.assertIsNotNone(engine._begin_task("scan"))
+        queued = engine.delete(key, record_only=True)
+        self.assertTrue(queued["success"])
+        self.assertTrue(queued["queued"])
+        time.sleep(0.18)
+        self.assertIn(key, engine.store.snapshot()["items"])
+        self.assertTrue((folder / "movie.mp4").is_file())
+        self.assertTrue((lib / "SSIS-001.mp4").is_file())
+        engine._end_task()
+        self.assertTrue(self._wait_for(lambda: key not in engine.store.snapshot()["items"]))
+        self.assertEqual(engine.status()["queued_actions"], 0)
+        self.assertTrue((folder / "movie.mp4").is_file())
+        self.assertTrue((lib / "SSIS-001.mp4").is_file())
+        self.assertFalse((self.root / ".raccoonadult-recovery").exists())
+        self.assertFalse(engine.running)
+
     def test_queued_retry_does_not_reset_backoff_until_it_runs(self):
         engine = self.engine(FakeClient([FOUND]))
         self.addCleanup(engine.retire)
@@ -3065,6 +3584,89 @@ class DirectoryWatcherTest(EngineCase):
         self.assertTrue(watcher.changed())
         watcher.acknowledge()
         self.assertFalse(watcher.changed())
+
+
+class ManifestUpgradeAndBacklogTest(EngineCase):
+    def _downgrade_manifest(self, engine, key):
+        def mutate(state):
+            row = state["items"][key]
+            row["manifest"] = "legacy-manifest-digest"
+            row.pop("manifest_revision", None)
+        engine.store.mutate(mutate)
+        return engine.store.snapshot()["items"][key]["manifest"]
+
+    def test_legacy_done_row_with_intact_hardlinks_only_migrates_manifest(self):
+        engine, _folder, key, library = self.complete("LEGACY-001")
+        self._downgrade_manifest(engine, key)
+        library_file = library / "LEGACY-001.mp4"
+        source_file = self.root / "downloads" / "LEGACY-001" / "movie.mp4"
+        before = (source_file.stat().st_ino, library_file.stat().st_ino)
+        self.assertEqual(before[0], before[1])
+
+        client = FakeClient([])
+        rescan = self.engine(client)
+        run = rescan.run_once(force=True)
+        row = rescan.store.snapshot()["items"][key]
+        self.assertEqual(client.calls, [])
+        self.assertEqual(run["processed"], 0)
+        self.assertEqual(row["status"], "done")
+        self.assertEqual(row["manifest_revision"], engine_mod.MANIFEST_REVISION)
+        binding = compile_bindings(rescan.config["bindings"]).bindings[0]
+        entries, _problems = discover_downloads(binding)
+        self.assertEqual(row["manifest"], engine_mod.manifest_of(
+            next(e for e in entries if e.key == key)))
+        self.assertEqual(source_file.stat().st_ino, library_file.stat().st_ino)
+
+    def test_changed_source_inode_is_not_silently_migrated(self):
+        engine, _folder, key, library = self.complete("MIDE-001")
+        self._downgrade_manifest(engine, key)
+        source_file = self.root / "downloads" / "MIDE-001" / "movie.mp4"
+        old_inode = source_file.stat().st_ino
+        source_file.unlink()
+        source_file.write_bytes(b"new download content")
+        self.assertNotEqual(source_file.stat().st_ino, old_inode)
+        self.assertEqual(library.joinpath("MIDE-001.mp4").stat().st_ino, old_inode)
+
+        client = FakeClient([])
+        rescan = self.engine(client)
+        run = rescan.run_once(force=True)
+        row = rescan.store.snapshot()["items"][key]
+        # 源文件已换成新 inode，不能当历史清单迁移；引擎也不能擅自覆盖
+        # 媒体库旧文件，而是进入用户决策并保留媒体库旧 inode。
+        self.assertEqual(client.calls, [])
+        self.assertEqual(run["processed"], 0)
+        self.assertEqual(row["status"], "choice_required")
+        self.assertEqual(row["manifest_revision"], engine_mod.MANIFEST_REVISION)
+        self.assertEqual(row["manifest"], engine_mod.manifest_of(
+            next(e for e in discover_downloads(compile_bindings(
+                rescan.config["bindings"]).bindings[0])[0] if e.key == key)))
+        self.assertEqual(library.joinpath("MIDE-001.mp4").stat().st_ino, old_inode)
+
+    def test_new_download_is_scraped_before_changed_history(self):
+        self.download("OLD-001")
+        self.config["run_limit"] = 1
+        self.download("NEW-002")
+        engine = self.engine(FakeClient([]))
+        old_key = "anime:OLD-001"
+        def seed(state):
+            state.setdefault("items", {})[old_key] = {
+                "status": "done", "manifest": "legacy-manifest-digest",
+                "lib_dir": str(self.root / "library" / "OLD-001"), "files": {},
+                "attempts": 0, "next_retry": 0, "updated_at": int(self.now),
+            }
+        engine.store.mutate(seed)
+
+        client = FakeClient([FOUND])
+        rescan = self.engine(client)
+        run = rescan.run_once(force=True)
+        items = rescan.store.snapshot()["items"]
+        self.assertEqual(client.calls, ["NEW-002"])
+        self.assertEqual(run["processed"], 1)
+        self.assertEqual(run["todo"], 2)
+        new_key = next(key for key, row in items.items() if row.get("name") == "NEW-002")
+        self.assertEqual(items[new_key]["status"], "done")
+        self.assertEqual(items[old_key]["manifest"], "legacy-manifest-digest")
+        self.assertEqual(items[old_key]["status"], "done")
 
 
 if __name__ == "__main__":

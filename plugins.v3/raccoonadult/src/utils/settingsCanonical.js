@@ -3,6 +3,13 @@
 // with what the backend read back, without treating harmless server-side
 // canonicalization as a failed save.
 
+export const MIN_SCAN_INTERVAL = 1
+export const DEFAULT_SCAN_INTERVAL = 2
+export const MAX_SCAN_INTERVAL = 3600
+export const MIN_RUN_LIMIT = 1
+export const DEFAULT_RUN_LIMIT = 20
+export const MAX_RUN_LIMIT = 200
+
 export const DEFAULT_FEATURES = Object.freeze({
   enable_collections: false,
   enable_directors: true,
@@ -271,8 +278,10 @@ export function canonicalizeSettings(input) {
   const tpdbReady = Boolean(tpdbToken)
   const javdbRequested = hasOwn(cfg, 'javdb_enabled') ? backendFlag(cfg.javdb_enabled) : javdbReady
   const tpdbRequested = hasOwn(cfg, 'tpdb_enabled') ? backendFlag(cfg.tpdb_enabled) : tpdbReady
-  const interval = clamp(integerOrDefault(cfg.scan_interval, 5), 3, 3600)
-  const limit = clamp(integerOrDefault(cfg.run_limit, 5), 1, 50)
+  const interval = clamp(integerOrDefault(cfg.scan_interval, DEFAULT_SCAN_INTERVAL),
+    MIN_SCAN_INTERVAL, MAX_SCAN_INTERVAL)
+  const limit = clamp(integerOrDefault(cfg.run_limit, DEFAULT_RUN_LIMIT),
+    MIN_RUN_LIMIT, MAX_RUN_LIMIT)
   return {
     enabled: Boolean(cfg.enabled),
     metatube_enabled: backendFlag(cfg.metatube_enabled, true),

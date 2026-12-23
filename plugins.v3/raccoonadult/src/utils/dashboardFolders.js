@@ -4,7 +4,7 @@
 // group; they are never merged into a current directory with the same name.
 
 const EMPTY_COUNTS = () => ({
-  failed: 0, unsupported: 0, pending: 0, done: 0, unknown: 0,
+  failed: 0, done: 0, unknown: 0,
 })
 
 function text(value) {
@@ -61,9 +61,8 @@ export function buildFolderGroups(items, bindings) {
       groups.set(key, group)
     }
     group.items.push(item)
-    const status = text(item?.status)
-    const bucket = ['failed', 'unsupported', 'pending', 'done'].includes(status)
-      ? status : 'unknown'
+    const status = text(item?.display_status || item?.status)
+    const bucket = status === 'done' ? 'done' : 'failed'
     group.counts[bucket] += 1
   }
 

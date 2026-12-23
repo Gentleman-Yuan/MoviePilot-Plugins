@@ -2,8 +2,14 @@
 import { computed, inject, nextTick, onMounted, reactive, ref } from 'vue'
 import {
   DEFAULT_FEATURES as featureDefaults,
+  DEFAULT_RUN_LIMIT,
+  DEFAULT_SCAN_INTERVAL,
   FEATURE_SWITCH_KEYS as featureSwitchKeys,
   FEATURE_TEXT_KEYS as featureTextKeys,
+  MAX_RUN_LIMIT,
+  MAX_SCAN_INTERVAL,
+  MIN_RUN_LIMIT,
+  MIN_SCAN_INTERVAL,
   canonicalSignature,
   metaTubeUrlProblem,
   normalizeProviderList,
@@ -37,8 +43,8 @@ const form = reactive({
   javdb_token: '',
   tpdb_enabled: false,
   tpdb_token: '',
-  interval: 5,
-  limit: 5,
+  interval: DEFAULT_SCAN_INTERVAL,
+  limit: DEFAULT_RUN_LIMIT,
   bindings: [],
   media_profile: 'feiniu',
   ...featureDefaults,
@@ -110,8 +116,8 @@ function apply(value) {
   form.javdb_token = c.javdb_token || ''
   form.tpdb_enabled = Boolean(c.tpdb_enabled)
   form.tpdb_token = c.tpdb_token || ''
-  form.interval = asInt(c.scan_interval ?? 5, 5)
-  form.limit = asInt(c.run_limit ?? 5, 5)
+  form.interval = asInt(c.scan_interval ?? DEFAULT_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
+  form.limit = asInt(c.run_limit ?? DEFAULT_RUN_LIMIT, DEFAULT_RUN_LIMIT)
   form.media_profile = c.media_profile === 'emby' ? 'emby' : 'feiniu'
   form.bindings = rowsFrom(c.bindings)
   for (const key of featureSwitchKeys) {
@@ -410,11 +416,11 @@ function collectProblems(requireReady) {
   if (model.tpdb_enabled && !model.tpdb_token) {
     problems.push('已启用 ThePornDB，请填写访问令牌。')
   }
-  if (!Number.isInteger(model.scan_interval) || model.scan_interval < 3 || model.scan_interval > 3600) {
-    problems.push('事件信号检查间隔须为 3–3600 秒的整数。')
+  if (!Number.isInteger(model.scan_interval) || model.scan_interval < MIN_SCAN_INTERVAL || model.scan_interval > MAX_SCAN_INTERVAL) {
+    problems.push(`新增监听检查间隔须为 ${MIN_SCAN_INTERVAL}–${MAX_SCAN_INTERVAL} 秒的整数。`)
   }
-  if (!Number.isInteger(model.run_limit) || model.run_limit < 1 || model.run_limit > 50) {
-    problems.push('每轮最多处理须为 1–50 条的整数。')
+  if (!Number.isInteger(model.run_limit) || model.run_limit < MIN_RUN_LIMIT || model.run_limit > MAX_RUN_LIMIT) {
+    problems.push(`每批最多处理须为 ${MIN_RUN_LIMIT}–${MAX_RUN_LIMIT} 条的整数。`)
   }
   model.bindings.forEach((row, index) => {
     if (!row.enabled) return
@@ -609,7 +615,7 @@ onMounted(() => {
 
       <div class="ra-head">
         <v-avatar color="primary" variant="tonal" rounded="lg" size="40">
-          <v-icon icon="mdi-movie-open-cog" size="22" />
+          <v-icon icon="mdi-movie-open-outline" size="22" />
         </v-avatar>
         <div class="ra-head-text">
           <div class="ra-title">浣熊成人刮削增强版</div>
@@ -729,7 +735,7 @@ onMounted(() => {
         <v-card variant="outlined" rounded="lg" class="ra-source-card ra-source-card--metatube" :class="{ 'ra-source-on': form.metatube_enabled }">
           <div class="ra-source-head">
             <v-avatar color="primary" variant="tonal" rounded="lg" size="36">
-              <v-icon icon="mdi-cube-scan" size="20" />
+              <v-icon icon="mdi-cube-outline" size="20" />
             </v-avatar>
             <div class="ra-source-heading">
               <div class="ra-source-name">MetaTube</div>
@@ -768,7 +774,7 @@ onMounted(() => {
       </div>
 
       <div class="ra-section-title">
-        <v-icon color="primary" size="20" icon="mdi-folder-link-outline" />
+        <v-icon color="primary" size="20" icon="mdi-folder-sync-outline" />
         <span>目录绑定</span>
       </div>
       <div class="ra-hint text-body-2 text-medium-emphasis">下载目录只读，硬链接进入媒体库；两目录不能相同或相互包含。来自 MoviePilot 的目录只读，避免两份配置漂移；手动绑定的路径可以编辑。</div>
@@ -831,7 +837,7 @@ onMounted(() => {
             label="媒体库根目录"
             variant="outlined"
             color="primary"
-            prepend-inner-icon="mdi-library-outline"
+            prepend-inner-icon="mdi-library"
             placeholder="媒体库根目录绝对路径"
             spellcheck="false"
             hide-details
@@ -860,26 +866,27 @@ onMounted(() => {
         <v-text-field
           v-model.number="form.interval"
           type="number"
-          min="3"
-          max="3600"
+          :min="MIN_SCAN_INTERVAL"
+          :max="MAX_SCAN_INTERVAL"
           step="1"
-          label="事件信号检查间隔（秒）"
+          label="新增监听检查间隔（秒）"
           variant="outlined"
           color="primary"
-          hint="只检查监听器的内存信号，不会每几秒重扫目录；检测到新增视频才触发整理"
+          hint="只检查监听器是否收到新增信号，不会重扫目录；发现新增视频后自动整理"
           persistent-hint
           @update:model-value="onEdit"
         />
         <v-text-field
           v-model.number="form.limit"
           type="number"
-          min="1"
-          max="50"
+          :min="MIN_RUN_LIMIT"
+          :max="MAX_RUN_LIMIT"
           step="1"
-          label="每轮最多（条）"
+          label="每批最多处理（条）"
           variant="outlined"
           color="primary"
-          hide-details
+          hint="单次最多处理条数；没处理完的队列会在当前批次结束后自动继续"
+          persistent-hint
           @update:model-value="onEdit"
         />
       </div>
@@ -984,7 +991,7 @@ onMounted(() => {
           </div>
 
           <div class="ra-dialog-section">
-            <div class="ra-dialog-title"><v-icon color="primary" size="20" icon="mdi-image-multiple-outline" /><span>徽章与主图</span></div>
+            <div class="ra-dialog-title"><v-icon color="primary" size="20" icon="mdi-image-outline" /><span>徽章与主图</span></div>
             <div class="ra-feature-grid ra-feature-single">
               <div class="ra-feature-row">
                 <div class="ra-feature-copy">
@@ -1000,7 +1007,7 @@ onMounted(() => {
                 label="徽章图片地址"
                 variant="outlined"
                 color="primary"
-                prepend-inner-icon="mdi-badge-account-horizontal-outline"
+                prepend-inner-icon="mdi-card-account-details-outline"
                 placeholder="zimu.png"
                 hint="可填 MetaTube 内置徽章名（例如 zimu.png），或服务端能访问到的徽章图片 URL，建议使用 PNG。"
                 persistent-hint
@@ -1017,7 +1024,7 @@ onMounted(() => {
                 label="主图裁切比例"
                 variant="outlined"
                 color="primary"
-                prepend-inner-icon="mdi-crop"
+                prepend-inner-icon="mdi-image-sync-outline"
                 placeholder="-1"
                 hint="负数使用服务端默认；正数按该宽高比请求主图。"
                 persistent-hint
@@ -1033,7 +1040,7 @@ onMounted(() => {
                 label="默认图片质量"
                 variant="outlined"
                 color="primary"
-                prepend-inner-icon="mdi-image-quality-high"
+                prepend-inner-icon="mdi-image-outline"
                 placeholder="90"
                 hint="请求主图时使用的 JPEG 压缩质量，范围 0–100，默认 90。"
                 persistent-hint
@@ -1098,7 +1105,7 @@ onMounted(() => {
                 label="标语模板"
                 variant="outlined"
                 color="primary"
-                prepend-inner-icon="mdi-format-quote-open-outline"
+                prepend-inner-icon="mdi-format-quote-close"
                 placeholder="配信開始日 {date}"
                 hide-details
                 spellcheck="false"
@@ -1130,7 +1137,7 @@ onMounted(() => {
                 label="翻译引擎"
                 variant="outlined"
                 color="primary"
-                prepend-inner-icon="mdi-cog-transfer-outline"
+                prepend-inner-icon="mdi-cog-outline"
                 hide-details
                 @update:model-value="onEdit"
               />
@@ -1170,7 +1177,7 @@ onMounted(() => {
           </div>
 
           <div class="ra-dialog-section">
-            <div class="ra-dialog-title"><v-icon color="primary" size="20" icon="mdi-text-search-variant" /><span>名称替换</span></div>
+            <div class="ra-dialog-title"><v-icon color="primary" size="20" icon="mdi-text-box-search-outline" /><span>名称替换</span></div>
             <div class="ra-hint text-caption text-medium-emphasis">每行一条规则，格式为「原文=替换内容」，仅替换首次出现的等号；等号右侧留空表示删除匹配到的原文。</div>
             <div class="ra-feature-grid ra-feature-single">
               <div class="ra-feature-row">
