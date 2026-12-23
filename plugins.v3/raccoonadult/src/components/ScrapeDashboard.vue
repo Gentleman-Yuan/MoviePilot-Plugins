@@ -78,11 +78,13 @@ const loadTimers = new Set()
 
 const STATUS = {
   done: { label: '成功', color: 'success', icon: 'mdi-check-circle-outline' },
+  pending: { label: '等待处理', color: 'info', icon: 'mdi-clock-outline' },
   failed: { label: '失败', color: 'error', icon: 'mdi-alert-circle-outline' },
 }
 const FILTERS = [
   { value: 'all', label: '全部', icon: 'mdi-filter-multiple-outline', color: 'primary' },
   { value: 'done', label: '成功', icon: 'mdi-check-circle', color: 'success' },
+  { value: 'pending', label: '等待处理', icon: 'mdi-clock-outline', color: 'info' },
   { value: 'failed', label: '失败', icon: 'mdi-alert-circle', color: 'error' },
 ]
 const SORT_OPTIONS = [
@@ -91,7 +93,7 @@ const SORT_OPTIONS = [
   { title: '状态', value: 'status' },
   { title: '时间', value: 'updated_at' },
 ]
-const STATUS_SORT_ORDER = { failed: 0, done: 1 }
+const STATUS_SORT_ORDER = { failed: 0, pending: 1, done: 2 }
 
 function errorText(e) {
   const d = e?.response?.data || {}
@@ -198,7 +200,8 @@ const runButtonTitle = computed(() => {
 })
 const problems = computed(() => Array.isArray(status.value?.problems) ? status.value.problems : [])
 const successCount = computed(() => items.value.filter(item => displayStatusOf(item) === 'done').length)
-const failedCount = computed(() => items.value.length - successCount.value)
+const pendingCount = computed(() => items.value.filter(item => displayStatusOf(item) === 'pending').length)
+const failedCount = computed(() => items.value.length - successCount.value - pendingCount.value)
 const retryableCount = computed(() => failedCount.value)
 const filtered = computed(() => {
   const q = keyword.value.trim().toLowerCase()
@@ -268,7 +271,7 @@ const rangeText = computed(() => {
   const end = Math.min(page.value * pageSize.value, sorted.value.length)
   return `显示 ${start}–${end} / 共 ${sorted.value.length} 条`
 })
-const FOLDER_STATUS_KEYS = ['failed', 'done']
+const FOLDER_STATUS_KEYS = ['failed', 'pending', 'done']
 function folderStats(group) {
   return FOLDER_STATUS_KEYS.map(status => {
     const info = STATUS[status] || { label: '未知', color: 'grey', icon: 'mdi-help-circle-outline' }
@@ -310,7 +313,9 @@ watch(selectedCount, (count) => {
 
 function filterCount(value) {
   if (value === 'all') return items.value.length
-  return value === 'done' ? successCount.value : failedCount.value
+  if (value === 'done') return successCount.value
+  if (value === 'pending') return pendingCount.value
+  return failedCount.value
 }
 function onFilter(value) {
   filter.value = value
@@ -400,9 +405,10 @@ function destinationText(item) {
     const stage = item?.stage ? `${item.stage}：` : ''
     return `${stage}${item?.reason || '处理失败'}`
   }
+  if (displayStatusOf(item) === 'pending') return item?.stage || '等待处理'
   if (item?.lib_dir) return item.lib_dir
   if (row?.library_root) return row.library_root
-  return item?.status === 'pending' ? '等待处理' : '媒体库路径'
+  return '媒体库路径'
 }
 async function load(silent = false) {
   const token = loadGate.begin()
@@ -948,7 +954,7 @@ onBeforeUnmount(() => {
         </h2>
         <div class="ra-count-line">
           <v-chip size="small" variant="tonal" class="ra-count-chip" :title="lastRunText">
-            共 {{ items.length }} 条记录<template v-if="status"> · 成功 {{ successCount }} · 失败 {{ failedCount }}</template>
+            共 {{ items.length }} 条记录<template v-if="status"> · 成功 {{ successCount }} · 等待 {{ pendingCount }} · 失败 {{ failedCount }}</template>
           </v-chip>
           <v-btn
             v-if="retryableCount"

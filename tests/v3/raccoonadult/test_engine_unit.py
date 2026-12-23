@@ -1824,6 +1824,58 @@ class ReprocessAndStartTest(EngineCase):
         self.assertEqual(items[key]["title"], "SSIS-001 重新整理后的标题")
         self.assertEqual(items[untouched_key], untouched_before)
 
+    def test_reprocess_marks_selected_row_without_download_source_failed(self):
+        engine = self.engine(FakeClient([FOUND]))
+        self._seed(engine)
+        engine.reprocess(["done", "failed"])
+
+        engine._run_reprocess_keys(["done", "failed"])
+
+        items = engine.store.snapshot()["items"]
+        for key in ("done", "failed"):
+            self.assertEqual(items[key]["status"], "failed")
+            self.assertEqual(items[key]["stage"], "重新整理")
+            self.assertIn("未找到对应的下载源", items[key]["reason"])
+            self.assertIn("请检查下载源是否仍在", items[key]["next_step"])
+            self.assertFalse(items[key]["retryable"])
+        self.assertEqual(items["untouched"]["status"], "done")
+
+    def test_reprocess_continues_across_multiple_batches(self):
+        engine = self.engine(FakeClient([FOUND]))
+        keys = [f"pending-{index:03d}" for index in range(5)]
+
+        def seed(state):
+            state["items"] = {
+                key: {"status": "pending", "stage": "等待重新整理"} for key in keys
+            }
+
+        engine.store.mutate(seed)
+        calls = []
+
+        def fake_run_once(*, force=False, limit=None, only_keys=None, _acquired=False):
+            pending = sorted(only_keys or [])
+            calls.append((force, limit, list(only_keys), _acquired))
+
+            def finish_batch(state):
+                for key in pending[:limit]:
+                    state["items"][key]["status"] = "done"
+
+            engine.store.mutate(finish_batch)
+            return {"started": True, "processed": len(pending[:limit])}
+
+        with patch.object(engine, "run_once", side_effect=fake_run_once), \
+                patch("raccoonadult.engine.MAX_RUN_LIMIT", 2):
+            engine._run_reprocess_keys(keys)
+
+        self.assertEqual([call[1] for call in calls], [2, 2, 1])
+        self.assertTrue(all(call[0] and call[3] for call in calls))
+        self.assertEqual(
+            [len(call[2]) for call in calls],
+            [5, 3, 1],
+        )
+        items = engine.store.snapshot()["items"]
+        self.assertTrue(all(items[key]["status"] == "done" for key in keys))
+
     def test_busy_reprocess_defers_reset_and_queues_only_explicit_keys(self):
         engine = self.engine(FakeClient([FOUND]))
         self._seed(engine)

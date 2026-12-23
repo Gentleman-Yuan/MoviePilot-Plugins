@@ -1449,12 +1449,7 @@ class ScrapeEngine:
                     result = self.reprocess(keys)
                     changed = int(result.get("changed") or 0)
                     if changed:
-                        self.run_once(
-                            force=True,
-                            limit=min(len(keys), MAX_RUN_LIMIT),
-                            only_keys=keys,
-                            _acquired=True,
-                        )
+                        self._run_reprocess_keys(keys)
                         self._log(f"已执行排队中的重新整理：处理 {changed} 条记录")
                 elif kind == "manual":
                     self._run_manual_locked(payload["key"], payload["code"],
@@ -3532,23 +3527,104 @@ class ScrapeEngine:
 
     def _reprocess_worker_main(self, keys: List[str]) -> None:
         try:
-            self.run_once(
-                force=True,
-                limit=min(len(keys), MAX_RUN_LIMIT),
-                only_keys=keys,
-                _acquired=True,
-            )
+            self._run_reprocess_keys(keys)
         except Exception as exc:  # background boundary
             self._log(
                 f"重新整理任务异常：{type(exc).__name__}: {_one_line(exc)}",
                 "error",
             )
             try:
+                self._fail_unresolved_reprocess(
+                    keys,
+                    f"重新整理异常（{type(exc).__name__}），请检查下载源后重试",
+                )
+            except Exception:
+                pass
+            try:
                 self.store.save()
             except Exception:
                 pass
         finally:
             self._end_task()
+
+    def _fail_unresolved_reprocess(self, keys: Iterable[str], reason: str) -> int:
+        """把已经尝试过、但不在下载源中的待整理记录明确标成失败。"""
+        wanted = {key for key in keys if isinstance(key, str) and key}
+        if not wanted:
+            return 0
+        now = int(self.clock())
+
+        def mutate(state):
+            changed = 0
+            for key, row in state.get("items", {}).items():
+                if key not in wanted or not isinstance(row, dict) \
+                        or row.get("status") != "pending":
+                    continue
+                row.update({
+                    "status": "failed",
+                    "stage": "重新整理",
+                    "reason": reason,
+                    "attempts": int(row.get("attempts") or 0) + 1,
+                    "next_retry": 0,
+                    "next_step": "请检查下载源是否仍在，然后重新整理。",
+                    "updated_at": now,
+                    "retryable": False,
+                    "retry_manifest": "",
+                })
+                changed += 1
+            return changed
+
+        return int(self.store.mutate(mutate) or 0)
+
+    def _run_reprocess_keys(self, keys: Iterable[str]) -> Dict[str, Any]:
+        """分批执行选中的重新整理；源已消失的条目明确失败，不再永久等待。"""
+        wanted = list(dict.fromkeys(
+            key for key in keys if isinstance(key, str) and key))
+        last: Dict[str, Any] = {}
+        while wanted:
+            snapshot_items = self.store.snapshot().get("items", {})
+            pending = [
+                key for key in wanted
+                if isinstance(snapshot_items.get(key), dict)
+                and snapshot_items[key].get("status") == "pending"
+            ]
+            if not pending:
+                break
+            before_count = len(pending)
+            last = self.run_once(
+                force=True,
+                limit=min(before_count, MAX_RUN_LIMIT),
+                only_keys=pending,
+                _acquired=True,
+            )
+            if last.get("started") is False:
+                break
+            if last.get("aborted") or self._stop.is_set():
+                break
+            remaining_items = self.store.snapshot().get("items", {})
+            remaining = [
+                key for key in pending
+                if isinstance(remaining_items.get(key), dict)
+                and remaining_items[key].get("status") == "pending"
+            ]
+            if len(remaining) == before_count:
+                # run_once 会在选中的待整理项中按 key 排序后最多处理
+                # MAX_RUN_LIMIT 条；没有进展时只能判定这一批缺源，
+                # 不能把尚未轮到的后续批次也一起判失败。
+                attempted = sorted(pending)[:min(before_count, MAX_RUN_LIMIT)]
+                changed = self._fail_unresolved_reprocess(
+                    attempted,
+                    "未找到对应的下载源，文件可能已移动或删除，请检查后重试。",
+                )
+                if changed:
+                    self._log(
+                        f"重新整理有 {changed} 条未找到下载源，已标记为失败",
+                        "warning",
+                    )
+                else:
+                    break
+            wanted = remaining
+        return last
 
     def delete(self, key: str, *, delete_source: bool = False,
                delete_destination: bool = False,

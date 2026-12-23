@@ -393,7 +393,7 @@ class PluginIdentityTest(unittest.TestCase):
         repo_readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
         self.assertEqual(plugin.plugin_name, "浣熊成人刮削增强版")
-        self.assertEqual(plugin.plugin_version, "0.3.61")
+        self.assertEqual(plugin.plugin_version, "0.3.62")
         self.assertEqual(registry["name"], plugin.plugin_name)
         self.assertEqual(registry["version"], plugin.plugin_version)
         self.assertEqual(package["version"], plugin.plugin_version)

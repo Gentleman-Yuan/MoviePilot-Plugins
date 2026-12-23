@@ -56,9 +56,12 @@ export function unverifiedDetail(item) {
   return lines.join('\n') || '暂时没法确认文件还在，先不算成功'
 }
 
-// 大页面只区分整理成功和失败；历史待核验、文件异常与未识别都并入失败。
+// 等待整理不等于失败；异常与未识别仍归失败，待核验保持简短的失败态。
 export function displayStatusOf(item) {
-  return String(item?.display_status || item?.status || '') === 'done' ? 'done' : 'failed'
+  const status = String(item?.display_status || item?.status || '')
+  if (status === 'done') return 'done'
+  if (status === 'pending') return 'pending'
+  return 'failed'
 }
 
 // 仅改大页面展示名称，不修改下载目录绑定及后端保存的原始分类名。

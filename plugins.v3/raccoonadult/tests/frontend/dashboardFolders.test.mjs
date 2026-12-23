@@ -35,7 +35,7 @@ test('folder mode uses active bindings, keeps history separate, and preserves co
   assert.equal(wuma.root, '/Alpha/无码')
   assert.equal(wuma.bound, true)
   assert.deepEqual(wuma.items.map(item => item.key), ['u1', 'u2', 'u3', 'u4'])
-  assert.deepEqual(wuma.counts, { failed: 3, done: 1, unknown: 0 })
+  assert.deepEqual(wuma.counts, { failed: 2, pending: 1, done: 1, unknown: 0 })
 
   assert.equal(yuma.name, '有码', 'a blank binding name falls back to its root basename')
   assert.equal(yuma.root, '/Alpha/有码')
@@ -50,7 +50,7 @@ test('folder mode uses active bindings, keeps history separate, and preserves co
   assert.equal(old.bound, false)
   assert.equal(unbound.name, '未绑定目录')
   assert.equal(unbound.binding_id, '')
-  assert.deepEqual(unbound.counts, { failed: 1, done: 0, unknown: 0 })
+  assert.deepEqual(unbound.counts, { failed: 1, pending: 0, done: 0, unknown: 0 })
   assert.equal(groups.some(group => group.key === 'binding:b-empty'), false,
     'an empty directory must not invent records')
 })
@@ -154,7 +154,7 @@ test('dashboard uses accessible disclosures for folders and removed the status-g
   assert.match(source, /failed: \{ label: '失败', color: 'error'/)
   assert.equal(source.includes('待核验'), false)
   assert.equal(source.includes('文件异常：'), false)
-  assert.match(source, /成功 \{\{ successCount \}\} · 失败 \{\{ failedCount \}\}/)
+  assert.match(source, /成功 \{\{ successCount \}\} · 等待 \{\{ pendingCount \}\} · 失败 \{\{ failedCount \}\}/)
   assert.match(source, /localCategoryName\(row\.group\.name\)/)
   assert.match(source, /@click="toggleFolder\(row\.group\.key\)"/)
   assert.match(source, /mdi-chevron-down'\s*:\s*'mdi-chevron-right'/)

@@ -68,12 +68,12 @@ test('mixed abnormal records never render the compact unverified note', () => {
   assert.equal(unverifiedDisplayHint({ ...mixed, display_status: 'unverified', file_issues: [] }), '')
 })
 
-test('dashboard uses only success and failure, and maps adult category names to local', async () => {
+test('dashboard keeps waiting separate from failures, and maps adult category names to local', async () => {
   assert.equal(displayStatusOf({ status: 'done' }), 'done')
   assert.equal(displayStatusOf({ status: 'done', display_status: 'abnormal' }), 'failed')
   assert.equal(displayStatusOf({ status: 'done', display_status: 'unverified' }), 'failed')
   assert.equal(displayStatusOf({ status: 'failed' }), 'failed')
-  assert.equal(displayStatusOf({ status: 'pending' }), 'failed')
+  assert.equal(displayStatusOf({ status: 'pending' }), 'pending')
   assert.equal(localCategoryName('成人有码'), '本地')
   assert.equal(localCategoryName('成人无码'), '本地')
   assert.equal(localCategoryName('成人无码 / JAV'), '本地 / JAV')
@@ -82,6 +82,6 @@ test('dashboard uses only success and failure, and maps adult category names to 
   const source = await readFile(
     new URL('../../src/components/ScrapeDashboard.vue', import.meta.url), 'utf8')
   assert.doesNotMatch(source, /unverifiedDisplayHint|unverifiedDetail/)
-  assert.match(source, /成功 \{\{ successCount \}\} · 失败 \{\{ failedCount \}\}/)
+  assert.match(source, /成功 \{\{ successCount \}\} · 等待 \{\{ pendingCount \}\} · 失败 \{\{ failedCount \}\}/)
   assert.match(source, /localCategoryName\(row\.group\.name\)/)
 })
