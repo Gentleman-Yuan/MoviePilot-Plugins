@@ -45,7 +45,8 @@ test('record-only never carries any file deletion flag', () => {
 
 test('top selection toolbar exposes select-page, reprocess and batch delete without a mode toggle', () => {
   const source = readFileSync(new URL('../../src/components/ScrapeDashboard.vue', import.meta.url), 'utf8')
-  assert.match(source, /<div v-if="filtered\.length" class="ra-batch-bar" role="toolbar"/)
+  assert.match(source, /<div v-if="selectedCount" class="ra-batch-bar" role="toolbar"/)
+  assert.doesNotMatch(source, /<div v-if="filtered\.length" class="ra-batch-bar"/)
   assert.match(source, /@click="toggleSelectPage"/)
   assert.match(source, /@click="reprocessSelected"/)
   assert.match(source, />批量重新整理<\/v-btn>/)

@@ -1119,7 +1119,7 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <div v-if="filtered.length" class="ra-batch-bar" role="toolbar" aria-label="批量操作">
+    <div v-if="selectedCount" class="ra-batch-bar" role="toolbar" aria-label="批量操作">
       <div class="ra-batch-summary">
         <v-btn
           size="small"
@@ -1134,13 +1134,6 @@ onBeforeUnmount(() => {
         <span class="ra-batch-count">已选 <strong>{{ selectedCount }}</strong> 条</span>
       </div>
       <div class="ra-batch-actions">
-        <v-btn
-          size="small"
-          variant="text"
-          class="ra-batch-clear"
-          :disabled="!selectedCount || selectionBusy"
-          @click="clearSelection"
-        >清空选择</v-btn>
         <v-btn
           size="small"
           color="primary"
@@ -1160,6 +1153,13 @@ onBeforeUnmount(() => {
           :disabled="!selectedCount || selectionBusy"
           @click="askBatchDelete"
         >批量删除{{ selectedCount ? ` (${selectedCount})` : '' }}</v-btn>
+        <v-btn
+          size="small"
+          variant="text"
+          class="ra-batch-clear"
+          :disabled="!selectedCount || selectionBusy"
+          @click="clearSelection"
+        >清空选择</v-btn>
       </div>
     </div>
 
@@ -1774,19 +1774,19 @@ onBeforeUnmount(() => {
 [data-theme="glass"] .ra-search :deep(.v-field__prepend-inner),[data-theme="glass"] .ra-search :deep(input::placeholder){color:var(--mp-muted-fg,rgba(var(--v-theme-on-surface),.62))!important;opacity:1}
 .ra-tool-button{flex:0 0 auto}
 [data-theme="glass"] .ra-page .ra-tool-button{border:1px solid var(--mp-reading-border,rgba(var(--v-theme-on-surface),.14));background:var(--mp-reading-surface,rgba(var(--v-theme-surface),.62))!important}
-.ra-batch-bar{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.375rem .75rem;box-sizing:border-box;inline-size:100%;min-inline-size:0;padding:.375rem .5rem .375rem .75rem;border:1px solid rgba(var(--v-theme-on-surface),.1);border-radius:12px;background:rgb(var(--v-theme-surface));color:rgba(var(--v-theme-on-surface),.92);box-shadow:0 1px 2px rgba(0,0,0,.08)}
+.ra-batch-bar{flex:0 0 auto;display:flex;align-items:center;justify-content:flex-start;flex-wrap:wrap;gap:.375rem .75rem;box-sizing:border-box;inline-size:100%;min-inline-size:0;padding:.375rem .75rem;border:1px solid rgba(var(--v-theme-on-surface),.1);border-radius:12px;background:rgb(var(--v-theme-surface));color:rgba(var(--v-theme-on-surface),.92);box-shadow:0 1px 2px rgba(0,0,0,.08)}
 [data-theme="glass"] .ra-batch-bar{border:1px solid var(--glass-border)!important;background:var(--glass-v3-card-background)!important;box-shadow:var(--glass-v3-surface-edge,inset 0 1px 0 var(--glass-highlight)),var(--glass-v3-shadow)!important;-webkit-backdrop-filter:var(--glass-native-surface-backdrop-filter)!important;backdrop-filter:var(--glass-native-surface-backdrop-filter)!important}
 .ra-batch-summary{display:flex;align-items:center;flex-wrap:wrap;gap:.25rem .35rem;min-inline-size:0}
 .ra-batch-summary .v-btn{min-block-size:32px;padding-inline:.5rem;letter-spacing:0;text-transform:none;font-weight:650}
 .ra-batch-count{display:inline-flex;align-items:baseline;gap:.2rem;margin-inline-start:.15rem;font-size:.8rem;color:rgba(var(--v-theme-on-surface),.68);white-space:nowrap}
 .ra-batch-count strong{font-variant-numeric:tabular-nums;font-weight:700;color:rgba(var(--v-theme-on-surface),.95)}
-.ra-batch-actions{display:flex;align-items:center;flex-wrap:wrap;justify-content:flex-end;gap:.375rem;min-inline-size:0}
+.ra-batch-actions{display:flex;align-items:center;flex-wrap:wrap;justify-content:flex-start;gap:.375rem;min-inline-size:0}
 .ra-batch-actions .v-btn{min-block-size:32px;letter-spacing:0;text-transform:none;font-weight:650}
 .ra-batch-actions .ra-batch-clear{color:rgba(var(--v-theme-on-surface),.72)}
 .ra-batch-actions .ra-batch-reprocess.v-btn--variant-flat:not(.v-btn--disabled){background:rgb(var(--v-theme-primary))!important;color:rgb(var(--v-theme-on-primary))!important}
 .ra-batch-actions .ra-batch-delete.v-btn--variant-flat:not(.v-btn--disabled){background:rgb(var(--v-theme-error))!important;color:rgb(var(--v-theme-on-error))!important}
 .ra-batch-actions .v-btn--loading.v-btn--disabled{opacity:.85}
-@media(max-width:600px){.ra-batch-bar{padding:.375rem .5rem}.ra-batch-actions{flex:1 1 100%;justify-content:flex-end}}
+@media(max-width:600px){.ra-batch-bar{padding:.375rem .5rem}.ra-batch-actions{flex:0 1 auto;justify-content:flex-start}}
 .ra-menu-count{margin-inline-start:auto;padding-inline-start:1rem;font-size:.78rem;font-variant-numeric:tabular-nums;color:rgba(var(--v-theme-on-surface),.55)}
 .ra-page .ra-history-table{flex:1 1 auto;min-block-size:140px;overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain;color:rgba(var(--v-theme-on-surface),.92);border:var(--app-grouped-list-border,1px solid rgba(var(--v-theme-on-surface),.1));border-radius:var(--app-surface-radius,16px);background:var(--app-grouped-list-background,rgba(var(--v-theme-surface),.62));box-shadow:var(--app-card-rest-shadow,none);backdrop-filter:var(--app-grouped-list-backdrop-filter,none);-webkit-backdrop-filter:var(--app-grouped-list-backdrop-filter,none)}
 [data-theme="glass"] .ra-page .ra-history-table{border:1px solid var(--glass-border)!important;background:var(--glass-v3-card-background)!important;box-shadow:var(--glass-v3-surface-edge,inset 0 1px 0 var(--glass-highlight)),var(--glass-v3-shadow)!important;backdrop-filter:var(--glass-native-surface-backdrop-filter)!important;-webkit-backdrop-filter:var(--glass-native-surface-backdrop-filter)!important}
