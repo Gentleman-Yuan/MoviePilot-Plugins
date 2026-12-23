@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { createRequestGate, stopFeedback, unwrapDashboardResponse as unwrap } from '../utils/dashboardRuntime.js'
 import { buildFolderGroups, buildFolderRows } from '../utils/dashboardFolders.js'
-import { displayStatusOf, formatDeliverySize, linkModeLabel, localCategoryName } from '../utils/dashboardDisplay.js'
+import { displayStatusOf, formatDeliverySize, linkModeLabel, localCategoryName, pathLabel } from '../utils/dashboardDisplay.js'
 import { DEFAULT_RUN_LIMIT } from '../utils/settingsCanonical.js'
 import { DELETE_OPTIONS, deletePayloadForOption } from '../utils/dashboardDelete.js'
 // Vuetify 控件由宿主全局注册（MoviePilot-Frontend createVuetify components），
@@ -1321,7 +1321,7 @@ onBeforeUnmount(() => {
                     :title="destinationText(row.item)"
                   >
                     <span class="ra-path-node" aria-hidden="true"></span>
-                    <span class="ra-storage">{{ hasError(row.item) ? '原因' : '媒体库' }}</span>
+                    <span class="ra-storage">{{ pathLabel(row.item) }}</span>
                     <span class="ra-path-text">{{ destinationText(row.item) }}</span>
                   </div>
                 </div>

@@ -1473,6 +1473,18 @@ class ScrapeEngine:
             except Exception as exc:
                 self._log(f"排队操作 {kind} 执行异常：{type(exc).__name__}: {_one_line(exc)}",
                           "error")
+                if kind == "reprocess":
+                    try:
+                        changed = self._fail_unresolved_reprocess(
+                            payload.get("keys") or [],
+                            f"重新整理异常（{type(exc).__name__}），请检查下载源后重试",
+                        )
+                        if changed:
+                            self._log(f"排队重新整理异常，已将 {changed} 条未完成记录标为失败",
+                                      "warning")
+                        self.store.save()
+                    except Exception:
+                        pass
             finally:
                 self._end_task()
 
@@ -3576,6 +3588,32 @@ class ScrapeEngine:
 
         return int(self.store.mutate(mutate) or 0)
 
+    def _defer_unresolved_reprocess(self, keys: Iterable[str], reason: str) -> int:
+        """扫描范围无法确认时保留等待状态，不把仍可能存在的源误判成已删除。"""
+        wanted = {key for key in keys if isinstance(key, str) and key}
+        if not wanted:
+            return 0
+        now = int(self.clock())
+
+        def mutate(state):
+            changed = 0
+            for key, row in state.get("items", {}).items():
+                if key not in wanted or not isinstance(row, dict) \
+                        or row.get("status") != "pending":
+                    continue
+                if row.get("stage") == "等待下载文件夹恢复" and row.get("reason") == reason:
+                    continue
+                row.update({
+                    "stage": "等待下载文件夹恢复",
+                    "reason": reason,
+                    "next_step": "请检查该记录对应的下载文件夹是否启用且路径可读，修好后重新整理。",
+                    "updated_at": now,
+                })
+                changed += 1
+            return changed
+
+        return int(self.store.mutate(mutate) or 0)
+
     def _run_reprocess_keys(self, keys: Iterable[str]) -> Dict[str, Any]:
         """分批执行选中的重新整理；源已消失的条目明确失败，不再永久等待。"""
         wanted = list(dict.fromkeys(
@@ -3609,20 +3647,45 @@ class ScrapeEngine:
             ]
             if len(remaining) == before_count:
                 # run_once 会在选中的待整理项中按 key 排序后最多处理
-                # MAX_RUN_LIMIT 条；没有进展时只能判定这一批缺源，
-                # 不能把尚未轮到的后续批次也一起判失败。
+                # MAX_RUN_LIMIT 条。只有本轮完整扫描过的下载文件夹才能
+                # 判定缺源；未启用、无效或暂时读不到的绑定保留等待状态。
                 attempted = sorted(pending)[:min(before_count, MAX_RUN_LIMIT)]
-                changed = self._fail_unresolved_reprocess(
-                    attempted,
+                scanned_ids = last.get("scanned_binding_ids")
+                if not isinstance(scanned_ids, list):
+                    break
+                scanned = {str(item) for item in scanned_ids if item}
+                missing = []
+                unresolved = []
+                for key in attempted:
+                    row = snapshot_items.get(key) or {}
+                    binding_id = row.get("binding_id") if isinstance(row, dict) else ""
+                    if isinstance(binding_id, str) and binding_id in scanned:
+                        missing.append(key)
+                    else:
+                        unresolved.append(key)
+                failed = self._fail_unresolved_reprocess(
+                    missing,
                     "未找到对应的下载源，文件可能已移动或删除，请检查后重试。",
                 )
-                if changed:
+                deferred = self._defer_unresolved_reprocess(
+                    unresolved,
+                    "对应的下载文件夹未启用、配置无效或暂时无法读取，这条记录还没有重新整理。",
+                )
+                if failed:
                     self._log(
-                        f"重新整理有 {changed} 条未找到下载源，已标记为失败",
+                        f"重新整理有 {failed} 条未找到下载源，已标记为失败",
                         "warning",
                     )
-                else:
+                if deferred:
+                    self._log(
+                        f"重新整理有 {deferred} 条无法检查下载文件夹，已保留等待状态",
+                        "warning",
+                    )
+                if not failed and not deferred:
                     break
+                handled = set(attempted)
+                wanted = [key for key in remaining if key not in handled]
+                continue
             wanted = remaining
         return last
 
@@ -4867,9 +4930,15 @@ class ScrapeEngine:
             normalized_assets = 0
             self._log(f"历史文件规范整理中止（{type(exc).__name__}）", "warning")
         entries: List[DownloadEntry] = []
+        scanned_binding_ids: List[str] = []
+        incomplete_binding_ids: List[str] = []
         for binding in compiled.bindings:
             found, problems = discover_downloads(binding)
             entries.extend(found)
+            if problems:
+                incomplete_binding_ids.append(binding.id)
+            else:
+                scanned_binding_ids.append(binding.id)
             for item in problems:
                 self._log(item, "warning")
         snapshot = self.store.snapshot()
@@ -4995,7 +5064,9 @@ class ScrapeEngine:
                    "waiting": waiting,
                    "migrated_versions": migrated_versions,
                    "repaired_artwork": repaired_artwork,
-                   "normalized_assets": normalized_assets}
+                   "normalized_assets": normalized_assets,
+                   "scanned_binding_ids": scanned_binding_ids,
+                   "incomplete_binding_ids": incomplete_binding_ids}
         lookup_cache: Dict[str, Any] = {}
         abort = False
         for entry, manifest, old in batch:

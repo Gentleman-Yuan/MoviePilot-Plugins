@@ -64,6 +64,14 @@ export function displayStatusOf(item) {
   return 'failed'
 }
 
+// 依据实际展示状态给第二行路径选择标签，避免待处理阶段把“等待重新整理”标成媒体库。
+export function pathLabel(item) {
+  const status = displayStatusOf(item)
+  if (status === 'failed') return '原因'
+  if (status === 'pending') return '状态'
+  return '媒体库'
+}
+
 // 仅改大页面展示名称，不修改下载目录绑定及后端保存的原始分类名。
 export function localCategoryName(value) {
   return String(value || '').replace(/成人(?:有码|无码)/g, '本地')

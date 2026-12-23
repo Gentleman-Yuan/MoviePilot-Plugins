@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
-import { displayStatusOf, formatDeliverySize, linkModeLabel, localCategoryName, unverifiedDisplayHint, unverifiedHint, unverifiedDetail } from '../../src/utils/dashboardDisplay.js'
+import { displayStatusOf, formatDeliverySize, linkModeLabel, localCategoryName, pathLabel, unverifiedDisplayHint, unverifiedHint, unverifiedDetail } from '../../src/utils/dashboardDisplay.js'
 
 test('delivery size matches MoviePilot transfer history units and precision', () => {
   assert.equal(formatDeliverySize(0), '0.00 B')
@@ -24,6 +24,13 @@ test('delivery modes use plain Chinese labels and unknown values stay hidden', (
   assert.equal(linkModeLabel('rclone_move'), 'Rclone 移动')
   assert.equal(linkModeLabel('unexpected'), '')
   assert.equal(linkModeLabel(undefined), '')
+})
+
+test('path label matches displayed state instead of calling waiting or failed rows a library path', () => {
+  assert.equal(pathLabel({ status: 'pending', stage: '等待重新整理' }), '状态')
+  assert.equal(pathLabel({ status: 'pending', display_status: 'unverified' }), '原因')
+  assert.equal(pathLabel({ status: 'done', display_status: 'done' }), '媒体库')
+  assert.equal(pathLabel({ status: 'done', display_status: 'abnormal' }), '原因')
 })
 
 test('unverified records provide one short plain reason and a full plain explanation', () => {

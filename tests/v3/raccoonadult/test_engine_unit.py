@@ -1719,11 +1719,11 @@ class ReprocessAndStartTest(EngineCase):
         def mutate(state):
             state["items"] = {
                 "done": {"status": "done", "stage": "完成", "attempts": 1,
-                         "next_retry": 99, "reason": "", "updated_at": 1,
+                         "binding_id": "anime", "next_retry": 99, "reason": "", "updated_at": 1,
                          "title": "保留的标题", "meta": {"title": "保留的标题"},
                          "files": {"video": "done/movie.mp4"}, "lib_dir": "/tmp/library/done"},
                 "failed": {"status": "failed", "stage": "刮削", "attempts": 3,
-                           "next_retry": 99, "reason": "旧失败", "updated_at": 2},
+                           "binding_id": "anime", "next_retry": 99, "reason": "旧失败", "updated_at": 2},
                 "unsupported": {"status": "unsupported", "attempts": 3, "updated_at": 3},
                 "untouched": {"status": "done", "attempts": 1, "updated_at": 4},
             }
@@ -1839,6 +1839,53 @@ class ReprocessAndStartTest(EngineCase):
             self.assertIn("请检查下载源是否仍在", items[key]["next_step"])
             self.assertFalse(items[key]["retryable"])
         self.assertEqual(items["untouched"]["status"], "done")
+
+    def test_reprocess_only_fails_missing_rows_under_fully_scanned_binding(self):
+        self.config["bindings"].append({
+            "id": "offline", "name": "暂时不可用", "enabled": True,
+            "download_root": str(self.root / "offline-downloads"),
+            "library_root": "relative/library", "media_profile": "emby",
+        })
+        engine = self.engine(FakeClient([FOUND]))
+        engine.store.mutate(lambda state: state["items"].update({
+            "gone": {"status": "done", "binding_id": "anime", "name": "已删除的下载目录"},
+            "still-there": {"status": "done", "binding_id": "offline", "name": "暂时无法检查"},
+        }))
+        keys = ["gone", "still-there"]
+
+        engine.reprocess(keys)
+        last = engine._run_reprocess_keys(keys)
+
+        self.assertEqual(last["scanned_binding_ids"], ["anime"])
+        items = engine.store.snapshot()["items"]
+        self.assertEqual(items["gone"]["status"], "failed")
+        self.assertIn("未找到对应的下载源", items["gone"]["reason"])
+        self.assertEqual(items["still-there"]["status"], "pending")
+        self.assertEqual(items["still-there"]["stage"], "等待下载文件夹恢复")
+        self.assertIn("未启用、配置无效或暂时无法读取", items["still-there"]["reason"])
+        self.assertIn("修好后重新整理", items["still-there"]["next_step"])
+
+    def test_queued_reprocess_exception_marks_pending_rows_failed(self):
+        engine = self.engine(FakeClient([FOUND]))
+        engine.store.mutate(lambda state: state["items"].update({
+            "queued": {"status": "pending", "binding_id": "anime"},
+        }))
+        with patch.object(engine, "reprocess", side_effect=RuntimeError("boom")):
+            result = engine._queue_action("reprocess", keys=["queued"])
+            self.assertTrue(result["queued"])
+            row = {}
+            for _ in range(100):
+                row = engine.store.snapshot()["items"]["queued"]
+                if row.get("status") == "failed":
+                    break
+                time.sleep(0.02)
+        try:
+            self.assertEqual(row["status"], "failed")
+            self.assertEqual(row["stage"], "重新整理")
+            self.assertIn("重新整理异常（RuntimeError）", row["reason"])
+            self.assertFalse(row["retryable"])
+        finally:
+            engine.retire()
 
     def test_reprocess_continues_across_multiple_batches(self):
         engine = self.engine(FakeClient([FOUND]))
