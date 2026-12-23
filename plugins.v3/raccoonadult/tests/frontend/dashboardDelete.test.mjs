@@ -1,13 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { DELETE_OPTIONS, deletePayloadForOption } from '../../src/utils/dashboardDelete.js'
 
-test('delete dialog exposes record-only and source/destination combinations', () => {
+test('delete actions use the same four labels as MoviePilot media organization', () => {
   assert.deepEqual(DELETE_OPTIONS.map(option => option.label), [
-    '仅移除记录',
-    '删除下载的视频和这条记录',
-    '删除媒体库文件和记录',
-    '删除这条记录和两处文件',
+    '仅删除转移记录',
+    '删除转移记录和源文件',
+    '删除转移记录和媒体库文件',
+    '删除转移记录、源文件和媒体库文件',
   ])
   assert.deepEqual(DELETE_OPTIONS.map(option => [
     option.record_only,
@@ -40,4 +41,14 @@ test('record-only never carries any file deletion flag', () => {
     delete_destination: false,
     delete_shared_destination: false,
   })
+})
+
+test('batch delete opens the bottom action bar instead of the large dialog', () => {
+  const source = readFileSync(new URL('../../src/components/ScrapeDashboard.vue', import.meta.url), 'utf8')
+  assert.match(source, /class="ra-batch-delete-bar"/)
+  assert.match(source, /v-if="deleteBatchMode && selectedCount"/)
+  assert.match(source, /确认删除选中的 \{\{ selectedCount \}\} 条转移记录？/)
+  assert.match(source, /@click="cancelBatchDelete"/)
+  assert.match(source, /<v-card v-if="deleteTarget" rounded="lg">/)
+  assert.doesNotMatch(source, /deleteBatchMode \|\| deleteTarget/)
 })

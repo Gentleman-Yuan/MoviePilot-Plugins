@@ -1264,6 +1264,32 @@ class EngineCase(unittest.TestCase):
         self.assertFalse(lib.exists())
         self.assertEqual(engine.status()["items"], [])
 
+    def test_delete_source_only_keeps_library_files_and_folder_in_place(self):
+        engine, folder, key, lib = self.complete()
+        library_link = lib / "SSIS-001.mp4"
+        video_before = library_link.read_bytes()
+        (lib / "fanart.jpg").write_bytes(b"art")
+        result = engine.delete(key, delete_source=True, delete_destination=False)
+        self.assertTrue(result["success"], result)
+        self.assertEqual((result["history"], result["source"], result["destination"]),
+                         ("deleted", "deleted", "not_requested"))
+        self.assertIn("媒体库文件保持原位", result["message"])
+        self.assertFalse(folder.exists())
+        self.assertTrue(lib.is_dir())
+        self.assertEqual(library_link.read_bytes(), video_before)
+        self.assertEqual((lib / "fanart.jpg").read_bytes(), b"art")
+        self.assertNotIn("quarantine", engine.store.snapshot())
+        self.assertEqual(engine.status()["items"], [])
+
+    def test_batch_delete_source_only_keeps_library_in_place(self):
+        engine, folder, key, lib = self.complete()
+        result = engine.delete_many([key], delete_source=True, delete_destination=False)
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["deleted_keys"], [key])
+        self.assertFalse(folder.exists())
+        self.assertTrue((lib / "SSIS-001.mp4").is_file())
+        self.assertNotIn("quarantine", engine.store.snapshot())
+
     def test_delete_missing_files_still_clears_the_record(self):
         engine, folder, key, lib = self.complete()
         shutil.rmtree(folder)

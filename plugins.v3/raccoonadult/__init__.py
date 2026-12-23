@@ -39,7 +39,7 @@ class RaccoonAdult(_PluginBase):
     plugin_name = "浣熊成人刮削增强版"
     plugin_desc = "JavDB / MetaTube / ThePornDB 多源刮削，多下载/媒体库目录绑定，硬链接入库"
     plugin_icon = "raccoonadult.png"
-    plugin_version = "0.3.58"
+    plugin_version = "0.3.59"
     plugin_author = "Gentleman-Yuan"
     author_url = "https://github.com/Gentleman-Yuan/MoviePilot-Plugins"
     plugin_config_prefix = "raccoonadult_"
@@ -575,7 +575,7 @@ class RaccoonAdult(_PluginBase):
             return fail("是否删除文件的参数必须是布尔值")
         if record_only and (delete_source or delete_destination
                             or delete_shared_destination):
-            return fail("仅移除记录不能同时删除源文件或媒体库文件")
+            return fail("仅删除转移记录不能同时删除源文件或媒体库文件")
         result = self._engine.delete(
             body.get("key") if isinstance(body.get("key"), str) else "",
             delete_source=delete_source, delete_destination=delete_destination,
@@ -610,7 +610,7 @@ class RaccoonAdult(_PluginBase):
             return fail("是否删除文件的参数必须是布尔值")
         if record_only and (delete_source or delete_destination
                             or delete_shared_destination):
-            return fail("仅移除记录不能同时删除源文件或媒体库文件")
+            return fail("仅删除转移记录不能同时删除源文件或媒体库文件")
         result = self._engine.delete_many(
             keys, delete_source=delete_source, delete_destination=delete_destination,
             delete_shared_destination=delete_shared_destination,

@@ -1,8 +1,8 @@
-// 删除弹窗明确区分“只移除记录”和一切会移动/删除文件的动作。
+// 四个删除选项与 MoviePilot 媒体整理保持一致：按钮上写什么，就只做那件事。
 export const DELETE_OPTIONS = Object.freeze([
   Object.freeze({
     key: 'record_only',
-    label: '仅移除记录',
+    label: '仅删除转移记录',
     color: 'primary',
     record_only: true,
     delete_source: false,
@@ -10,7 +10,7 @@ export const DELETE_OPTIONS = Object.freeze([
   }),
   Object.freeze({
     key: 'source',
-    label: '删除下载的视频和这条记录',
+    label: '删除转移记录和源文件',
     color: 'warning',
     record_only: false,
     delete_source: true,
@@ -18,7 +18,7 @@ export const DELETE_OPTIONS = Object.freeze([
   }),
   Object.freeze({
     key: 'destination',
-    label: '删除媒体库文件和记录',
+    label: '删除转移记录和媒体库文件',
     color: 'info',
     record_only: false,
     delete_source: false,
@@ -26,7 +26,7 @@ export const DELETE_OPTIONS = Object.freeze([
   }),
   Object.freeze({
     key: 'all',
-    label: '删除这条记录和两处文件',
+    label: '删除转移记录、源文件和媒体库文件',
     color: 'error',
     record_only: false,
     delete_source: true,

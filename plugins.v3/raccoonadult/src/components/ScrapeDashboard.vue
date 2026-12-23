@@ -296,7 +296,15 @@ watch(items, (list) => {
   }
   if (!list.length) {
     batchMode.value = false
+    deleteBatchMode.value = false
     selectedKeys.clear()
+  }
+})
+watch(selectedCount, (count) => {
+  if (!count) {
+    deleteBatchMode.value = false
+    deleteSharedDestination.value = false
+    deleteChoice.value = ''
   }
 })
 
@@ -336,6 +344,7 @@ function collapseAllFolders() {
 function toggleBatchMode() {
   if (deleteSubmitting.value) return
   batchMode.value = !batchMode.value
+  deleteBatchMode.value = false
   selectedKeys.clear()
 }
 function toggleSelectItem(key) {
@@ -353,6 +362,7 @@ function toggleSelectFiltered() {
 }
 function clearSelection() {
   selectedKeys.clear()
+  deleteBatchMode.value = false
 }
 function bindingFor(item) {
   return bindings.value.find(row => row.id === item?.binding_id) || null
@@ -647,7 +657,13 @@ function askBatchDelete() {
   deleteBatchMode.value = true
   deleteSharedDestination.value = false
   deleteChoice.value = ''
-  deleteOpen.value = true
+  deleteOpen.value = false
+}
+function cancelBatchDelete() {
+  if (deleteSubmitting.value) return
+  deleteBatchMode.value = false
+  deleteSharedDestination.value = false
+  deleteChoice.value = ''
 }
 async function confirmDelete(option) {
   if (!option || (!deleteBatchMode.value && !deleteTarget.value) || deleteSubmitting.value || retrying.value) return
@@ -1098,6 +1114,55 @@ onBeforeUnmount(() => {
           :disabled="!selectedCount || Boolean(action) || Boolean(retrying) || deleteSubmitting"
           @click="askBatchDelete"
         >批量删除{{ selectedCount ? ` (${selectedCount})` : '' }}</v-btn>
+      </div>
+    </div>
+
+    <div
+      v-if="deleteBatchMode && selectedCount"
+      class="ra-batch-delete-bar"
+      role="dialog"
+      aria-label="批量删除转移记录"
+    >
+      <div class="ra-batch-delete-head">
+        <div class="ra-batch-delete-title">
+          <v-icon icon="mdi-delete-outline" size="18" color="error" />
+          <strong>确认删除选中的 {{ selectedCount }} 条转移记录？</strong>
+          <span>请选择要删除的范围</span>
+        </div>
+        <v-btn
+          icon="mdi-close"
+          size="small"
+          variant="text"
+          :disabled="deleteSubmitting"
+          aria-label="取消批量删除"
+          title="取消批量删除"
+          @click="cancelBatchDelete"
+        />
+      </div>
+      <div v-if="deleteSharedInfo.sharedDirs" class="ra-batch-delete-shared">
+        <span>选中的记录里有 {{ deleteSharedInfo.records }} 条共用媒体库文件夹；要一起清理请勾选：</span>
+        <v-checkbox
+          v-model="deleteSharedDestination"
+          density="compact"
+          hide-details
+          :disabled="deleteSubmitting"
+          color="error"
+          label="同时清理共用文件夹的其他记录"
+        />
+      </div>
+      <div class="ra-batch-delete-actions" role="group" aria-label="删除方式">
+        <v-btn
+          v-for="option in DELETE_OPTIONS"
+          :key="option.key"
+          size="small"
+          :color="option.color"
+          variant="flat"
+          rounded="lg"
+          class="ra-batch-delete-choice"
+          :disabled="deleteSubmitting"
+          :loading="deleteSubmitting && deleteChoice === option.key"
+          @click="confirmDelete(option)"
+        >{{ option.label }}</v-btn>
       </div>
     </div>
 
@@ -1555,28 +1620,22 @@ onBeforeUnmount(() => {
     </v-dialog>
 
     <v-dialog v-model="deleteOpen" max-width="780" :persistent="deleteSubmitting" scrollable>
-      <v-card v-if="deleteBatchMode || deleteTarget" rounded="lg">
+      <v-card v-if="deleteTarget" rounded="lg">
         <v-card-item>
           <template #prepend>
             <v-avatar color="error" variant="tonal" rounded="lg" size="44">
               <v-icon icon="mdi-delete-outline" size="26" />
             </v-avatar>
           </template>
-          <v-card-title class="text-subtitle-1 font-weight-bold">{{ deleteBatchMode ? '批量移除或删除刮削记录' : '移除或删除刮削记录' }}</v-card-title>
-          <v-card-subtitle v-if="deleteBatchMode">已选择 {{ selectedCount }} 条记录 · 逐条处理，失败项会保留以便重试</v-card-subtitle>
-          <v-card-subtitle v-else class="text-truncate">{{ displayTitle(deleteTarget) }} · {{ deleteTarget.code || '待识别' }}</v-card-subtitle>
+          <v-card-title class="text-subtitle-1 font-weight-bold">删除转移记录</v-card-title>
+          <v-card-subtitle class="text-truncate">{{ displayTitle(deleteTarget) }} · {{ deleteTarget.code || '待识别' }}</v-card-subtitle>
         </v-card-item>
         <v-divider />
         <v-card-text>
           <v-alert type="warning" variant="tonal" density="compact" class="mb-4">
-            <template v-if="deleteBatchMode">
-              下面会按你点的按钮，一条条处理选中的 {{ selectedCount }} 条记录。某一条失败，不会影响其他记录。请先看清按钮：“仅移除记录”不会动任何文件；其他按钮会删除按钮上写明的文件，删除后无法恢复。
-            </template>
-            <template v-else>
-              请选择怎么处理。“仅移除记录”不会移动、删除或改动任何文件；其他按钮会删除按钮上写明的文件，删除后无法恢复。
-            </template>
+            请选择要删除的范围。按钮上写什么，就只做那件事：“仅删除转移记录”不会动任何文件；其他按钮会删除按钮上写明的文件，删除后无法恢复。
           </v-alert>
-          <div v-if="!deleteBatchMode" class="ra-delete-target">
+          <div class="ra-delete-target">
             <div v-if="sourcePath(deleteTarget)" class="ra-delete-path" :title="sourcePath(deleteTarget)">
               <span class="ra-delete-path-label">下载的原视频</span>{{ sourcePath(deleteTarget) }}
             </div>
@@ -1586,7 +1645,7 @@ onBeforeUnmount(() => {
           </div>
           <div v-if="deleteSharedInfo.sharedDirs" class="ra-delete-sharing">
             <v-alert type="warning" variant="tonal" density="compact" class="mb-2">
-              这些媒体库文件夹同时还被其他记录使用（共 {{ deleteSharedInfo.records }} 条记录）。“仅移除记录”不会动它们。只有选了删除媒体库文件的方式，才会清理这些共用文件夹；如果不想动其他记录共用的文件夹，请不要勾选下面的选项。
+              这些媒体库文件夹同时还被其他记录使用（共 {{ deleteSharedInfo.records }} 条记录）。“仅删除转移记录”和“删除转移记录和源文件”都不会动它们；只有选择删除媒体库文件的方式，才会清理这些共用文件夹。如果不想动其他记录共用的文件夹，请不要勾选下面的选项。
             </v-alert>
             <v-checkbox
               v-model="deleteSharedDestination"
@@ -1596,8 +1655,8 @@ onBeforeUnmount(() => {
               color="error"
             >
               <template #label>
-                <span class="font-weight-medium">同时清理共用这个文件夹的其他记录</span>
-                <span class="text-caption text-medium-emphasis ms-1">（会一起删掉共用这个文件夹的所有记录和文件夹；其他记录下载的文件不会自动删除）</span>
+                <span class="font-weight-medium">同时清理共用文件夹的其他记录</span>
+                <span class="text-caption text-medium-emphasis ms-1">（会一起删掉共用这个文件夹的所有记录和文件夹；其他记录的源文件不会自动删除）</span>
               </template>
             </v-checkbox>
           </div>
@@ -1609,16 +1668,16 @@ onBeforeUnmount(() => {
               variant="flat"
               rounded="lg"
               class="ra-delete-choice"
-              :disabled="deleteSubmitting || (!deleteBatchMode && option.delete_destination && !deleteTarget.lib_dir)"
+              :disabled="deleteSubmitting || (option.delete_destination && !deleteTarget.lib_dir)"
               :loading="deleteSubmitting && deleteChoice === option.key"
               @click="confirmDelete(option)"
             >{{ option.label }}</v-btn>
           </div>
           <div class="text-caption text-medium-emphasis mt-3 ra-delete-help">
-            <div><strong>仅移除记录：</strong>只从插件里删掉这条记录，所有视频、图片和文件夹都不移动、不删除、也不修改。</div>
-            <div><strong>删除下载的视频和这条记录：</strong>会删除下载目录里的原视频；已经整理进 Emby / 飞牛的媒体库文件不会删除，但作品文件夹会移到媒体库旁边的回收文件夹，所以媒体库里暂时看不到了。</div>
-            <div><strong>删除媒体库文件和记录：</strong>会删除整理进 Emby / 飞牛的媒体库文件，下载目录里的原视频保留。</div>
-            <div><strong>删除这条记录和两处文件：</strong>下载目录里的原视频和 Emby / 飞牛媒体库里的文件都会真正删除，删除后无法恢复。</div>
+            <div><strong>仅删除转移记录：</strong>只从插件里删掉这条记录，所有视频、图片和文件夹都不移动、不删除、也不修改。</div>
+            <div><strong>删除转移记录和源文件：</strong>会删除下载目录里的源文件；已经整理进 Emby / 飞牛的媒体库文件、图片和文件夹全部保持原位，不移动也不删除。</div>
+            <div><strong>删除转移记录和媒体库文件：</strong>会删除整理进 Emby / 飞牛的媒体库文件夹，下载目录里的源文件保留。</div>
+            <div><strong>删除转移记录、源文件和媒体库文件：</strong>下载目录里的源文件和 Emby / 飞牛媒体库里的文件都会删除，删除后无法恢复。</div>
           </div>
         </v-card-text>
         <v-card-actions class="pa-4 pt-0">
@@ -1705,6 +1764,16 @@ onBeforeUnmount(() => {
 .ra-batch-summary span{font-size:.78rem;color:rgba(var(--v-theme-on-surface),.65)}
 .ra-batch-actions{display:flex;align-items:center;flex-wrap:wrap;gap:.25rem .4rem}
 .ra-batch-actions .v-btn{text-transform:none;letter-spacing:0}
+.ra-batch-delete-bar{position:fixed;z-index:2401;inset-block-end:16px;inset-inline-start:50%;box-sizing:border-box;display:flex;flex-direction:column;gap:10px;inline-size:min(1040px,calc(100vw - 24px));padding:12px 16px;border:1px solid rgba(var(--v-theme-on-surface),.12);border-radius:16px;background:rgb(var(--v-theme-surface));color:rgba(var(--v-theme-on-surface),.94);box-shadow:0 12px 36px rgba(0,0,0,.28),0 2px 8px rgba(0,0,0,.16);transform:translateX(-50%)}
+.ra-batch-delete-head{display:flex;align-items:center;gap:.6rem;min-inline-size:0}
+.ra-batch-delete-title{display:flex;flex:1 1 auto;align-items:center;flex-wrap:wrap;gap:.3rem .5rem;min-inline-size:0}
+.ra-batch-delete-title strong{font-size:.95rem;line-height:1.4}
+.ra-batch-delete-title span{font-size:.78rem;color:rgba(var(--v-theme-on-surface),.64)}
+.ra-batch-delete-shared{display:flex;align-items:center;flex-wrap:wrap;gap:.15rem .75rem;padding:.35rem .6rem;border:1px solid rgba(var(--v-theme-warning),.32);border-radius:10px;background:rgba(var(--v-theme-warning),.08);font-size:.78rem;line-height:1.45}
+.ra-batch-delete-shared .v-checkbox{flex:0 0 auto;min-block-size:auto}
+.ra-batch-delete-actions{display:flex;align-items:center;flex-wrap:wrap;gap:.45rem}
+.ra-batch-delete-choice{text-transform:none!important;letter-spacing:0!important;font-weight:600}
+@media(max-width:600px){.ra-batch-delete-bar{inset-block-end:8px;padding:10px 12px;border-radius:12px}.ra-batch-delete-choice{flex:1 1 100%}}
 .ra-menu-count{margin-inline-start:auto;padding-inline-start:1rem;font-size:.78rem;font-variant-numeric:tabular-nums;color:rgba(var(--v-theme-on-surface),.55)}
 .ra-page .ra-history-table{flex:1 1 auto;min-block-size:140px;overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain;color:rgba(var(--v-theme-on-surface),.92);border:var(--app-grouped-list-border,1px solid rgba(var(--v-theme-on-surface),.1));border-radius:var(--app-surface-radius,16px);background:var(--app-grouped-list-background,rgba(var(--v-theme-surface),.62));box-shadow:var(--app-card-rest-shadow,none);backdrop-filter:var(--app-grouped-list-backdrop-filter,none);-webkit-backdrop-filter:var(--app-grouped-list-backdrop-filter,none)}
 [data-theme="glass"] .ra-page .ra-history-table{border:1px solid var(--glass-border)!important;background:var(--glass-v3-card-background)!important;box-shadow:var(--glass-v3-surface-edge,inset 0 1px 0 var(--glass-highlight)),var(--glass-v3-shadow)!important;backdrop-filter:var(--glass-native-surface-backdrop-filter)!important;-webkit-backdrop-filter:var(--glass-native-surface-backdrop-filter)!important}

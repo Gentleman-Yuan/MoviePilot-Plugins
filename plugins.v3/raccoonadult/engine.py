@@ -3423,11 +3423,12 @@ class ScrapeEngine:
         (``download_root/name``) and the recorded work directory
         (``lib_dir``).  Both are revalidated against their configured roots.
         A failed file deletion keeps the history row. A missing path counts
-        as already deleted. With neither file checkbox, an exclusive library
-        folder is atomically moved to a hidden recovery area outside Emby's
-        library: deleting history must not leave an untracked, playable
-        folder. A folder shared by another row is never moved. The engine
-        lock is held for the whole operation, so nothing can race it.
+        as already deleted. Source-only deletion leaves every library file and
+        folder in place, exactly as the button says. For legacy callers that
+        pass neither file flag, an exclusive library folder is still moved to
+        a hidden recovery area; a folder shared by another row is never moved.
+        The engine lock is held for the whole operation, so nothing can race
+        it.
         """
         result = {
             "success": False, "message": "", "history": "retained",
@@ -3438,7 +3439,7 @@ class ScrapeEngine:
             return result
         if record_only and (delete_source or delete_destination
                             or delete_shared_destination):
-            result["message"] = "仅移除记录不能同时删除源文件或媒体库文件"
+            result["message"] = "仅删除转移记录不能同时删除源文件或媒体库文件"
             return result
         if not _preacquired and not self._acquire_sync():
             queued = self._queue_action(
@@ -3487,7 +3488,7 @@ class ScrapeEngine:
                     allow_shared=bool(delete_shared_destination))
                 if problem:
                     problems.append(f"媒体库：{problem}")
-            elif not problems:
+            elif not delete_source and not problems:
                 result["destination"], problem = self._quarantine_destination(
                     snapshot, key, row, binding)
                 if self._quarantine_path:
@@ -3537,6 +3538,8 @@ class ScrapeEngine:
                 parts.append("媒体库文件夹还有其他记录在用，文件保持原位")
             elif result["destination"] == "already_missing":
                 parts.append("媒体库文件夹已经不存在")
+            elif delete_source:
+                parts.append("媒体库文件保持原位")
             result["success"] = True
             result["history"] = "deleted"
             result["removed_keys"] = removed_keys
@@ -3583,7 +3586,7 @@ class ScrapeEngine:
             return result
         if record_only and (delete_source or delete_destination
                             or delete_shared_destination):
-            result["message"] = "仅移除记录不能同时删除源文件或媒体库文件"
+            result["message"] = "仅删除转移记录不能同时删除源文件或媒体库文件"
             return result
         result["total"] = len(clean)
         if not _preacquired and not self._acquire_sync():
