@@ -1444,6 +1444,18 @@ class ScrapeEngine:
                     if changed:
                         want_scan = True
                         self._log(f"已执行排队中的重试：重置 {changed} 条记录")
+                elif kind == "reprocess":
+                    keys = list(payload.get("keys") or [])
+                    result = self.reprocess(keys)
+                    changed = int(result.get("changed") or 0)
+                    if changed:
+                        self.run_once(
+                            force=True,
+                            limit=min(len(keys), MAX_RUN_LIMIT),
+                            only_keys=keys,
+                            _acquired=True,
+                        )
+                        self._log(f"已执行排队中的重新整理：处理 {changed} 条记录")
                 elif kind == "manual":
                     self._run_manual_locked(payload["key"], payload["code"],
                                             str(payload.get("provider") or ""),
@@ -3407,6 +3419,137 @@ class ScrapeEngine:
         return {"success": True, "changed": changed, "started": True,
                 "message": f"已重置 {changed} 条记录，正在重试"}
 
+    def reprocess(self, keys: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+        """把选中的历史记录放回正常整理流程，包括已经完成的记录。"""
+        wanted = {key for key in (keys or []) if isinstance(key, str) and key}
+        if not wanted:
+            return {"success": True, "changed": 0}
+        changed = 0
+        now = int(self.clock())
+
+        def mutate(state):
+            nonlocal changed
+            for key, row in state.get("items", {}).items():
+                if key not in wanted or not isinstance(row, dict):
+                    continue
+                row["status"] = "pending"
+                row["attempts"] = 0
+                row["next_retry"] = 0
+                row["reason"] = ""
+                row["stage"] = "等待重新整理"
+                row["updated_at"] = now
+                row["retryable"] = False
+                row["retry_manifest"] = ""
+                changed += 1
+            return changed
+
+        self.store.mutate(mutate)
+        return {"success": True, "changed": changed}
+
+    def reprocess_and_start(self, keys: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+        """只重新整理选中的记录；已有文件由正常整理提交阶段替换或复用。"""
+        if not self.config.get("enabled"):
+            return {"success": False, "changed": 0, "started": False,
+                    "message": "插件未启用"}
+        problem = self._config_problem()
+        if problem:
+            return {"success": False, "changed": 0, "started": False,
+                    "message": problem}
+        wanted = list(dict.fromkeys(
+            key for key in (keys or []) if isinstance(key, str) and key))
+        if not wanted:
+            return {"success": False, "changed": 0, "started": False,
+                    "message": "请选择要重新整理的记录"}
+        with self._start_lock:
+            if self.retired:
+                return {"success": False, "changed": 0, "started": False,
+                        "message": "插件配置正在重新加载，请稍后重试"}
+            if self.running or self._pending_action_count:
+                queued = self._queue_action("reprocess", keys=wanted)
+                if queued.get("queued"):
+                    return {"success": True, "queued": True, "changed": 0,
+                            "started": False,
+                            "message": "已加入队列，当前任务结束后自动重新整理选中的记录"}
+                return {"success": False, "changed": 0, "started": False,
+                        "message": "插件配置正在重新加载，请稍后重试"}
+            token = self._begin_task("scan")
+            if token is None:
+                return {"success": False, "changed": 0, "started": False,
+                        "message": "已有任务正在进行，请稍后再试"}
+            snapshot_items = self.store.snapshot().get("items", {})
+            previous = {
+                key: copy.deepcopy(snapshot_items[key])
+                for key in wanted
+                if isinstance(snapshot_items.get(key), dict)
+            }
+            try:
+                result = self.reprocess(wanted)
+                changed = int(result.get("changed") or 0)
+                if not changed:
+                    self._end_task()
+                    return {"success": True, "changed": 0, "started": False,
+                            "message": "没有找到要重新整理的记录，请刷新列表后重试"}
+                worker = threading.Thread(
+                    target=self._reprocess_worker_main,
+                    args=(wanted,),
+                    name="RaccoonAdultReprocess",
+                    daemon=True,
+                )
+                self._worker = worker
+                worker.start()
+            except Exception as exc:
+                restored = False
+                if previous:
+                    def restore(state):
+                        items = state.setdefault("items", {})
+                        for key, row in previous.items():
+                            items[key] = row
+                    try:
+                        self.store.mutate(restore)
+                        restored = True
+                    except Exception as restore_exc:
+                        self._log(
+                            "重新整理启动失败后恢复条目失败："
+                            f"{type(restore_exc).__name__}",
+                            "error",
+                        )
+                self._worker = None
+                self._end_task()
+                self._log(
+                    f"重新整理启动失败：{type(exc).__name__}: {_one_line(exc)}",
+                    "error",
+                )
+                return {
+                    "success": False, "changed": 0, "started": False,
+                    "message": (
+                        "后台任务启动失败，已恢复条目状态"
+                        if restored or not previous
+                        else "后台任务启动失败，条目状态未能恢复，请刷新后重试"
+                    ),
+                }
+        return {"success": True, "changed": changed, "started": True,
+                "message": f"已提交 {changed} 条记录，正在重新整理"}
+
+    def _reprocess_worker_main(self, keys: List[str]) -> None:
+        try:
+            self.run_once(
+                force=True,
+                limit=min(len(keys), MAX_RUN_LIMIT),
+                only_keys=keys,
+                _acquired=True,
+            )
+        except Exception as exc:  # background boundary
+            self._log(
+                f"重新整理任务异常：{type(exc).__name__}: {_one_line(exc)}",
+                "error",
+            )
+            try:
+                self.store.save()
+            except Exception:
+                pass
+        finally:
+            self._end_task()
+
     def delete(self, key: str, *, delete_source: bool = False,
                delete_destination: bool = False,
                delete_shared_destination: bool = False,
@@ -4475,13 +4618,17 @@ class ScrapeEngine:
             or part.endswith("结果缺少标题") for part in parts)
 
     def run_once(self, force: bool = False, limit: Optional[int] = None,
-                 _acquired: bool = False) -> Dict[str, Any]:
+                 _acquired: bool = False,
+                 only_keys: Optional[Iterable[str]] = None) -> Dict[str, Any]:
         if not _acquired:
             if self._begin_task("scan") is None:
                 return {"busy": True, "message": "已有整理任务正在进行"}
         try:
             started = self.clock()
-            return self._run_locked(force=force, limit=limit, started=started)
+            return self._run_locked(
+                force=force, limit=limit, started=started,
+                only_keys=only_keys,
+            )
         finally:
             # A threaded scan owns its lock until _worker_main has logged the
             # exception and finished its final state save.  Synchronous
@@ -4614,7 +4761,8 @@ class ScrapeEngine:
             self._log(f"历史刮削文件已按新规范整理 {changed} 条，媒体库视频未改动")
         return changed
 
-    def _run_locked(self, *, force: bool, limit: Optional[int], started: float) -> Dict[str, Any]:
+    def _run_locked(self, *, force: bool, limit: Optional[int], started: float,
+                    only_keys: Optional[Iterable[str]] = None) -> Dict[str, Any]:
         if not self.config.get("enabled"):
             return {"started": False, "message": "插件未启用"}
         problem = self._config_problem()
@@ -4715,9 +4863,12 @@ class ScrapeEngine:
             group_key = (os.path.normcase(os.path.abspath(plan.lib_dir)), code)
             groups.setdefault(group_key, []).append(entry)
 
+        wanted = set(only_keys) if only_keys is not None else None
         todo = []
         waiting = 0
         for key, (entry, manifest, old) in active.items():
+            if wanted is not None and key not in wanted:
+                continue
             try:
                 code = code_for_entry(entry)
             except Exception:

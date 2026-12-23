@@ -39,7 +39,7 @@ class RaccoonAdult(_PluginBase):
     plugin_name = "浣熊成人刮削增强版"
     plugin_desc = "JavDB / MetaTube / ThePornDB 多源刮削，多下载/媒体库目录绑定，硬链接入库"
     plugin_icon = "raccoonadult.png"
-    plugin_version = "0.3.59"
+    plugin_version = "0.3.61"
     plugin_author = "Gentleman-Yuan"
     author_url = "https://github.com/Gentleman-Yuan/MoviePilot-Plugins"
     plugin_config_prefix = "raccoonadult_"
@@ -349,6 +349,8 @@ class RaccoonAdult(_PluginBase):
              "auth": "bear", "summary": "停止当前整理"},
             {"path": "/retry", "endpoint": self.api_retry, "methods": ["POST"],
              "auth": "bear", "summary": "重试失败条目"},
+            {"path": "/reprocess", "endpoint": self.api_reprocess, "methods": ["POST"],
+             "auth": "bear", "summary": "重新整理选中的记录（包括已完成条目）"},
             {"path": "/choice", "endpoint": self.api_choice, "methods": ["POST"],
              "auth": "bear", "summary": "处理同番号待选择记录：使用下载源或保留媒体库"},
             {"path": "/items", "endpoint": self.api_delete, "methods": ["DELETE"],
@@ -541,6 +543,20 @@ class RaccoonAdult(_PluginBase):
             return {"success": False, "changed": 0, "started": False,
                     "message": "keys 必须是由非空字符串组成的记录键列表"}
         return self._engine.retry_and_start(keys)
+
+    def api_reprocess(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        if self._engine is None:
+            return {"success": False, "changed": 0, "started": False,
+                    "message": "引擎尚未初始化"}
+        if not self.get_state():
+            return {"success": False, "changed": 0, "started": False, "message": "插件未启用"}
+        body = payload if isinstance(payload, dict) else {}
+        keys = body.get("keys")
+        if (not isinstance(keys, list) or not keys
+                or not all(isinstance(key, str) and key.strip() for key in keys)):
+            return {"success": False, "changed": 0, "started": False,
+                    "message": "keys 必须是由非空字符串组成的记录键列表"}
+        return self._engine.reprocess_and_start(keys)
 
     def api_choice(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if self._engine is None:

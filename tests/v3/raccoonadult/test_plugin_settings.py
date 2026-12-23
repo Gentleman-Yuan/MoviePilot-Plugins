@@ -127,12 +127,17 @@ class PluginActionContractsTest(unittest.TestCase):
             self.running = running
             self.stop_accepted = stop_accepted
             self.retry_calls = []
+            self.reprocess_calls = []
             self.stop_calls = []
             self.repair_calls = []
             self.delete_orphan_calls = []
 
         def retry_and_start(self, keys):
             self.retry_calls.append(keys)
+            return {"success": True, "changed": len(keys or []), "started": bool(keys), "message": "ok"}
+
+        def reprocess_and_start(self, keys):
+            self.reprocess_calls.append(list(keys or []))
             return {"success": True, "changed": len(keys or []), "started": bool(keys), "message": "ok"}
 
         def stop(self):
@@ -233,6 +238,23 @@ class PluginActionContractsTest(unittest.TestCase):
         plugin.api_retry({"keys": []})
         plugin.api_retry({"keys": ["a", "b"]})
         self.assertEqual(plugin._engine.retry_calls, [None, [], ["a", "b"]])
+
+    def test_reprocess_requires_nonempty_explicit_key_list(self):
+        plugin = self._plugin()
+        for bad in (None, {}, {"keys": None}, {"keys": []}, {"keys": "abc"},
+                    {"keys": [1]}, {"keys": [""]}, {"keys": ["   "]},
+                    {"keys": ["a", None]}):
+            result = plugin.api_reprocess(bad)
+            self.assertFalse(result["success"], repr(bad))
+            self.assertEqual(result["changed"], 0)
+            self.assertFalse(result["started"])
+        self.assertEqual(plugin._engine.reprocess_calls, [])
+        result = plugin.api_reprocess({"keys": ["a", "b"]})
+        self.assertTrue(result["success"])
+        self.assertEqual(plugin._engine.reprocess_calls, [["a", "b"]])
+        routes = {route["path"]: route for route in plugin.get_api()}
+        self.assertEqual(routes["/reprocess"]["endpoint"], plugin.api_reprocess)
+        self.assertEqual(routes["/reprocess"]["methods"], ["POST"])
 
     def test_stop_reports_idle_and_only_signals_a_running_engine(self):
         idle = self._plugin(running=False)
@@ -371,7 +393,7 @@ class PluginIdentityTest(unittest.TestCase):
         repo_readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
         self.assertEqual(plugin.plugin_name, "浣熊成人刮削增强版")
-        self.assertEqual(plugin.plugin_version, "0.3.59")
+        self.assertEqual(plugin.plugin_version, "0.3.61")
         self.assertEqual(registry["name"], plugin.plugin_name)
         self.assertEqual(registry["version"], plugin.plugin_version)
         self.assertEqual(package["version"], plugin.plugin_version)

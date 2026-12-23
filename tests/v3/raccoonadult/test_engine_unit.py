@@ -1714,6 +1714,139 @@ class RetryAndStartTest(EngineCase):
         self.assertTrue(token.is_set())
 
 
+class ReprocessAndStartTest(EngineCase):
+    def _seed(self, engine):
+        def mutate(state):
+            state["items"] = {
+                "done": {"status": "done", "stage": "完成", "attempts": 1,
+                         "next_retry": 99, "reason": "", "updated_at": 1,
+                         "title": "保留的标题", "meta": {"title": "保留的标题"},
+                         "files": {"video": "done/movie.mp4"}, "lib_dir": "/tmp/library/done"},
+                "failed": {"status": "failed", "stage": "刮削", "attempts": 3,
+                           "next_retry": 99, "reason": "旧失败", "updated_at": 2},
+                "unsupported": {"status": "unsupported", "attempts": 3, "updated_at": 3},
+                "untouched": {"status": "done", "attempts": 1, "updated_at": 4},
+            }
+        engine.store.mutate(mutate)
+
+    def test_reprocess_resets_every_selected_status_and_preserves_other_rows(self):
+        engine = self.engine(FakeClient([FOUND]))
+        self._seed(engine)
+        result = engine.reprocess(["done", "failed", "unsupported"])
+        self.assertEqual(result["changed"], 3)
+        items = engine.store.snapshot()["items"]
+        for key in ("done", "failed", "unsupported"):
+            self.assertEqual(items[key]["status"], "pending")
+            self.assertEqual(items[key]["attempts"], 0)
+            self.assertEqual(items[key]["retry_manifest"], "")
+        self.assertEqual(items["done"]["meta"], {"title": "保留的标题"})
+        self.assertEqual(items["done"]["files"], {"video": "done/movie.mp4"})
+        self.assertEqual(items["untouched"], {"status": "done", "attempts": 1, "updated_at": 4})
+        self.assertEqual(engine.reprocess([])["changed"], 0)
+        self.assertEqual(engine.reprocess(["missing"])["changed"], 0)
+
+    def test_reprocess_starts_worker_only_after_reset_and_with_lock_held(self):
+        engine = self.engine(FakeClient([FOUND]))
+        self._seed(engine)
+        started = []
+        class RecordedThread:
+            def __init__(self, target, args, name, daemon):
+                self.target, self.args, self.name = target, args, name
+                self.daemon = daemon
+            def start(self):
+                started.append(self)
+            def is_alive(self):
+                return False
+        with patch("raccoonadult.engine.threading.Thread", RecordedThread):
+            result = engine.reprocess_and_start(["done"])
+        try:
+            self.assertTrue(result["success"])
+            self.assertTrue(result["started"])
+            self.assertEqual(result["changed"], 1)
+            self.assertEqual(len(started), 1)
+            self.assertEqual(started[0].name, "RaccoonAdultReprocess")
+            self.assertTrue(engine.running)
+            items = engine.store.snapshot()["items"]
+            self.assertEqual(items["done"]["status"], "pending")
+            self.assertEqual(items["untouched"]["status"], "done")
+        finally:
+            engine._active.release()
+
+    def test_worker_start_failure_restores_completed_row_and_releases_lock(self):
+        engine = self.engine(FakeClient([FOUND]))
+        self._seed(engine)
+        before = engine.store.snapshot()["items"]["done"]
+        class RefusingThread:
+            def __init__(self, *args, **kwargs):
+                pass
+            def start(self):
+                raise RuntimeError("cannot start thread")
+        with patch("raccoonadult.engine.threading.Thread", RefusingThread):
+            result = engine.reprocess_and_start(["done"])
+        self.assertFalse(result["success"])
+        self.assertEqual(result["changed"], 0)
+        self.assertIn("已恢复条目状态", result["message"])
+        self.assertFalse(engine.running)
+        self.assertIsNone(engine._worker)
+        after = type(engine.store)(engine.store.path).snapshot()["items"]["done"]
+        self.assertEqual(after, before)
+
+    def test_only_keys_reprocesses_completed_row_and_skips_unselected_history(self):
+        self.download("SSIS-001", "movie.mp4")
+        self.download("SSIS-002", "movie.mp4")
+        patches = (
+            patch.object(artwork, "place_metatube_cover", return_value=None),
+            patch.object(artwork, "extract_frame_poster", return_value=None),
+            patch.object(artwork, "actor_thumbs", return_value={}),
+            patch.object(artwork, "write_metadata_files"),
+        )
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        first = self.engine(FakeClient([FOUND]))
+        initial = first.run_once()
+        self.assertEqual(initial["done"], 2)
+        rows = {row["name"]: row for row in first.status()["items"]}
+        key = rows["SSIS-001"]["key"]
+        untouched_key = rows["SSIS-002"]["key"]
+        untouched_before = first.store.snapshot()["items"][untouched_key]
+
+        updated_meta = dict(FOUND.metadata)
+        updated_meta["title"] = "重新整理后的标题"
+        client = FakeClient([MetatubeOutcome(MetatubeOutcomeKind.FOUND, updated_meta)])
+        second = self.engine(client)
+        self.assertEqual(second.reprocess([key])["changed"], 1)
+        run = second.run_once(force=True, limit=2, only_keys=[key])
+        self.assertEqual((run["processed"], run["done"]), (1, 1))
+        self.assertEqual(client.calls, ["SSIS-001"])
+        items = second.store.snapshot()["items"]
+        self.assertEqual(items[key]["status"], "done")
+        self.assertEqual(items[key]["title"], "SSIS-001 重新整理后的标题")
+        self.assertEqual(items[untouched_key], untouched_before)
+
+    def test_busy_reprocess_defers_reset_and_queues_only_explicit_keys(self):
+        engine = self.engine(FakeClient([FOUND]))
+        self._seed(engine)
+        self.assertTrue(engine._active.acquire(blocking=False))
+        try:
+            result = engine.reprocess_and_start(["done", "done", "failed"])
+            self.assertTrue(result["success"])
+            self.assertTrue(result["queued"])
+            self.assertFalse(result["started"])
+            self.assertEqual(result["changed"], 0)
+            items = engine.store.snapshot()["items"]
+            self.assertEqual(items["done"]["status"], "done")
+            self.assertEqual(items["untouched"]["status"], "done")
+            with engine._action_cond:
+                generation, kind, payload = engine._queued_actions[0]
+            self.assertEqual(generation, engine._action_generation)
+            self.assertEqual(kind, "reprocess")
+            self.assertEqual(payload["keys"], ["done", "failed"])
+        finally:
+            engine.retire()
+            engine._active.release()
+
+
 class DeliveryCommitTest(EngineCase):
     """Stopping is cooperative until publication, then explicitly refused."""
 

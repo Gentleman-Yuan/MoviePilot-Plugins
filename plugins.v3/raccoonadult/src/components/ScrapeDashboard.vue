@@ -36,9 +36,9 @@ const toast = reactive({ show: false, text: '', color: 'success' })
 // The backend serves only the artwork recorded for this history key.  Read
 // it through the host API client so the same auth/session remains in use.
 const posterState = reactive({})
-const batchMode = ref(false)
 const selectedKeys = reactive(new Set())
 const selectedCount = computed(() => selectedKeys.size)
+const selectionBusy = computed(() => Boolean(action.value) || Boolean(retrying.value) || Boolean(choiceBusy.value) || deleteSubmitting.value)
 const deleteOpen = ref(false)
 const deleteTarget = ref(null)
 const deleteBatchMode = ref(false)
@@ -209,8 +209,6 @@ const filtered = computed(() => {
       .some(value => String(value || '').toLowerCase().includes(q))
   })
 })
-const allFilteredSelected = computed(() => filtered.value.length > 0
-  && filtered.value.every(item => selectedKeys.has(item.key)))
 const currentFilter = computed(() => FILTERS.find(f => f.value === filter.value) || FILTERS[0])
 const filterButtonColor = computed(() => filter.value === 'all' ? 'grey' : currentFilter.value.color)
 const sorted = computed(() => {
@@ -255,6 +253,8 @@ const tableRows = computed(() => {
 const visibleItems = computed(() => tableRows.value
   .filter(row => row.kind === 'item')
   .map(row => row.item))
+const allPageSelected = computed(() => visibleItems.value.length > 0
+  && visibleItems.value.every(item => selectedKeys.has(item.key)))
 const expandedFolderCount = computed(() => folderGroups.value
   .filter(group => expandedFolders.has(group.key)).length)
 const allFoldersExpanded = computed(() => folderGroups.value.length > 0
@@ -295,13 +295,13 @@ watch(items, (list) => {
     if (!active.has(key)) selectedKeys.delete(key)
   }
   if (!list.length) {
-    batchMode.value = false
     deleteBatchMode.value = false
     selectedKeys.clear()
   }
 })
 watch(selectedCount, (count) => {
   if (!count) {
+    if (deleteBatchMode.value) deleteOpen.value = false
     deleteBatchMode.value = false
     deleteSharedDestination.value = false
     deleteChoice.value = ''
@@ -341,28 +341,25 @@ function expandAllFolders() {
 function collapseAllFolders() {
   expandedFolders.clear()
 }
-function toggleBatchMode() {
-  if (deleteSubmitting.value) return
-  batchMode.value = !batchMode.value
-  deleteBatchMode.value = false
-  selectedKeys.clear()
-}
 function toggleSelectItem(key) {
-  if (!key || deleteSubmitting.value) return
+  if (!key || selectionBusy.value) return
   if (selectedKeys.has(key)) selectedKeys.delete(key)
   else selectedKeys.add(key)
 }
-function toggleSelectFiltered() {
-  if (deleteSubmitting.value) return
-  if (allFilteredSelected.value) {
-    for (const item of filtered.value) selectedKeys.delete(item.key)
+function toggleSelectPage() {
+  if (selectionBusy.value || !visibleItems.value.length) return
+  if (allPageSelected.value) {
+    for (const item of visibleItems.value) selectedKeys.delete(item.key)
   } else {
-    for (const item of filtered.value) selectedKeys.add(item.key)
+    for (const item of visibleItems.value) selectedKeys.add(item.key)
   }
 }
 function clearSelection() {
+  if (selectionBusy.value) return
   selectedKeys.clear()
   deleteBatchMode.value = false
+  deleteSharedDestination.value = false
+  deleteChoice.value = ''
 }
 function bindingFor(item) {
   return bindings.value.find(row => row.id === item?.binding_id) || null
@@ -569,6 +566,39 @@ async function retryRows(keys) {
     retrying.value = ''
   }
 }
+async function reprocessSelected() {
+  if (selectionBusy.value) return
+  const active = new Set(items.value.map(item => item.key))
+  const keys = [...new Set([...selectedKeys]
+    .filter(key => typeof key === 'string' && key && active.has(key)))]
+  if (!keys.length) return
+  action.value = 'reprocess'
+  try {
+    const res = await post('/reprocess', { keys })
+    const changed = Number(res?.changed || 0)
+    const queued = Boolean(res?.queued)
+    // 后端排队时可能返回 changed=0：已入队就是受理成功，不能误报“没有可处理记录”。
+    const accepted = res?.success !== false
+      && (queued || (Boolean(res?.started) && changed > 0))
+    if (res?.success === false) {
+      notify(res?.message || '批量重新整理提交失败', 'error')
+    } else if (queued) {
+      notify(res?.message || `已加入队列，将重新整理 ${changed || keys.length} 条选中记录`)
+    } else if (!changed) {
+      notify(res?.message || '没有可重新整理的记录', 'info')
+    } else if (!res?.started) {
+      notify(`已标记 ${changed} 条记录，但未能启动整理：${res?.message || '未知原因'}`, 'warning')
+    } else {
+      notify(res?.message || `已开始重新整理 ${changed} 条记录`)
+    }
+    if (accepted) selectedKeys.clear()
+    await load(true)
+  } catch (e) {
+    notify('批量重新整理失败：' + errorText(e), 'error')
+  } finally {
+    action.value = ''
+  }
+}
 async function submitChoice(item, option) {
   const value = String(option?.value || '')
   if (!item?.key || !value || choiceBusy.value || action.value || retrying.value || deleteSubmitting.value) return
@@ -644,7 +674,7 @@ function loadVisiblePosters() {
   for (const item of visibleItems.value) loadPoster(item)
 }
 function askDelete(item) {
-  if (!item || action.value || retrying.value || deleteSubmitting.value) return
+  if (!item || selectionBusy.value) return
   deleteTarget.value = item
   deleteBatchMode.value = false
   deleteSharedDestination.value = false
@@ -652,24 +682,31 @@ function askDelete(item) {
   deleteOpen.value = true
 }
 function askBatchDelete() {
-  if (!batchMode.value || !selectedCount.value || action.value || retrying.value || deleteSubmitting.value) return
+  if (!selectedCount.value || selectionBusy.value) return
   deleteTarget.value = null
   deleteBatchMode.value = true
   deleteSharedDestination.value = false
   deleteChoice.value = ''
+  deleteOpen.value = true
+}
+function closeDeleteDialog() {
+  if (deleteSubmitting.value) return
   deleteOpen.value = false
 }
-function cancelBatchDelete() {
-  if (deleteSubmitting.value) return
+function resetDeleteDialog() {
+  if (deleteOpen.value || deleteSubmitting.value) return
+  deleteTarget.value = null
   deleteBatchMode.value = false
   deleteSharedDestination.value = false
   deleteChoice.value = ''
 }
 async function confirmDelete(option) {
-  if (!option || (!deleteBatchMode.value && !deleteTarget.value) || deleteSubmitting.value || retrying.value) return
+  if (!option || (!deleteBatchMode.value && !deleteTarget.value) || deleteSubmitting.value
+    || Boolean(action.value) || retrying.value) return
   if (!deleteBatchMode.value && option.delete_destination && !deleteTarget.value.lib_dir) return
   const batch = deleteBatchMode.value
   const selected = [...selectedKeys]
+  if (batch && !selected.length) return
   const removedKey = batch ? null : deleteTarget.value.key
   const flags = deletePayloadForOption(option, { shared: deleteSharedDestination.value })
   deleteSubmitting.value = true
@@ -695,7 +732,6 @@ async function confirmDelete(option) {
         selectedKeys.clear()
         deleteOpen.value = false
         deleteBatchMode.value = false
-        batchMode.value = false
       } else {
         // 只保留真正失败的记录，用户修正后可直接再次批量删除。
         for (const key of succeeded) selectedKeys.delete(key)
@@ -1074,95 +1110,50 @@ onBeforeUnmount(() => {
         >
           <v-icon icon="mdi-refresh" />
         </v-btn>
-        <v-btn
-          v-if="items.length"
-          variant="tonal"
-          class="ra-tool-button ra-batch-toggle"
-          :color="batchMode ? 'primary' : undefined"
-          :prepend-icon="batchMode ? 'mdi-close' : 'mdi-checkbox-multiple-marked-outline'"
-          :disabled="Boolean(action) || Boolean(retrying) || deleteSubmitting"
-          :title="batchMode ? '退出批量管理' : '批量管理刮削记录'"
-          @click="toggleBatchMode"
-        >{{ batchMode ? '退出批量' : '批量管理' }}</v-btn>
       </div>
     </header>
 
-    <div v-if="batchMode && items.length" class="ra-batch-bar">
+    <div v-if="filtered.length" class="ra-batch-bar" role="toolbar" aria-label="批量操作">
       <div class="ra-batch-summary">
-        <v-icon icon="mdi-checkbox-multiple-marked-outline" size="18" color="primary" />
-        <strong>已选 {{ selectedCount }} 条</strong>
-        <span>当前筛选结果共 {{ filtered.length }} 条</span>
+        <v-btn
+          size="small"
+          variant="text"
+          color="primary"
+          class="ra-select-page-btn"
+          :prepend-icon="allPageSelected ? 'mdi-checkbox-marked' : 'mdi-checkbox-blank-outline'"
+          :disabled="!visibleItems.length || selectionBusy"
+          :title="allPageSelected ? '取消本页已选记录' : '选择当前页可见记录'"
+          @click="toggleSelectPage"
+        >{{ allPageSelected ? '取消全选本页' : '全选本页' }}</v-btn>
+        <span class="ra-batch-count">已选 <strong>{{ selectedCount }}</strong> 条</span>
       </div>
       <div class="ra-batch-actions">
         <v-btn
           size="small"
           variant="text"
-          :disabled="!filtered.length || deleteSubmitting"
-          @click="toggleSelectFiltered"
-        >{{ allFilteredSelected ? '取消全选筛选结果' : `全选筛选结果 (${filtered.length})` }}</v-btn>
-        <v-btn
-          size="small"
-          variant="text"
-          :disabled="!selectedCount || deleteSubmitting"
+          class="ra-batch-clear"
+          :disabled="!selectedCount || selectionBusy"
           @click="clearSelection"
         >清空选择</v-btn>
+        <v-btn
+          size="small"
+          color="primary"
+          variant="flat"
+          prepend-icon="mdi-refresh"
+          class="ra-batch-reprocess"
+          :loading="action === 'reprocess'"
+          :disabled="!selectedCount || selectionBusy"
+          @click="reprocessSelected"
+        >批量重新整理</v-btn>
         <v-btn
           size="small"
           color="error"
           variant="flat"
           prepend-icon="mdi-delete-outline"
-          :disabled="!selectedCount || Boolean(action) || Boolean(retrying) || deleteSubmitting"
+          class="ra-batch-delete"
+          :disabled="!selectedCount || selectionBusy"
           @click="askBatchDelete"
         >批量删除{{ selectedCount ? ` (${selectedCount})` : '' }}</v-btn>
-      </div>
-    </div>
-
-    <div
-      v-if="deleteBatchMode && selectedCount"
-      class="ra-batch-delete-bar"
-      role="dialog"
-      aria-label="批量删除转移记录"
-    >
-      <div class="ra-batch-delete-head">
-        <div class="ra-batch-delete-title">
-          <v-icon icon="mdi-delete-outline" size="18" color="error" />
-          <strong>确认删除选中的 {{ selectedCount }} 条转移记录？</strong>
-          <span>请选择要删除的范围</span>
-        </div>
-        <v-btn
-          icon="mdi-close"
-          size="small"
-          variant="text"
-          :disabled="deleteSubmitting"
-          aria-label="取消批量删除"
-          title="取消批量删除"
-          @click="cancelBatchDelete"
-        />
-      </div>
-      <div v-if="deleteSharedInfo.sharedDirs" class="ra-batch-delete-shared">
-        <span>选中的记录里有 {{ deleteSharedInfo.records }} 条共用媒体库文件夹；要一起清理请勾选：</span>
-        <v-checkbox
-          v-model="deleteSharedDestination"
-          density="compact"
-          hide-details
-          :disabled="deleteSubmitting"
-          color="error"
-          label="同时清理共用文件夹的其他记录"
-        />
-      </div>
-      <div class="ra-batch-delete-actions" role="group" aria-label="删除方式">
-        <v-btn
-          v-for="option in DELETE_OPTIONS"
-          :key="option.key"
-          size="small"
-          :color="option.color"
-          variant="flat"
-          rounded="lg"
-          class="ra-batch-delete-choice"
-          :disabled="deleteSubmitting"
-          :loading="deleteSubmitting && deleteChoice === option.key"
-          @click="confirmDelete(option)"
-        >{{ option.label }}</v-btn>
       </div>
     </div>
 
@@ -1267,13 +1258,12 @@ onBeforeUnmount(() => {
           </tr>
           <tr v-else class="ra-record-row" :class="{ 'ra-record-row--nested': Boolean(row.folderKey) }">
             <td>
-              <article class="ra-record" :class="[`ra-record--${displayStatusOf(row.item)}`, { 'ra-record--batch': batchMode }]">
+              <article class="ra-record" :class="`ra-record--${displayStatusOf(row.item)}`">
                 <div class="ra-row-state" :title="statusInfo(row.item).label">
                   <v-checkbox-btn
-                    v-if="batchMode"
                     class="ra-select-checkbox"
                     :model-value="selectedKeys.has(row.item.key)"
-                    :disabled="deleteSubmitting"
+                    :disabled="selectionBusy"
                     color="primary"
                     density="compact"
                     hide-details
@@ -1619,23 +1609,48 @@ onBeforeUnmount(() => {
       </v-card>
     </v-dialog>
 
-    <v-dialog v-model="deleteOpen" max-width="780" :persistent="deleteSubmitting" scrollable>
-      <v-card v-if="deleteTarget" rounded="lg">
-        <v-card-item>
+    <v-dialog
+      v-model="deleteOpen"
+      max-width="780"
+      class="ra-delete-overlay"
+      content-class="ra-delete-dialog"
+      :persistent="deleteSubmitting"
+      scrollable
+      @after-leave="resetDeleteDialog"
+    >
+      <v-card v-if="deleteBatchMode || deleteTarget" rounded="lg" class="ra-delete-card">
+        <v-card-item class="ra-delete-head">
           <template #prepend>
             <v-avatar color="error" variant="tonal" rounded="lg" size="44">
               <v-icon icon="mdi-delete-outline" size="26" />
             </v-avatar>
           </template>
-          <v-card-title class="text-subtitle-1 font-weight-bold">删除转移记录</v-card-title>
-          <v-card-subtitle class="text-truncate">{{ displayTitle(deleteTarget) }} · {{ deleteTarget.code || '待识别' }}</v-card-subtitle>
+          <template #append>
+            <v-btn
+              icon="mdi-close"
+              size="small"
+              variant="text"
+              class="ra-delete-close"
+              :disabled="deleteSubmitting"
+              aria-label="关闭删除弹窗"
+              title="关闭"
+              @click="closeDeleteDialog"
+            />
+          </template>
+          <v-card-title class="text-subtitle-1 font-weight-bold">
+            {{ deleteBatchMode ? `批量删除 ${selectedCount} 条转移记录` : '删除转移记录' }}
+          </v-card-title>
+          <v-card-subtitle class="ra-delete-subtitle">
+            <template v-if="deleteBatchMode">将按所选删除范围处理已选记录，点击下方选项立即执行</template>
+            <template v-else>{{ displayTitle(deleteTarget) }} · {{ deleteTarget.code || '待识别' }}</template>
+          </v-card-subtitle>
         </v-card-item>
         <v-divider />
-        <v-card-text>
+        <v-card-text class="ra-delete-body">
           <v-alert type="warning" variant="tonal" density="compact" class="mb-4">
             请选择要删除的范围。按钮上写什么，就只做那件事：“仅删除转移记录”不会动任何文件；其他按钮会删除按钮上写明的文件，删除后无法恢复。
           </v-alert>
-          <div class="ra-delete-target">
+          <div v-if="!deleteBatchMode && deleteTarget" class="ra-delete-target">
             <div v-if="sourcePath(deleteTarget)" class="ra-delete-path" :title="sourcePath(deleteTarget)">
               <span class="ra-delete-path-label">下载的原视频</span>{{ sourcePath(deleteTarget) }}
             </div>
@@ -1668,7 +1683,7 @@ onBeforeUnmount(() => {
               variant="flat"
               rounded="lg"
               class="ra-delete-choice"
-              :disabled="deleteSubmitting || (option.delete_destination && !deleteTarget.lib_dir)"
+              :disabled="deleteSubmitting || (!deleteBatchMode && option.delete_destination && !deleteTarget?.lib_dir)"
               :loading="deleteSubmitting && deleteChoice === option.key"
               @click="confirmDelete(option)"
             >{{ option.label }}</v-btn>
@@ -1680,10 +1695,6 @@ onBeforeUnmount(() => {
             <div><strong>删除转移记录、源文件和媒体库文件：</strong>下载目录里的源文件和 Emby / 飞牛媒体库里的文件都会删除，删除后无法恢复。</div>
           </div>
         </v-card-text>
-        <v-card-actions class="pa-4 pt-0">
-          <v-spacer />
-          <v-btn variant="text" :disabled="deleteSubmitting" @click="deleteOpen = false">取消</v-btn>
-        </v-card-actions>
       </v-card>
     </v-dialog>
 
@@ -1756,24 +1767,20 @@ onBeforeUnmount(() => {
 .ra-search :deep(.v-field__prepend-inner){color:rgba(var(--v-theme-on-surface),.45)}
 [data-theme="glass"] .ra-search :deep(.v-field__prepend-inner),[data-theme="glass"] .ra-search :deep(input::placeholder){color:var(--mp-muted-fg,rgba(var(--v-theme-on-surface),.62))!important;opacity:1}
 .ra-tool-button{flex:0 0 auto}
-.ra-batch-toggle{letter-spacing:0;text-transform:none}
 [data-theme="glass"] .ra-page .ra-tool-button{border:1px solid var(--mp-reading-border,rgba(var(--v-theme-on-surface),.14));background:var(--mp-reading-surface,rgba(var(--v-theme-surface),.62))!important}
-.ra-batch-bar{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.5rem .75rem;padding:.5rem .75rem;border:1px solid rgba(var(--v-theme-primary),.22);border-radius:12px;background:rgba(var(--v-theme-primary),.06)}
-.ra-batch-summary{display:flex;align-items:center;flex-wrap:wrap;gap:.35rem .6rem;font-size:.84rem;color:rgba(var(--v-theme-on-surface),.86)}
-.ra-batch-summary strong{font-variant-numeric:tabular-nums}
-.ra-batch-summary span{font-size:.78rem;color:rgba(var(--v-theme-on-surface),.65)}
-.ra-batch-actions{display:flex;align-items:center;flex-wrap:wrap;gap:.25rem .4rem}
-.ra-batch-actions .v-btn{text-transform:none;letter-spacing:0}
-.ra-batch-delete-bar{position:fixed;z-index:2401;inset-block-end:16px;inset-inline-start:50%;box-sizing:border-box;display:flex;flex-direction:column;gap:10px;inline-size:min(1040px,calc(100vw - 24px));padding:12px 16px;border:1px solid rgba(var(--v-theme-on-surface),.12);border-radius:16px;background:rgb(var(--v-theme-surface));color:rgba(var(--v-theme-on-surface),.94);box-shadow:0 12px 36px rgba(0,0,0,.28),0 2px 8px rgba(0,0,0,.16);transform:translateX(-50%)}
-.ra-batch-delete-head{display:flex;align-items:center;gap:.6rem;min-inline-size:0}
-.ra-batch-delete-title{display:flex;flex:1 1 auto;align-items:center;flex-wrap:wrap;gap:.3rem .5rem;min-inline-size:0}
-.ra-batch-delete-title strong{font-size:.95rem;line-height:1.4}
-.ra-batch-delete-title span{font-size:.78rem;color:rgba(var(--v-theme-on-surface),.64)}
-.ra-batch-delete-shared{display:flex;align-items:center;flex-wrap:wrap;gap:.15rem .75rem;padding:.35rem .6rem;border:1px solid rgba(var(--v-theme-warning),.32);border-radius:10px;background:rgba(var(--v-theme-warning),.08);font-size:.78rem;line-height:1.45}
-.ra-batch-delete-shared .v-checkbox{flex:0 0 auto;min-block-size:auto}
-.ra-batch-delete-actions{display:flex;align-items:center;flex-wrap:wrap;gap:.45rem}
-.ra-batch-delete-choice{text-transform:none!important;letter-spacing:0!important;font-weight:600}
-@media(max-width:600px){.ra-batch-delete-bar{inset-block-end:8px;padding:10px 12px;border-radius:12px}.ra-batch-delete-choice{flex:1 1 100%}}
+.ra-batch-bar{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.375rem .75rem;box-sizing:border-box;inline-size:100%;min-inline-size:0;padding:.375rem .5rem .375rem .75rem;border:1px solid rgba(var(--v-theme-on-surface),.1);border-radius:12px;background:rgb(var(--v-theme-surface));color:rgba(var(--v-theme-on-surface),.92);box-shadow:0 1px 2px rgba(0,0,0,.08)}
+[data-theme="glass"] .ra-batch-bar{border:1px solid var(--glass-border)!important;background:var(--glass-v3-card-background)!important;box-shadow:var(--glass-v3-surface-edge,inset 0 1px 0 var(--glass-highlight)),var(--glass-v3-shadow)!important;-webkit-backdrop-filter:var(--glass-native-surface-backdrop-filter)!important;backdrop-filter:var(--glass-native-surface-backdrop-filter)!important}
+.ra-batch-summary{display:flex;align-items:center;flex-wrap:wrap;gap:.25rem .35rem;min-inline-size:0}
+.ra-batch-summary .v-btn{min-block-size:32px;padding-inline:.5rem;letter-spacing:0;text-transform:none;font-weight:650}
+.ra-batch-count{display:inline-flex;align-items:baseline;gap:.2rem;margin-inline-start:.15rem;font-size:.8rem;color:rgba(var(--v-theme-on-surface),.68);white-space:nowrap}
+.ra-batch-count strong{font-variant-numeric:tabular-nums;font-weight:700;color:rgba(var(--v-theme-on-surface),.95)}
+.ra-batch-actions{display:flex;align-items:center;flex-wrap:wrap;justify-content:flex-end;gap:.375rem;min-inline-size:0}
+.ra-batch-actions .v-btn{min-block-size:32px;letter-spacing:0;text-transform:none;font-weight:650}
+.ra-batch-actions .ra-batch-clear{color:rgba(var(--v-theme-on-surface),.72)}
+.ra-batch-actions .ra-batch-reprocess.v-btn--variant-flat:not(.v-btn--disabled){background:rgb(var(--v-theme-primary))!important;color:rgb(var(--v-theme-on-primary))!important}
+.ra-batch-actions .ra-batch-delete.v-btn--variant-flat:not(.v-btn--disabled){background:rgb(var(--v-theme-error))!important;color:rgb(var(--v-theme-on-error))!important}
+.ra-batch-actions .v-btn--loading.v-btn--disabled{opacity:.85}
+@media(max-width:600px){.ra-batch-bar{padding:.375rem .5rem}.ra-batch-actions{flex:1 1 100%;justify-content:flex-end}}
 .ra-menu-count{margin-inline-start:auto;padding-inline-start:1rem;font-size:.78rem;font-variant-numeric:tabular-nums;color:rgba(var(--v-theme-on-surface),.55)}
 .ra-page .ra-history-table{flex:1 1 auto;min-block-size:140px;overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain;color:rgba(var(--v-theme-on-surface),.92);border:var(--app-grouped-list-border,1px solid rgba(var(--v-theme-on-surface),.1));border-radius:var(--app-surface-radius,16px);background:var(--app-grouped-list-background,rgba(var(--v-theme-surface),.62));box-shadow:var(--app-card-rest-shadow,none);backdrop-filter:var(--app-grouped-list-backdrop-filter,none);-webkit-backdrop-filter:var(--app-grouped-list-backdrop-filter,none)}
 [data-theme="glass"] .ra-page .ra-history-table{border:1px solid var(--glass-border)!important;background:var(--glass-v3-card-background)!important;box-shadow:var(--glass-v3-surface-edge,inset 0 1px 0 var(--glass-highlight)),var(--glass-v3-shadow)!important;backdrop-filter:var(--glass-native-surface-backdrop-filter)!important;-webkit-backdrop-filter:var(--glass-native-surface-backdrop-filter)!important}
@@ -1806,13 +1813,11 @@ onBeforeUnmount(() => {
 .ra-folder-mode-note{display:inline-flex;align-items:center;gap:.35rem;font-size:.8rem;color:rgba(var(--v-theme-on-surface),.78)}
 .ra-folder-batch-btn{letter-spacing:0}
 .ra-folder-batch-btn.v-btn--disabled{opacity:.55}
-.ra-page .ra-record{display:grid;grid-template-columns:36px minmax(16rem,32rem) minmax(0,1fr) minmax(14rem,19rem);align-items:center;gap:.75rem;min-inline-size:0;padding:.625rem 1rem;border:0;border-block-end:1px solid var(--mp-list-row-divider,rgba(var(--v-theme-on-surface),.08));border-radius:0;background:transparent;box-shadow:none;transition:background-color .15s ease}
+.ra-page .ra-record{display:grid;grid-template-columns:64px minmax(16rem,32rem) minmax(0,1fr) minmax(14rem,19rem);align-items:center;gap:.75rem;min-inline-size:0;padding:.625rem 1rem;border:0;border-block-end:1px solid var(--mp-list-row-divider,rgba(var(--v-theme-on-surface),.08));border-radius:0;background:transparent;box-shadow:none;transition:background-color .15s ease}
 .ra-page .ra-record:hover{background:var(--mp-list-row-hover,rgba(var(--v-theme-on-surface),.04))}
 .ra-page .ra-record-row--nested .ra-record{padding-inline-start:3rem;background:rgba(var(--v-theme-on-surface),.012)}
 .ra-page .ra-record-row--nested .ra-record:hover{background:var(--mp-list-row-hover,rgba(var(--v-theme-on-surface),.04))}
-.ra-row-state{grid-column:1;grid-row:1;display:flex;align-items:center;justify-content:center;min-block-size:36px}
-.ra-page .ra-record--batch{grid-template-columns:64px minmax(16rem,32rem) minmax(0,1fr) minmax(14rem,19rem)}
-.ra-record--batch .ra-row-state{gap:.25rem}
+.ra-row-state{grid-column:1;grid-row:1;display:flex;align-items:center;justify-content:center;gap:.25rem;min-block-size:36px}
 .ra-select-checkbox{flex:0 0 auto}
 .ra-cell{grid-column:2;grid-row:1;display:flex;align-items:center;gap:.625rem;min-inline-size:0;padding-block:.375rem}
 .ra-poster-frame{overflow:hidden;flex:0 0 2.625rem;inline-size:2.625rem;block-size:3.9375rem;max-inline-size:2.625rem;max-block-size:3.9375rem;min-inline-size:2.625rem;min-block-size:3.9375rem;background:rgba(var(--v-theme-on-surface),.08)}
@@ -1865,12 +1870,20 @@ onBeforeUnmount(() => {
 .ra-page .ra-record--unverified{background:rgba(var(--v-theme-warning),.035);box-shadow:inset 3px 0 0 rgba(var(--v-theme-warning),.5)}
 .ra-page .ra-record--unverified:hover{background:rgba(var(--v-theme-warning),.06)}
 .ra-record--pending .ra-identity strong{font-weight:600}
+.ra-delete-card{display:flex;flex-direction:column;min-block-size:0;max-block-size:100%;overflow:hidden;border:1px solid rgba(var(--v-theme-on-surface),.1);border-radius:18px!important;background:rgb(var(--v-theme-surface));color:rgba(var(--v-theme-on-surface),.92);box-shadow:0 18px 48px rgba(0,0,0,.32),0 4px 12px rgba(0,0,0,.18)}
+[data-theme="glass"] .ra-delete-card{border:1px solid var(--glass-border)!important;background:var(--glass-v3-card-background)!important;box-shadow:var(--glass-v3-surface-edge,inset 0 1px 0 var(--glass-highlight)),var(--glass-v3-shadow)!important;-webkit-backdrop-filter:var(--glass-native-surface-backdrop-filter)!important;backdrop-filter:var(--glass-native-surface-backdrop-filter)!important}
+.ra-delete-head{flex:0 0 auto;padding:1rem 1rem .875rem!important}
+.ra-delete-head .v-card-title{padding:0;line-height:1.4;white-space:normal;overflow-wrap:anywhere}
+.ra-delete-subtitle{padding:0;margin-block-start:.25rem;font-size:.82rem;line-height:1.5;white-space:normal;overflow-wrap:anywhere;color:rgba(var(--v-theme-on-surface),.68);opacity:1!important}
+.ra-delete-close{flex:0 0 auto;margin-inline-start:.25rem;color:rgba(var(--v-theme-on-surface),.62)}
+.ra-delete-close:hover{color:rgba(var(--v-theme-on-surface),.92)}
+.ra-delete-body{flex:1 1 auto;min-block-size:0;overflow-y:auto;overscroll-behavior:contain;padding:1rem!important}
 .ra-delete-target{display:flex;flex-direction:column;gap:6px;margin-bottom:16px}
 .ra-delete-path{display:flex;align-items:flex-start;gap:8px;margin:0;padding:8px 10px;border-radius:8px;background:rgba(var(--v-theme-on-surface),.05);font-size:.78rem;line-height:1.5;overflow-wrap:anywhere;color:rgba(var(--v-theme-on-surface),.78)}
 .ra-delete-path-label{flex:0 0 auto;padding:1px 6px;border-radius:4px;background:rgba(var(--v-theme-on-surface),.08);font-size:.7rem;font-weight:600;color:rgba(var(--v-theme-on-surface),.68)}
 .ra-delete-sharing{margin-bottom:16px}
 .ra-delete-choices{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
-.ra-delete-choice{width:100%;min-height:44px;text-transform:none;letter-spacing:0;font-weight:600}
+.ra-delete-choice{width:100%;min-height:44px;block-size:auto!important;padding-block:.5rem!important;line-height:1.35!important;white-space:normal!important;text-transform:none!important;letter-spacing:0!important;font-weight:600}
 @media(max-width:600px){.ra-delete-choices{grid-template-columns:1fr}}
 .ra-pagination{flex:0 0 auto;display:flex;align-items:center;flex-wrap:wrap;gap:.75rem}
 .ra-page-size{flex:0 0 100px;inline-size:100px}
@@ -1897,8 +1910,7 @@ onBeforeUnmount(() => {
   .ra-candidate-head{flex-wrap:wrap;gap:.5rem}
 }
 @media (max-width:1100px){
-  .ra-page .ra-record{grid-template-columns:32px minmax(12rem,32rem) minmax(0,1fr) minmax(14rem,19rem);gap:.625rem}
-  .ra-page .ra-record--batch{grid-template-columns:60px minmax(12rem,32rem) minmax(0,1fr) minmax(14rem,19rem)}
+  .ra-page .ra-record{grid-template-columns:60px minmax(12rem,32rem) minmax(0,1fr) minmax(14rem,19rem);gap:.625rem}
 }
 @media (max-width:900px){
   .ra-run-note{display:none}
@@ -1908,9 +1920,7 @@ onBeforeUnmount(() => {
 @media (max-width:760px){
   .ra-tools{inline-size:100%;justify-content:flex-end}
   .ra-search{flex:1 1 10rem;inline-size:auto}
-  .ra-page .ra-record{grid-template-columns:28px minmax(0,1fr) auto;row-gap:.5rem;padding:.55rem .75rem}
-  .ra-page .ra-record--batch{grid-template-columns:56px minmax(0,1fr) auto}
-  .ra-record--batch .ra-row-state{gap:0}
+  .ra-page .ra-record{grid-template-columns:56px minmax(0,1fr) auto;row-gap:.5rem;padding:.55rem .75rem}
   .ra-row-state{align-self:start;min-block-size:24px;padding-block-start:.15rem}
   .ra-cell{grid-column:2;grid-row:1}
   .ra-facts{grid-column:3;grid-row:1;align-self:start}
@@ -1931,5 +1941,14 @@ onBeforeUnmount(() => {
   .ra-poster-frame{flex-basis:2.25rem;inline-size:2.25rem;block-size:3.375rem;max-inline-size:2.25rem;max-block-size:3.375rem;min-inline-size:2.25rem;min-block-size:3.375rem}
   .ra-identity strong{font-size:.92rem}
   .ra-path-text{font-size:.8rem}
+}
+</style>
+
+<style>
+/* 删除方式弹窗（单条/批量共用）：贴在视口底部水平居中，不随内容撑到顶部；Vuetify 默认是垂直居中。 */
+.ra-delete-overlay.v-dialog{align-items:flex-end!important;justify-content:center!important}
+.ra-delete-overlay.v-dialog > .ra-delete-dialog.v-overlay__content{align-self:flex-end;box-sizing:border-box;width:min(780px,calc(100vw - 24px));max-width:min(780px,calc(100vw - 24px));max-height:min(86vh,760px);max-height:min(86dvh,760px);margin:0 auto max(12px,env(safe-area-inset-bottom,0px))}
+@media(max-width:600px){
+  .ra-delete-overlay.v-dialog > .ra-delete-dialog.v-overlay__content{width:calc(100vw - 16px);max-width:calc(100vw - 16px);max-height:min(90vh,760px);max-height:min(90dvh,760px);margin:0 auto max(8px,env(safe-area-inset-bottom,0px))}
 }
 </style>
