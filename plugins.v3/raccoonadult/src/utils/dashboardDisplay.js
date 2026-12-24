@@ -12,6 +12,9 @@ const LINK_MODE_LABELS = Object.freeze({
   rclone_move: 'Rclone 移动',
 })
 
+// 来源侧是插件管理的本地下载目录，与“有码/无码”等目录分类名无关。
+export const LOCAL_STORAGE_LABEL = '本地'
+
 export function formatDeliverySize(bytes) {
   const n = Number(bytes)
   if (bytes == null || bytes === '' || !Number.isFinite(n) || n < 0) return ''

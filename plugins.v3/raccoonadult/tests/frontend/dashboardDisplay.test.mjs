@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
-import { displayStatusOf, formatDeliverySize, linkModeLabel, localCategoryName, pathLabel, unverifiedDisplayHint, unverifiedHint, unverifiedDetail } from '../../src/utils/dashboardDisplay.js'
+import { displayStatusOf, formatDeliverySize, LOCAL_STORAGE_LABEL, linkModeLabel, localCategoryName, pathLabel, unverifiedDisplayHint, unverifiedHint, unverifiedDetail } from '../../src/utils/dashboardDisplay.js'
 
 test('delivery size matches MoviePilot transfer history units and precision', () => {
   assert.equal(formatDeliverySize(0), '0.00 B')
@@ -75,7 +75,7 @@ test('mixed abnormal records never render the compact unverified note', () => {
   assert.equal(unverifiedDisplayHint({ ...mixed, display_status: 'unverified', file_issues: [] }), '')
 })
 
-test('dashboard keeps waiting separate from failures, and maps adult category names to local', async () => {
+test('dashboard keeps waiting separate from failures, fixes source storage to local, and keeps category labels elsewhere', async () => {
   assert.equal(displayStatusOf({ status: 'done' }), 'done')
   assert.equal(displayStatusOf({ status: 'done', display_status: 'abnormal' }), 'failed')
   assert.equal(displayStatusOf({ status: 'done', display_status: 'unverified' }), 'failed')
@@ -90,5 +90,13 @@ test('dashboard keeps waiting separate from failures, and maps adult category na
     new URL('../../src/components/ScrapeDashboard.vue', import.meta.url), 'utf8')
   assert.doesNotMatch(source, /unverifiedDisplayHint|unverifiedDetail/)
   assert.match(source, /成功 \{\{ successCount \}\} · 等待 \{\{ pendingCount \}\} · 失败 \{\{ failedCount \}\}/)
+  assert.equal(LOCAL_STORAGE_LABEL, '本地')
+  const subtitleFn = source.match(/function subtitle\(item\) \{([\s\S]*?)\n\}/)?.[1] || ''
+  assert.match(subtitleFn, /if \(item\?\.binding_name\) bits\.push\(LOCAL_STORAGE_LABEL\)/)
+  assert.doesNotMatch(subtitleFn, /localCategoryName/)
+  assert.match(source, /class="ra-storage">\{\{ LOCAL_STORAGE_LABEL \}\}<\/span>/)
+  assert.doesNotMatch(source, /localCategoryName\(row\.item\.binding_name\)/)
   assert.match(source, /localCategoryName\(row\.group\.name\)/)
+  assert.match(source, /localCategoryName\(orphanConfirm\.binding_name\)/)
+  assert.match(source, /localCategoryName\(orphanDeleteConfirm\.binding_name\)/)
 })

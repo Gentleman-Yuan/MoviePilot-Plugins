@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { createRequestGate, stopFeedback, unwrapDashboardResponse as unwrap } from '../utils/dashboardRuntime.js'
 import { buildFolderGroups, buildFolderRows } from '../utils/dashboardFolders.js'
-import { displayStatusOf, formatDeliverySize, linkModeLabel, localCategoryName, pathLabel } from '../utils/dashboardDisplay.js'
+import { displayStatusOf, formatDeliverySize, LOCAL_STORAGE_LABEL, linkModeLabel, localCategoryName, pathLabel } from '../utils/dashboardDisplay.js'
 import { DEFAULT_RUN_LIMIT } from '../utils/settingsCanonical.js'
 import { DELETE_OPTIONS, deletePayloadForOption } from '../utils/dashboardDelete.js'
 // Vuetify 控件由宿主全局注册（MoviePilot-Frontend createVuetify components），
@@ -374,7 +374,7 @@ function displayTitle(item) {
 }
 function subtitle(item) {
   const bits = [item?.code || '待识别']
-  if (item?.binding_name) bits.push(localCategoryName(item.binding_name))
+  if (item?.binding_name) bits.push(LOCAL_STORAGE_LABEL)
   if (item?.attempts) bits.push(`第 ${item.attempts} 次`)
   return bits.join(' · ')
 }
@@ -1312,7 +1312,7 @@ onBeforeUnmount(() => {
                     :title="sourcePath(row.item)"
                   >
                     <span class="ra-path-node" aria-hidden="true"></span>
-                    <span class="ra-storage">{{ localCategoryName(row.item.binding_name) || '下载' }}</span>
+                    <span class="ra-storage">{{ LOCAL_STORAGE_LABEL }}</span>
                     <span class="ra-path-text">{{ sourcePath(row.item) }}</span>
                   </div>
                   <div
