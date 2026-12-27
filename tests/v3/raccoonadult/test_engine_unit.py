@@ -1269,7 +1269,10 @@ class EngineCase(unittest.TestCase):
         library_link = lib / "SSIS-001.mp4"
         video_before = library_link.read_bytes()
         (lib / "fanart.jpg").write_bytes(b"art")
-        result = engine.delete(key, delete_source=True, delete_destination=False)
+        sent = []
+        with patch.object(engine_mod, "_notify_download_file_deleted", side_effect=sent.append):
+            result = engine.delete(key, delete_source=True, delete_destination=False)
+        self.assertEqual(sent, [str(folder)])
         self.assertTrue(result["success"], result)
         self.assertEqual((result["history"], result["source"], result["destination"]),
                          ("deleted", "deleted", "not_requested"))
@@ -1294,13 +1297,50 @@ class EngineCase(unittest.TestCase):
         engine, folder, key, lib = self.complete()
         shutil.rmtree(folder)
         shutil.rmtree(lib)
-        result = engine.delete(key, delete_source=True, delete_destination=True)
+        sent = []
+        with patch.object(engine_mod, "_notify_download_file_deleted", side_effect=sent.append):
+            result = engine.delete(key, delete_source=True, delete_destination=True)
+        self.assertEqual(sent, [])
         self.assertTrue(result["success"])
         self.assertEqual(result["source"], "already_missing")
         self.assertEqual(result["destination"], "already_missing")
         self.assertIn("下载的原视频本来就不存在", result["message"])
         self.assertIn("媒体库里的文件本来就不存在", result["message"])
         self.assertEqual(engine.status()["items"], [])
+
+    def test_notify_download_file_deleted_sends_deleted_source(self):
+        sent = []
+
+        class FakeEventManager:
+            def send_event(self, event_type, payload):
+                sent.append((event_type, payload))
+
+        fake_event_type = type("FakeEventType", (), {
+            "DownloadFileDeleted": "downloadfile.deleted",
+        })
+        with patch.object(engine_mod, "eventmanager", FakeEventManager()), \
+                patch.object(engine_mod, "EventType", fake_event_type):
+            engine_mod._notify_download_file_deleted("/downloads/SSIS-001")
+        self.assertEqual(sent, [
+            ("downloadfile.deleted", {"src": "/downloads/SSIS-001"}),
+        ])
+
+    def test_notify_download_file_deleted_is_noop_without_event_runtime(self):
+        with patch.object(engine_mod, "eventmanager", None), \
+                patch.object(engine_mod, "EventType", None):
+            engine_mod._notify_download_file_deleted("/downloads/SSIS-001")
+
+    def test_notify_download_file_deleted_swallows_event_bus_errors(self):
+        class BrokenEventManager:
+            def send_event(self, event_type, payload):
+                raise RuntimeError("event bus unavailable")
+
+        fake_event_type = type("FakeEventType", (), {
+            "DownloadFileDeleted": "downloadfile.deleted",
+        })
+        with patch.object(engine_mod, "eventmanager", BrokenEventManager()), \
+                patch.object(engine_mod, "EventType", fake_event_type):
+            engine_mod._notify_download_file_deleted("/downloads/SSIS-001")
 
     def test_batch_delete_clears_record_when_binding_is_gone_and_library_missing(self):
         engine, folder, key, lib = self.complete()
@@ -2127,6 +2167,13 @@ class CoverRefreshTest(EngineCase):
     PRIMARY = b"\xff\xd8\xff\xe0" + b"official-primary" * 2
     BACKDROP = b"\xff\xd8\xff\xe0" + b"official-backdrop" * 2
 
+    class LookupArtworkClient(FakeClient, OfficialClient):
+        """对真实命中选择与底层官方图查询分别建模，不绕过生产交付流程。"""
+
+        def __init__(self, answers, primary, backdrop):
+            FakeClient.__init__(self, answers)
+            OfficialClient.__init__(self, primary, backdrop)
+
     def test_refresh_done_row_replaces_artwork_with_official_endpoints(self):
         _engine, _folder, key, library_dir = self.complete()
         client = OfficialClient(self.PRIMARY, self.BACKDROP)
@@ -2482,16 +2529,19 @@ class CoverRefreshTest(EngineCase):
                              engine_mod.COVER_PIPELINE_REVISION)
             self.assertEqual(row["cover_managed_by"], "raccoonadult")
 
-    def _obsolete_test_delivery_keeps_recorded_folder_poster_linked_after_artwork(self):
+    def test_recorded_folder_poster_stays_linked_after_artwork_refresh(self):
         folder = self.download("SSIS-001", "SSIS-001.mp4", "poster.jpg")
         source = folder / "poster.jpg"
         source.write_bytes(b"\xff\xd8\xff\xe0old-download-cover")
         engine = self.engine(FeatureClient(
             [FOUND], image=self.PRIMARY, backdrop=self.BACKDROP))
         with patch.object(artwork, "actor_thumbs", return_value={}), \
-             patch.object(artwork, "write_metadata_files", return_value=[]):
+             patch.object(artwork, "write_metadata_files",
+                          return_value=["/library/SSIS-001/SSIS-001.nfo"]):
             run = engine.run_once()
         self.assertEqual((run["done"], run["failed"]), (1, 0), run)
+        (self.root / "library" / "SSIS-001" / "SSIS-001.nfo").write_text(
+            "<movie><title>SSIS-001</title></movie>", encoding="utf-8")
         library = self.root / "library" / "SSIS-001" / "poster.jpg"
         self.assertTrue(os.path.samefile(source, library))
         self.assertEqual(source.read_bytes(), self.PRIMARY)
@@ -2499,6 +2549,168 @@ class CoverRefreshTest(EngineCase):
         row = next(iter(engine.store.snapshot()["items"].values()))
         binding = compile_bindings(self.config["bindings"]).bindings[0]
         self.assertEqual(engine_mod._row_file_issues(row, binding), [])
+
+    def test_same_source_delivery_keeps_cover_checkpoint_across_scans(self):
+        self.now = 20000.0
+        folder = self.download("SSIS-001", "SSIS-001.mp4", "poster.jpg")
+        source = folder / "poster.jpg"
+        source.write_bytes(b"\xff\xd8\xff\xe0download-cover")
+        client = self.LookupArtworkClient([FOUND], self.PRIMARY, self.BACKDROP)
+        engine = self.engine(client)
+        with patch.object(artwork, "actor_thumbs", return_value={}), \
+             patch.object(artwork, "write_metadata_files"):
+            first = engine.run_once()
+            key = next(iter(engine.store.snapshot()["items"]))
+            row = engine.store.snapshot()["items"][key]
+            library = Path(row["lib_dir"])
+            video = library / "SSIS-001.mp4"
+            self.assertEqual((first["done"], first["cover_attempted"]), (1, 0))
+            self.assertEqual(row["cover_pipeline_rev"], engine_mod.COVER_PIPELINE_REVISION)
+            self.assertEqual(row["cover_fingerprint"],
+                             engine_mod._poster_digest([str(library / "SSIS-001")]))
+            self.assertTrue(os.path.samefile(video, folder / video.name))
+            self.assertTrue(os.path.samefile(source, library / "poster.jpg"))
+            saved = copy.deepcopy(row)
+            for step in range(2):
+                self.now += 60
+                with patch.object(artwork, "place_metatube_cover") as place:
+                    again = engine.refresh_covers(limit=1, _automatic=True)
+                    place.assert_not_called()
+                    self.assertEqual(again["attempted"], 0, again)
+                    self.assertEqual(engine.store.snapshot()["items"][key], saved)
+                    with patch.object(artwork, "place_metatube_cover",
+                                      side_effect=AssertionError("不应重复整理已入库作品")) as scan:
+                        again = engine.run_once()
+                    self.assertEqual((again["failed"], again["cover_attempted"]), (0, 0))
+                    scan.assert_not_called()
+                    self.assertEqual(engine.store.snapshot()["items"][key], saved)
+                self.assertTrue(os.path.samefile(source, library / "poster.jpg"))
+                self.assertTrue(os.path.samefile(video, folder / video.name))
+
+        folder_video = folder / video.name
+        with folder_video.open("r+b") as handle:
+            handle.write(b"new-video")
+        changed = self._changed_first_download()
+        self.assertEqual((changed["done"], changed["cover_attempted"]), (1, 0))
+        self.assertEqual(engine.store.snapshot()["items"][key]["manifest"],
+                         saved["manifest"])
+
+    def test_v2_done_record_with_cover_and_nfo_migrates_without_rescan(self):
+        self.now = 20000.0
+        folder = self.download("SSIS-002", "SSIS-002.mp4", "poster.jpg", "movie.nfo")
+        source = folder / "poster.jpg"
+        source.write_bytes(b"\xff\xd8\xff\xe0download-cover")
+        engine = self.engine(self.LookupArtworkClient([FOUND], self.PRIMARY, self.BACKDROP))
+        with patch.object(artwork, "actor_thumbs", return_value={}), \
+             patch.object(artwork, "write_metadata_files"):
+            first = engine.run_once()
+        self.assertEqual((first["done"], first["failed"]), (1, 0), first)
+        key = "anime:SSIS-002"
+        row = engine.store.snapshot()["items"][key]
+        library = Path(row["lib_dir"])
+        library_poster = library / "poster.jpg"
+        self.assertTrue(os.path.samefile(source, library_poster))
+
+        # 模拟 v0.3.65 的 revision 2 记录，以及随后一次合法封面维护把源封面
+        # 换成新 inode（封面仍与媒体库同硬链接）。源 NFO 从未进入 files 映射。
+        def downgrade(state):
+            old = state["items"][key]
+            old["manifest"] = "v2-full-digest-with-cover"
+            old["manifest_revision"] = 2
+            return True
+        self.assertTrue(engine.store.mutate(downgrade))
+        library_poster.write_bytes(self.BACKDROP)
+        binding = compile_bindings(self.config["bindings"]).bindings[0]
+        engine_mod._sync_cover_hardlinks(
+            binding, str(library), [(str(source), str(library_poster), "poster.jpg")])
+        self.assertTrue(os.path.samefile(source, library_poster))
+        entry = next(e for e in discover_downloads(binding)[0] if e.key == key)
+        manifest = engine_mod.manifest_of(entry)
+
+        client = FakeClient([])
+        rescan = self.engine(client)
+        run = rescan.run_once(force=True)
+        migrated = rescan.store.snapshot()["items"][key]
+        self.assertEqual(client.calls, [])
+        self.assertEqual((run["processed"], run["done"]), (0, 0), run)
+        self.assertEqual(migrated["status"], "done")
+        self.assertEqual(migrated["manifest_revision"], engine_mod.MANIFEST_REVISION)
+        self.assertEqual(migrated["manifest"], manifest)
+        self.assertTrue(os.path.samefile(source, library_poster))
+
+    def test_same_source_delivery_without_poster_keeps_other_maintenance_state(self):
+        self.now = 20000.0
+        self.download("SSIS-001", "SSIS-001.mp4")
+        # 已有作品的封面修复不在初次入库当轮触发。
+        engine = self.engine(FakeClient([FOUND]))
+        initial_records = engine._record
+        self.config["translation_mode"] = "disabled"
+        with patch.object(engine, "_record", wraps=initial_records):
+            def with_translation_enabled(*args, **kwargs):
+                self.config.update({
+                    "translation_mode": "both", "translation_engine": "googlefree",
+                })
+                return initial_records(*args, **kwargs)
+            engine._record = with_translation_enabled
+            with patch.object(artwork, "place_metatube_cover", return_value=None), \
+                 patch.object(artwork, "extract_frame_poster", return_value=None), \
+                 patch.object(artwork, "actor_thumbs", return_value={}):
+                initial = engine.run_once()
+        self.assertEqual((initial["done"], initial["failed"]), (1, 0), initial)
+        key = next(iter(engine.store.snapshot()["items"]))
+        def seed_summary_cache_cooldown(state):
+            row = state["items"][key]
+            row["summary_enriched_at"] = 19999
+            row["summary_enrich_status"] = "no_source"
+            return True
+        self.assertTrue(engine.store.mutate(seed_summary_cache_cooldown))
+        self.config["enable_badges"] = True
+        client = self.LookupArtworkClient([FOUND], self.PRIMARY, self.BACKDROP)
+        engine = self.engine(client)
+        with patch.object(artwork, "place_metatube_cover") as place:
+            first = engine.run_once()
+            again = engine.run_once()
+        final = engine.store.snapshot()["items"][key]
+        self.assertEqual((first["done"], first["failed"], first["summary_attempted"]), (0, 0, 0))
+        self.assertEqual((again["done"], again["failed"], again["summary_attempted"]), (0, 0, 0))
+        self.assertEqual(final["summary_enriched_at"], 19999)
+        self.assertEqual(final["cover_refresh_failed_at"], 20000)
+        self.assertEqual((final["cover_refresh_error"], final["summary_enrich_status"]),
+                         ("当前 MetaTube 客户端不支持官方封面", "no_source"))
+        # 初次入库当轮已把“不支持官方封面”写入失败冷却；同一时刻的后续扫描
+        # 不应再次请求，也不应把冷却时间或摘要维护状态重置。
+        place.assert_not_called()
+        self.assertEqual(client.calls, [])
+
+    def _changed_first_download(self):
+        engine = self.engine(self.LookupArtworkClient([FOUND], self.PRIMARY, self.BACKDROP))
+        with patch.object(artwork, "actor_thumbs", return_value={}), \
+             patch.object(artwork, "write_metadata_files"):
+            run = engine.run_once()
+        self.assertEqual((run["done"], run["failed"]), (1, 0), run)
+        return run
+
+    def test_failed_retry_preserves_existing_cover_maintenance_checkpoint(self):
+        folder = self.download("SSIS-001", "SSIS-001.mp4")
+        engine = self.engine(self.LookupArtworkClient([FOUND], self.PRIMARY, self.BACKDROP))
+        run = engine.run_once()
+        self.assertEqual((run["done"], run["failed"]), (1, 0), run)
+        key = next(iter(engine.store.snapshot()["items"]))
+        saved = copy.deepcopy(engine.store.snapshot()["items"][key])
+        (folder / "SSIS-001.mp4").write_bytes(b"new-video")
+        entry = discover_downloads(compile_bindings(self.config["bindings"]).bindings[0])[0][0]
+        manifest = engine_mod.manifest_of(entry)
+        self.assertNotEqual(manifest, saved["manifest"])
+        self.assertEqual(saved["cover_pipeline_rev"], engine_mod.COVER_PIPELINE_REVISION)
+        self.assertEqual(saved["cover_managed_by"], "raccoonadult")
+        self.assertTrue(saved["cover_fingerprint"].startswith("sha256:"))
+        engine._fail(entry, "测试重试", "timeout", 1,
+                     code="SSIS-001", manifest=manifest)
+        failed = engine.store.snapshot()["items"][key]
+        for field in ("cover_managed_by", "cover_pipeline_rev", "cover_fingerprint"):
+            self.assertEqual(failed[field], saved[field], field)
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["retry_manifest"], manifest)
 
     def test_automatic_refresh_repairs_recorded_poster_hardlink(self):
         self.now = 20000.0

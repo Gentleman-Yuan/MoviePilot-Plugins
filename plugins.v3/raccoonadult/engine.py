@@ -55,6 +55,27 @@ from .theporndb import (TpdbAuthError, TpdbClient, TpdbError,
                         TpdbNetworkError, TpdbOutcomeKind, TpdbProtocolError,
                         TpdbRateLimitError)
 
+try:  # MoviePilot 运行时提供；纯单元测试环境没有 app 包
+    from app.sdk.events import eventmanager
+    from app.schemas.types import EventType
+except Exception:  # pragma: no cover - 测试环境降级
+    eventmanager = None
+    EventType = None
+
+
+def _notify_download_file_deleted(src: str) -> None:
+    """下载源删除后通知 MoviePilot（下载器助手据此删种）。
+
+    只在运行时有事件总线时发送；发送失败只记日志，绝不影响删除流程。
+    """
+    if eventmanager is None or EventType is None:
+        return
+    try:
+        eventmanager.send_event(EventType.DownloadFileDeleted, {"src": src})
+    except Exception as exc:  # pragma: no cover - 事件总线异常不影响删除
+        logging.getLogger(__name__).warning(
+            "[浣熊] 发送 DownloadFileDeleted 事件失败：%s", type(exc).__name__)
+
 # 事件监听调度：检查的是监听器内存信号，间隔可以很短；每批处理条数只决定
 # 单次运行的窗口大小，余下队列会由定时调度自动续跑。
 MIN_SCAN_INTERVAL = 1
@@ -67,9 +88,10 @@ MAX_RUN_LIMIT = 200
 # 封面管线版本：旧版本曾把抽帧误记为 primary，且 raw 失败也会覆盖已有图。
 # 缺少该版本戳的 MetaTube 历史记录由巡检分批换成官方成品图。
 COVER_PIPELINE_REVISION = 3
-# 下载清单语义版本。早期完成记录可能因清单算法升级而失配；只要源文件
-# 与已交付的媒体库文件仍是同一硬链接，就只迁移清单，不重复刮削。
-MANIFEST_REVISION = 2
+# 下载清单语义版本。v3 只记录实际交付的内容，不再把插件会维护的封面
+# 和不会交付的源 NFO 算作作品身份；否则刷新封面就会让下一轮扫描误以为
+# 原片变了。旧完成记录在已交付内容仍与媒体库同硬链接时只迁移清单。
+MANIFEST_REVISION = 3
 COVER_REPAIR_RETRY_SECONDS = 6 * 3600
 # 每次扫描最多修复的作品数。只统计真正请求官方接口的条目；已完成、
 # 冷却中或已换自定义封面的记录直接跳过，不占名额。每张交付后立即落盘，
@@ -500,9 +522,25 @@ def discover_downloads(binding: Binding) -> Tuple[List[DownloadEntry], List[str]
     return entries, problems
 
 
+_COVER_LINK_NAMES = frozenset({"poster.jpg", "folder.jpg", "backdrop.jpg"})
+_COVER_LINK_SUFFIXES = ("-poster.jpg", "-fanart.jpg")
+
+
+def _is_cover_sidecar(path: str) -> bool:
+    leaf = os.path.basename(path).lower()
+    return leaf in _COVER_LINK_NAMES or leaf.endswith(_COVER_LINK_SUFFIXES)
+
+
+def _is_manifest_ignored_sidecar(path: str) -> bool:
+    """插件维护的封面和不会交付的源 NFO 不代表下载内容有没有变化。"""
+    return _is_cover_sidecar(path) or os.path.splitext(path)[1].lower() == ".nfo"
+
+
 def manifest_of(entry: DownloadEntry) -> str:
     rows = []
     for path in entry.files:
+        if _is_manifest_ignored_sidecar(path):
+            continue
         st = os.lstat(path)
         if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
             raise EngineError("下载源包含非普通文件，已停止处理该条目")
@@ -518,6 +556,8 @@ def delivered_links_intact(entry: DownloadEntry, row: Dict[str, Any]) -> bool:
 
     只用于升级历史清单格式：若用户重新下载并替换了源文件，旧媒体库仍指向
     旧 inode，此时返回 False，让引擎按正常流程重新匹配并更新媒体库。
+    插件自己会改写的封面和从未交付的源 NFO 不参与判断，否则一次正常的
+    封面刷新或一份旧 NFO 就会让整条完成记录被当作新下载重复刮削。
     """
     if row.get("status") != "done":
         return False
@@ -528,6 +568,8 @@ def delivered_links_intact(entry: DownloadEntry, row: Dict[str, Any]) -> bool:
     source_base = entry.path if entry.is_dir else os.path.dirname(entry.path)
     checked = 0
     for source in entry.files:
+        if _is_manifest_ignored_sidecar(source):
+            continue
         rel = os.path.relpath(source, source_base)
         dest_rel = files.get(rel)
         if dest_rel is None:
@@ -551,7 +593,7 @@ def delivered_links_intact(entry: DownloadEntry, row: Dict[str, Any]) -> bool:
                 dst_st.st_dev, dst_st.st_ino, dst_st.st_size):
             return False
         checked += 1
-    return checked == len(entry.files) and checked > 0
+    return checked > 0
 
 
 def _safe_relative_file(value: Any) -> Optional[str]:
@@ -598,10 +640,6 @@ def _row_source_paths(binding: Binding, row: Dict[str, Any],
     return resolved, ""
 
 
-_COVER_LINK_NAMES = frozenset({"poster.jpg", "folder.jpg", "backdrop.jpg"})
-_COVER_LINK_SUFFIXES = ("-poster.jpg", "-fanart.jpg")
-
-
 def _sync_cover_hardlinks(binding: Binding, lib_dir: str,
                           pairs: Iterable[Tuple[str, str, str]]) -> int:
     """Keep delivered folder artwork linked to its recorded source file.
@@ -619,8 +657,7 @@ def _sync_cover_hardlinks(binding: Binding, lib_dir: str,
         normal = _safe_relative_file(relative)
         if normal is None:
             continue
-        leaf = os.path.basename(normal).lower()
-        if leaf not in _COVER_LINK_NAMES and not leaf.endswith(_COVER_LINK_SUFFIXES):
+        if not _is_cover_sidecar(normal):
             continue
         validate_path(source, binding.download_root, include_root=False)
         validate_path(target, binding.library_root, include_root=False)
@@ -3954,12 +3991,15 @@ class ScrapeEngine:
                 or name != os.path.basename(name) or "\x00" in name):
             return "failed", "下载源名称无效，拒绝删除"
         try:
-            existed = remove_path(os.path.join(binding.download_root, name),
-                                  binding.download_root)
+            source = os.path.join(binding.download_root, name)
+            existed = remove_path(source, binding.download_root)
         except SafetyError as exc:
             return "failed", str(exc)
         except OSError as exc:
             return "failed", f"无法删除源文件（{type(exc).__name__}）"
+        if existed:
+            # 源文件确实被删掉了：通知 MoviePilot，下载器助手据此删种。
+            _notify_download_file_deleted(source)
         return ("deleted" if existed else "already_missing"), ""
 
     @staticmethod
@@ -4388,9 +4428,14 @@ class ScrapeEngine:
                 row["files"] = copy.deepcopy(old["files"])
             # A retry must not erase maintenance state belonging to the same
             # completed delivery.  These fields are not derivable from the
-            # download manifest, so preserve them until a successful scrape
-            # or cover refresh explicitly replaces them.
+            # download manifest, so preserve them until a successful scrape,
+            # cover refresh or explicit artwork reset replaces them.  The
+            # cover revision/fingerprint are the maintenance checkpoint: losing
+            # them makes the next scan refresh the newly delivered poster,
+            # rewriting its source alias and producing a fresh manifest.
             for field in ("library_layout", "cover_refreshed_at", "cover_source",
+                          "cover_managed_by", "cover_pipeline_rev",
+                          "cover_fingerprint",
                           "summary_enriched_at", "summary_enrich_status",
                           "summary_enrich_error"):
                 if field in old and field not in row:
@@ -4794,6 +4839,8 @@ class ScrapeEngine:
             return {}
         profiles = {}
         for actor in meta.get("actors") or []:
+            if self._stop.is_set():
+                break
             if not isinstance(actor, str) or not actor.strip():
                 continue
             try:
@@ -4958,13 +5005,21 @@ class ScrapeEngine:
                 continue
             old = items.get(entry.key) or {}
             old_status = old.get("status")
+            try:
+                stored_revision = int(old.get("manifest_revision") or 0)
+            except (TypeError, ValueError):
+                stored_revision = 0
             if old.get("manifest") == manifest and old_status in (
                     "done", "unsupported", "skipped"):
+                if old_status == "done" and stored_revision < MANIFEST_REVISION:
+                    migrated_manifests[entry.key] = (manifest, manifest)
                 continue
-            # 0.3.38 及更早的完成记录没有清单版本。清单失配但源文件与已交付
-            # 媒体库仍是同一硬链接时，说明作品没有变化，只是历史清单需要迁移；
-            # 绝不能让这些旧片挤占新增文件的名额或触发整库重复刮削。
-            if old_status == "done" and not old.get("manifest_revision") \
+            # 旧版本的完成清单还把插件维护的封面、源 NFO 算进身份，或没有
+            # 清单版本。内容清单失配，但实际交付内容与媒体库仍是同一硬链接
+            # 时，说明作品没有变化，只是历史清单需要迁移；绝不能让这些旧片
+            # 挤占新增文件的名额或触发整库重复刮削。视频被替换（不同 inode）
+            # 时检查失败，仍会进入正常变更流程，不会借迁移吞掉新下载。
+            if old_status == "done" and stored_revision < MANIFEST_REVISION \
                     and delivered_links_intact(entry, old):
                 migrated_manifests[entry.key] = (str(old.get("manifest") or ""), manifest)
                 continue
