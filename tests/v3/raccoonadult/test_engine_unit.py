@@ -1308,7 +1308,29 @@ class EngineCase(unittest.TestCase):
         self.assertIn("媒体库里的文件本来就不存在", result["message"])
         self.assertEqual(engine.status()["items"], [])
 
-    def test_notify_download_file_deleted_sends_deleted_source(self):
+    def test_download_hashes_for_source_matches_exact_content_path(self):
+        src = "/downloads/SSIS-001"
+        tasks = [
+            types.SimpleNamespace(hash="HASH-A", content_path=src),
+            types.SimpleNamespace(hash="hash-a", path=src),
+            types.SimpleNamespace(hash="HASH-B", content_path=src + "-extra"),
+            types.SimpleNamespace(hash="HASH-C", content_path="downloads/SSIS-001"),
+            types.SimpleNamespace(hash="", content_path=src),
+            types.SimpleNamespace(hash="HASH-D", path="/downloads/other"),
+        ]
+        self.assertEqual(
+            engine_mod._download_hashes_for_source(src, tasks=tasks),
+            ["HASH-A"],
+        )
+
+    def test_download_hashes_for_source_returns_empty_when_query_fails(self):
+        with patch.dict(sys.modules, {"app.chain.download": None}):
+            self.assertEqual(
+                engine_mod._download_hashes_for_source("/downloads/SSIS-001"),
+                [],
+            )
+
+    def test_notify_download_file_deleted_falls_back_to_deleted_source(self):
         sent = []
 
         class FakeEventManager:
@@ -1319,10 +1341,31 @@ class EngineCase(unittest.TestCase):
             "DownloadFileDeleted": "downloadfile.deleted",
         })
         with patch.object(engine_mod, "eventmanager", FakeEventManager()), \
-                patch.object(engine_mod, "EventType", fake_event_type):
+                patch.object(engine_mod, "EventType", fake_event_type), \
+                patch.object(engine_mod, "_download_hashes_for_source", return_value=[]):
             engine_mod._notify_download_file_deleted("/downloads/SSIS-001")
         self.assertEqual(sent, [
             ("downloadfile.deleted", {"src": "/downloads/SSIS-001"}),
+        ])
+
+    def test_notify_download_file_deleted_sends_matching_hashes(self):
+        sent = []
+
+        class FakeEventManager:
+            def send_event(self, event_type, payload):
+                sent.append((event_type, payload))
+
+        fake_event_type = type("FakeEventType", (), {
+            "DownloadFileDeleted": "downloadfile.deleted",
+        })
+        with patch.object(engine_mod, "eventmanager", FakeEventManager()), \
+                patch.object(engine_mod, "EventType", fake_event_type), \
+                patch.object(engine_mod, "_download_hashes_for_source",
+                             return_value=["HASH-A", "HASH-B"]):
+            engine_mod._notify_download_file_deleted("/downloads/SSIS-001")
+        self.assertEqual(sent, [
+            ("downloadfile.deleted", {"hash": "HASH-A", "src": "/downloads/SSIS-001"}),
+            ("downloadfile.deleted", {"hash": "HASH-B", "src": "/downloads/SSIS-001"}),
         ])
 
     def test_notify_download_file_deleted_is_noop_without_event_runtime(self):

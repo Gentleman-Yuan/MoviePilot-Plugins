@@ -63,18 +63,65 @@ except Exception:  # pragma: no cover - 测试环境降级
     EventType = None
 
 
+def _download_hashes_for_source(
+        src: str, tasks: Optional[Iterable[Any]] = None) -> List[str]:
+    """查询 MoviePilot 下载器中内容路径恰好等于 ``src`` 的任务 hash。
+
+    MoviePilot v3.3.10 的 ``DownloadFileDeleted`` 事件只识别 ``hash``，旧版
+    插件发送的 ``src`` 会被核心直接忽略。这里按已归一化的 ``content_path``
+    精确匹配，避免把同目录下其他任务的种子误删；查询失败返回空列表，由调用
+    方保留仅含 ``src`` 的兼容通知。
+    """
+    if tasks is None:
+        try:
+            from app.chain.download import DownloadChain
+            tasks = DownloadChain().list_torrents(include_all_tags=True) or []
+        except Exception as exc:  # 插件单测或下载器暂不可用时不影响删除流程
+            logging.getLogger(__name__).warning(
+                "[浣熊] 查询下载任务失败，无法匹配种子 hash：%s", type(exc).__name__)
+            return []
+
+    target = os.path.normcase(os.path.abspath(src))
+    hashes: List[str] = []
+    seen = set()
+    for task in tasks:
+        raw = getattr(task, "content_path", None) or getattr(task, "path", None)
+        if not isinstance(raw, (str, os.PathLike)):
+            continue
+        path = os.fspath(raw)
+        if not isinstance(path, str) or not path or not os.path.isabs(path):
+            continue
+        if os.path.normcase(os.path.abspath(path)) != target:
+            continue
+        hash_str = getattr(task, "hash", None)
+        if not isinstance(hash_str, str) or not hash_str.strip():
+            continue
+        hash_str = hash_str.strip()
+        if hash_str.lower() in seen:
+            continue
+        seen.add(hash_str.lower())
+        hashes.append(hash_str)
+    return hashes
+
+
 def _notify_download_file_deleted(src: str) -> None:
     """下载源删除后通知 MoviePilot（下载器助手据此删种）。
 
-    只在运行时有事件总线时发送；发送失败只记日志，绝不影响删除流程。
+    MoviePilot v3 的核心事件处理只识别 ``hash``；先按源路径找到对应下载
+    任务，再为每个 hash 发送事件。找不到 hash 时仍发送 ``src`` 以兼容旧版，
+    且任何查询/事件总线异常都不影响删除流程。
     """
     if eventmanager is None or EventType is None:
         return
-    try:
-        eventmanager.send_event(EventType.DownloadFileDeleted, {"src": src})
-    except Exception as exc:  # pragma: no cover - 事件总线异常不影响删除
-        logging.getLogger(__name__).warning(
-            "[浣熊] 发送 DownloadFileDeleted 事件失败：%s", type(exc).__name__)
+    hashes = _download_hashes_for_source(src)
+    payloads = ([{"hash": hash_str, "src": src} for hash_str in hashes]
+                if hashes else [{"src": src}])
+    for payload in payloads:
+        try:
+            eventmanager.send_event(EventType.DownloadFileDeleted, payload)
+        except Exception as exc:  # pragma: no cover - 事件总线异常不影响删除
+            logging.getLogger(__name__).warning(
+                "[浣熊] 发送 DownloadFileDeleted 事件失败：%s", type(exc).__name__)
 
 # 事件监听调度：检查的是监听器内存信号，间隔可以很短；每批处理条数只决定
 # 单次运行的窗口大小，余下队列会由定时调度自动续跑。
