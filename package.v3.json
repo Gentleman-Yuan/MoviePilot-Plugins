@@ -3,6 +3,7 @@
     "author": "Gentleman-Yuan",
     "description": "浣熊成人刮削增强版：支持 JavDB、MetaTube、ThePornDB 的成人影片刮削插件；JavDB/ThePornDB 凭据与 MetaTube 原版配置均为中文弹窗；多目录硬链接入库，支持飞牛、Emby",
     "history": {
+      "v0.3.70": "新增“下载器联动”开关：删除下载源后是否通知 DownloaderHelper 删种，默认关闭；只有实际删除源文件且显式开启时才发送 DownloadFileDeleted 事件，只删记录或只删媒体库时不触发。",
       "v0.3.69": "修复删除源文件后下载器未清理种子：MoviePilot v3 的 DownloadFileDeleted 事件只识别 hash，删除前按下载任务的 content_path 精确匹配 hash 并逐个发送；查询不到时保留旧版 src 兼容通知，查询或事件总线异常不影响删除。",
       "v0.3.68": "删除下载源后通知下载器清理对应种子：仅在源文件确实被删除时发送 MoviePilot 的 DownloadFileDeleted 事件；事件总线不可用或未运行时不阻断删除，并补充事件通知回归测试。",
       "v0.3.67": "修复同一部影片原文件未变仍反复整理：下载内容身份校验不再把插件自动维护的海报、背景图和 NFO 计入；旧版已完成记录在内容硬链接完整时自动迁移，视频或字幕发生实际变化时仍会重新处理。",
@@ -98,6 +99,6 @@
     "release": true,
     "name": "浣熊成人刮削增强版",
     "system_version": ">=3.2.9,<4",
-    "version": "0.3.69"
+    "version": "0.3.70"
   }
 }

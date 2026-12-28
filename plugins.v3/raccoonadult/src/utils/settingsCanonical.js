@@ -284,6 +284,7 @@ export function canonicalizeSettings(input) {
     MIN_RUN_LIMIT, MAX_RUN_LIMIT)
   return {
     enabled: Boolean(cfg.enabled),
+    delete_torrent_enabled: backendFlag(cfg.delete_torrent_enabled, false),
     metatube_enabled: backendFlag(cfg.metatube_enabled, true),
     // init_plugin keeps an invalid URL visible for correction; a valid URL is
     // read back in normalize_base_url() form (lower-case host, explicit port

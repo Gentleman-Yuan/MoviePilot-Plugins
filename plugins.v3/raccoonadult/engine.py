@@ -476,6 +476,7 @@ def normalize_config(config: Any, directories: Iterable[Dict[str, Any]] = ()) ->
                       else tpdb_ready)
     result = {
         "enabled": flag("enabled"),
+        "delete_torrent_enabled": flag("delete_torrent_enabled"),
         # MetaTube used to be the only source.  Preserve it for older
         # saved configurations that have no explicit source switch, while
         # still honouring an explicit false from the new settings dialog.
@@ -4045,8 +4046,9 @@ class ScrapeEngine:
         except OSError as exc:
             return "failed", f"无法删除源文件（{type(exc).__name__}）"
         if existed:
-            # 源文件确实被删掉了：通知 MoviePilot，下载器助手据此删种。
-            _notify_download_file_deleted(source)
+            # 源文件确实被删掉了；仅在用户显式开启联动删种时通知下载器助手。
+            if self.config.get("delete_torrent_enabled", False):
+                _notify_download_file_deleted(source)
         return ("deleted" if existed else "already_missing"), ""
 
     @staticmethod

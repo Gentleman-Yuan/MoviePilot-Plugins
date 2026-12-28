@@ -1,7 +1,11 @@
-# 浣熊成人刮削增强版 RaccoonAdult 0.3.69 · MoviePilot V3 插件
+# 浣熊成人刮削增强版 RaccoonAdult 0.3.70 · MoviePilot V3 插件
 
 作者：Gentleman-Yuan · 基于 amufeng 与 Muse 的 RaccoonAdult 继续增强维护。
 
+> **0.3.70**
+> - **新增“下载器联动”开关**：设置页新增“删除下载源后联动删种”，默认关闭；开启后只在实际删除下载源文件时通知 DownloaderHelper 移除对应种子。
+> - **边界保持**：只删记录或只删媒体库不触发删种；关闭时源文件与记录仍正常删除，下载器保持不动。
+>
 > **0.3.69**
 > - **修复删除源文件后下载器未清理种子**：MoviePilot v3 的 `DownloadFileDeleted` 事件只识别 `hash`，删除前按下载任务的 `content_path` 精确匹配 `hash` 并逐个发送。
 > - **保留兼容与安全边界**：查询不到 hash 时继续发送旧版 `src` 兼容通知；查询或事件总线异常只记日志，不影响删除流程。

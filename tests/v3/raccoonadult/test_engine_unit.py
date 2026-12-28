@@ -151,6 +151,8 @@ class EngineCase(unittest.TestCase):
         defaults = normalize_config({}, [])
         self.assertEqual(defaults["scan_interval"], 2)
         self.assertEqual(defaults["run_limit"], 20)
+        self.assertFalse(defaults["delete_torrent_enabled"])
+        self.assertTrue(normalize_config({"delete_torrent_enabled": "true"}, [])["delete_torrent_enabled"])
 
     def test_legacy_directory_is_migrated_and_compiles(self):
         dirs = [{"name": "旧目录", "download_path": str(self.root / "downloads"),
@@ -1266,6 +1268,7 @@ class EngineCase(unittest.TestCase):
 
     def test_delete_source_only_keeps_library_files_and_folder_in_place(self):
         engine, folder, key, lib = self.complete()
+        engine.config["delete_torrent_enabled"] = True
         library_link = lib / "SSIS-001.mp4"
         video_before = library_link.read_bytes()
         (lib / "fanart.jpg").write_bytes(b"art")
@@ -1282,6 +1285,18 @@ class EngineCase(unittest.TestCase):
         self.assertEqual(library_link.read_bytes(), video_before)
         self.assertEqual((lib / "fanart.jpg").read_bytes(), b"art")
         self.assertNotIn("quarantine", engine.store.snapshot())
+        self.assertEqual(engine.status()["items"], [])
+
+    def test_delete_source_does_not_delete_torrent_by_default(self):
+        engine, folder, key, lib = self.complete()
+        self.assertFalse(engine.config["delete_torrent_enabled"])
+        sent = []
+        with patch.object(engine_mod, "_notify_download_file_deleted", side_effect=sent.append):
+            result = engine.delete(key, delete_source=True, delete_destination=False)
+        self.assertEqual(sent, [])
+        self.assertTrue(result["success"], result)
+        self.assertFalse(folder.exists())
+        self.assertTrue(lib.is_dir())
         self.assertEqual(engine.status()["items"], [])
 
     def test_batch_delete_source_only_keeps_library_in_place(self):

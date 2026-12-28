@@ -45,6 +45,7 @@ test('provider filter: backend casefold de-duplication, order and canonical join
 test('readback comparison accepts server defaults, trim, clamp, profile and binding-name derivation', () => {
   const draft = {
     enabled: true,
+    delete_torrent_enabled: true,
     metatube_enabled: true,
     metatube_url: 'http://Meta.Example:18080/v1/',
     metatube_token: '  meta-token  ',
@@ -82,6 +83,7 @@ test('readback comparison accepts server defaults, trim, clamp, profile and bind
   }
   const wanted = canonicalizeSettings(draft)
   assert.equal(wanted.metatube_url, 'http://meta.example:18080')
+  assert.equal(wanted.delete_torrent_enabled, true)
   assert.equal(wanted.metatube_token, 'meta-token')
   assert.equal(wanted.javdb_password, ' secret ')
   assert.equal(wanted.javdb_enabled, true)
@@ -126,6 +128,9 @@ test('readback comparison accepts server defaults, trim, clamp, profile and bind
 test('features omitted from an older stored config fall back to backend defaults', () => {
   const legacy = { enabled: false, bindings: [], scan_interval: '7', run_limit: '3' }
   const wanted = canonicalizeSettings(legacy)
+  assert.equal(wanted.delete_torrent_enabled, false)
+  assert.equal(canonicalizeSettings({ delete_torrent_enabled: 'on' }).delete_torrent_enabled, true)
+  assert.equal(canonicalizeSettings({ delete_torrent_enabled: 'off' }).delete_torrent_enabled, false)
   assert.equal(wanted.enable_collections, false)
   assert.equal(wanted.enable_directors, true)
   assert.equal(wanted.enable_ratings, true)

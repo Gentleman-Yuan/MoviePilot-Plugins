@@ -34,6 +34,7 @@ const base = computed(() => `plugin/${props.pluginId || 'RaccoonAdult'}`)
 const version = ref('0.3.0')
 const form = reactive({
   enabled: false,
+  delete_torrent_enabled: false,
   metatube_enabled: true,
   url: '',
   token: '',
@@ -107,6 +108,7 @@ function rowsFrom(source) {
 function apply(value) {
   const c = value || {}
   form.enabled = Boolean(c.enabled)
+  form.delete_torrent_enabled = Boolean(c.delete_torrent_enabled)
   form.metatube_enabled = c.metatube_enabled === undefined ? true : Boolean(c.metatube_enabled)
   form.url = c.metatube_url || ''
   form.token = c.metatube_token || ''
@@ -138,6 +140,7 @@ function apply(value) {
 function collectModel() {
   const model = {
     enabled: Boolean(form.enabled),
+    delete_torrent_enabled: Boolean(form.delete_torrent_enabled),
     metatube_enabled: Boolean(form.metatube_enabled),
     metatube_url: (form.url || '').trim(),
     metatube_token: (form.token || '').trim(),
@@ -891,6 +894,25 @@ onMounted(() => {
         />
       </div>
 
+      <div class="ra-section-title">
+        <v-icon color="primary" size="20" icon="mdi-link-variant" />
+        <span>下载器联动</span>
+      </div>
+      <div class="ra-linkage-setting">
+        <v-switch
+          v-model="form.delete_torrent_enabled"
+          color="primary"
+          inset
+          hide-details
+          label="删除下载源后联动删种"
+          aria-label="删除下载源后联动删种"
+          @update:model-value="onEdit"
+        />
+        <div class="ra-hint ra-hint-tight text-caption text-medium-emphasis">
+          默认关闭。开启后，只有下载源文件确实被删除，才会通知 MoviePilot 的下载器助手移除对应种子；需要已安装并启用 DownloaderHelper。只删除记录或只删除媒体库文件不会触发删种。
+        </div>
+      </div>
+
       <div class="ra-foot">
         <span class="ra-summary text-body-2 text-medium-emphasis">{{ loading ? '正在读取配置…' : summary }}</span>
         <v-spacer />
@@ -1429,6 +1451,8 @@ onMounted(() => {
 .ra-actions-row { display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 24px; }
 .ra-two-col { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; margin-bottom: 24px; }
 .ra-two-col-tight { margin-bottom: 0; }
+.ra-linkage-setting { padding: 12px 14px; border: 1px solid rgba(128, 128, 128, .28); border-radius: 12px; margin-bottom: 24px; }
+.ra-linkage-setting :deep(.v-switch) { margin: 0; }
 .ra-three-col { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-bottom: 0; }
 .ra-feature-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; margin-bottom: 16px; }
 .ra-feature-grid.ra-feature-single { grid-template-columns: minmax(0, 1fr); }
