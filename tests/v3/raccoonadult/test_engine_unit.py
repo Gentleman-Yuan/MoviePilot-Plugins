@@ -3925,7 +3925,7 @@ class ChoiceFlowTest(unittest.TestCase):
         self.assertEqual(os.stat(folder / "movie.mp4").st_ino,
                          os.stat(lib / "SSIS-001 - 版本3.mp4").st_ino)
 
-    def test_same_code_multiple_sources_are_delivered_as_versions(self):
+    def test_same_code_multiple_sources_require_an_explicit_choice(self):
         first = self.download("SSIS-001", "movie.mp4")
         second = self.download("SSIS-001 副本", "movie.mp4")
         (first / "movie.mp4").write_bytes(b"first-source")
@@ -3935,16 +3935,60 @@ class ChoiceFlowTest(unittest.TestCase):
         patches = self._artwork()
         with patches[0], patches[1], patches[2], patches[3]:
             run = engine.run_once()
-        self.assertEqual((run["waiting"], run["done"], run["failed"]), (0, 2, 0))
-        # Same code in one scan shares the metadata lookup; both sources still
-        # get their own delivery plan.
-        self.assertEqual(len(client.calls), 1)
+        self.assertEqual((run["waiting"], run["done"], run["failed"]), (2, 0, 0))
+        # Preflight detects the conflict before any metadata lookup or write.
+        self.assertEqual(len(client.calls), 0)
+        rows = engine.status()["items"]
+        self.assertEqual({r["status"] for r in rows}, {"choice_required"})
+        self.assertFalse((self.root / "library" / "SSIS-001" / "SSIS-001 - 版本1.mp4").exists())
+
+    def test_same_download_folder_multiple_videos_are_appended_as_versions(self):
+        folder = self.download("SSIS-001", "movie.mp4")
+        (folder / "SSIS-001-CD2.mp4").write_bytes(b"second-video")
+        client = FakeClient([FOUND])
+        engine = self.engine(client)
+        patches = self._artwork()
+        with patches[0], patches[1], patches[2], patches[3]:
+            run = engine.run_once()
+        self.assertEqual((run["waiting"], run["done"], run["failed"]), (0, 1, 0))
         rows = engine.status()["items"]
         self.assertEqual({r["status"] for r in rows}, {"done"})
         lib = self.root / "library" / "SSIS-001"
-        self.assertEqual({(lib / "SSIS-001 - 版本1.mp4").read_bytes(),
-                          (lib / "SSIS-001 - 版本2.mp4").read_bytes()},
-                         {b"first-source", b"second-source-is-longer"})
+        self.assertEqual({
+            (lib / "SSIS-001 - 版本1.mp4").read_bytes(),
+            (lib / "SSIS-001 - 版本2.mp4").read_bytes(),
+        }, {b"video-movie.mp4", b"second-video"})
+
+    def test_same_code_from_second_download_source_waits_for_choice(self):
+        engine, folder, key, lib = self.complete()
+        second = self.download("SSIS-001 副本", "movie.mp4")
+        (second / "movie.mp4").write_bytes(b"second-source")
+        patches = self._artwork()
+        with patches[0], patches[1], patches[2], patches[3]:
+            run = engine.run_once()
+        self.assertEqual((run["waiting"], run["done"], run["failed"]), (1, 0, 0))
+        row = next(r for r in engine.status()["items"] if r["key"] != key)
+        self.assertEqual(row["status"], "choice_required")
+        self.assertEqual(row["choice"]["code"], "SSIS-001")
+
+    def test_scan_removes_unreferenced_hardlinked_version_copy(self):
+        engine, folder, key, lib = self.complete()
+        self._replace_source(folder, b"new-version-bytes")
+        patches = self._artwork()
+        with patches[0], patches[1], patches[2], patches[3]:
+            self.assertEqual(engine.run_once()["done"], 1)
+        live = lib / "SSIS-001 - 版本2.mp4"
+        ghost = lib / "SSIS-001 - 版本3.mp4"
+        os.link(live, ghost)
+        ghost.with_suffix(".nfo").write_bytes(b"ghost-sidecar")
+        patches = self._artwork()
+        with patches[0], patches[1], patches[2], patches[3]:
+            run = engine.run_once()
+        self.assertEqual((run["waiting"], run["done"], run["failed"]), (0, 0, 0))
+        self.assertFalse(ghost.exists())
+        self.assertFalse(ghost.with_suffix(".nfo").exists())
+        self.assertTrue(live.exists())
+        self.assertTrue((lib / "SSIS-001 - 版本1.mp4").exists())
 
     def test_feiniu_legacy_single_is_kept_when_second_version_arrives(self):
         self.config["bindings"][0]["media_profile"] = "feiniu"

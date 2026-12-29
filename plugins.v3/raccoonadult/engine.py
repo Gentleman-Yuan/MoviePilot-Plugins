@@ -4795,7 +4795,6 @@ class ScrapeEngine:
         incoming = self._entry_video_rows(entry)
         if not incoming:
             return None, plan, ""
-        incoming_ids = sorted(row["identity"] for row in incoming)
         existing_rows = []
         for key, row in items.items():
             if not isinstance(row, dict) or row.get("status") != "done":
@@ -4808,19 +4807,17 @@ class ScrapeEngine:
             if os.path.normcase(os.path.abspath(lib_dir)) == target_key:
                 existing_rows.append((key, row))
         existing: List[Dict[str, Any]] = []
-        existing_ids = []
         for path, size in _library_videos(target):
-            try:
-                info = os.lstat(path)
-            except OSError:
-                continue
             existing.append({"name": os.path.basename(path), "path": path, "size": size})
-            existing_ids.append((info.st_dev, info.st_ino, int(info.st_size)))
-        same_identity = bool(existing_ids) and sorted(existing_ids) == incoming_ids
         active_peers = [peer for peer in peers if peer.key != entry.key]
-        if not existing and not active_peers:
-            return None, plan, ""
-        if existing and same_identity and not active_peers:
+        foreign_rows = [(key, row) for key, row in existing_rows if key != entry.key]
+        # A download folder may contain several videos of the same release.
+        # Appending them as versions 1..N is the normal multi-version import.
+        # Existing library files without any recorded source, or files from
+        # this very download folder, are not a source conflict.  Only another
+        # active download source or a done row from a different source key
+        # creates the explicit use_source/keep_library choice.
+        if not active_peers and not foreign_rows:
             return None, plan, ""
         options: List[Dict[str, str]] = [{
             "value": "use_source",
@@ -4834,7 +4831,12 @@ class ScrapeEngine:
                 "description": "不修改媒体库现有文件，将本条下载标记为已跳过。",
             })
         incoming_sizes = "、".join(f"{row['name']}（{row['size']} 字节）" for row in incoming)
-        if existing:
+        if active_peers and not foreign_rows:
+            peer_names = "、".join(peer.name for peer in active_peers)
+            reason = (f"番号 {code} 同时发现多个下载源（{entry.name}、{peer_names}），"
+                      f"当前下载源视频为：{incoming_sizes}。文件大小可能不同，"
+                      "无法自动判断应使用哪一个，请选择要使用此下载源或保留其他来源。")
+        elif existing:
             existing_sizes = "、".join(f"{row['name']}（{row['size']} 字节）" for row in existing)
             reason = (f"番号 {code} 的媒体库已有视频：{existing_sizes}；"
                       f"新下载源为：{incoming_sizes}。文件大小或文件身份不同，"
@@ -5306,6 +5308,18 @@ class ScrapeEngine:
                     "done", "unsupported", "skipped"):
                 if old_status == "done" and stored_revision < MANIFEST_REVISION:
                     migrated_manifests[entry.key] = (manifest, manifest)
+                if old_status == "done" and isinstance(old.get("files"), dict):
+                    binding = next((item for item in compiled.bindings
+                                    if item.id == old.get("binding_id")), None)
+                    if binding is not None and old.get("lib_dir") and old.get("code"):
+                        try:
+                            self._remove_orphan_version_copies(
+                                binding, str(old["lib_dir"]), str(old["code"]),
+                                old["files"].values())
+                        except Exception as exc:
+                            self._log(
+                                f"{entry.label}：重复版本清理中止（{type(exc).__name__}），下次扫描将继续",
+                                "warning")
                 continue
             # 旧版本的完成清单还把插件维护的封面、源 NFO 算进身份，或没有
             # 清单版本。内容清单失配，但实际交付内容与媒体库仍是同一硬链接
@@ -5343,10 +5357,25 @@ class ScrapeEngine:
                         row["manifest_revision"] = MANIFEST_REVISION
             self.store.mutate(commit_manifests)
 
-        # Same-code candidates are appended as additional versions instead of
-        # stopping the whole work in a use_source/keep_library choice.  Old
-        # rows that already carry an explicit use_source decision keep their
-        # legacy replace behaviour for one last migration.
+        # A same download folder may contain several videos and they are
+        # appended as versions 1..N.  Only different download sources that
+        # resolve to the same library work folder require an explicit choice.
+        # Rows with an already accepted use_source decision retain their
+        # replace behaviour.
+        peer_groups: Dict[Tuple[str, str], List[DownloadEntry]] = {}
+        known_groups: Dict[str, Tuple[str, str]] = {}
+        for key, (entry, _manifest, _old) in active.items():
+            try:
+                group_code = code_for_entry(entry)
+                group_lib = os.path.abspath(
+                    plan_destination(entry.binding, entry, group_code).lib_dir)
+            except Exception:
+                # ThePornDB derives its synthetic code after metadata lookup.
+                continue
+            group_key = (os.path.normcase(group_lib), group_code)
+            known_groups[key] = group_key
+            peer_groups.setdefault(group_key, []).append(entry)
+
         wanted = set(only_keys) if only_keys is not None else None
         todo = []
         waiting = 0
@@ -5366,6 +5395,14 @@ class ScrapeEngine:
                     and decision.get("action") == "use_source":
                 todo.append((entry, manifest, old))
                 continue
+            group_key = known_groups.get(key)
+            if group_key is not None:
+                choice, _plan, reason = self._build_choice(
+                    entry, code, items, peer_groups.get(group_key, []))
+                if choice is not None:
+                    self._mark_choice(entry, manifest, code, choice, reason)
+                    waiting += 1
+                    continue
             todo.append((entry, manifest, old))
         def _scan_order(item):
             entry, manifest, old = item
@@ -5455,6 +5492,20 @@ class ScrapeEngine:
                     safe_scene_id = hashlib.sha1(
                         "|".join(videos).encode("utf-8")).hexdigest()[:12]
                 code = "TPDB-" + safe_scene_id
+                try:
+                    group_lib = os.path.abspath(
+                        plan_destination(entry.binding, entry, code).lib_dir)
+                    group_key = (os.path.normcase(group_lib), code)
+                    choice, _plan, reason = self._build_choice(
+                        entry, code, items, peer_groups.get(group_key, []))
+                    if choice is not None:
+                        self._mark_choice(entry, manifest, code, choice, reason)
+                        summary["waiting"] += 1
+                        continue
+                except Exception:
+                    # A plan error is handled by the normal delivery failure
+                    # path below; it must not hide an actual source conflict.
+                    pass
             except Exception as exc:
                 summary["failed"] += 1
                 self._fail(entry, "识别番号", str(exc), attempts, manifest=manifest)
@@ -6497,6 +6548,9 @@ class ScrapeEngine:
              if (normal := _safe_relative_file(relative)) is not None))
         self._remove_stale_delivery(
             plan, root, stale_owned, extra_protected=artwork_aliases, code=code)
+        self._remove_orphan_version_copies(
+            binding, plan.lib_dir, code, plan.dest_rels.values(),
+            extra_protected=artwork_aliases)
         return poster
 
     @staticmethod
@@ -6599,3 +6653,100 @@ class ScrapeEngine:
             # Leaving a series descriptor next to a now-single movie makes
             # scanners keep interpreting the folder as a TV show.
             unlink_owned(os.path.join(lib_dir, "tvshow.nfo"))
+
+    def _remove_orphan_version_copies(self, binding: Binding, lib_dir: str,
+                                      code: str, referenced_rels: Iterable[str],
+                                      *, extra_protected: Iterable[str] = ()) -> int:
+        """Delete unreferenced plugin version files that duplicate live links."""
+        if not code or not lib_dir:
+            return 0
+        root = binding.library_root
+        lib_dir = os.path.normpath(lib_dir)
+        version_re = re.compile(
+            r"^" + re.escape(code) + r" - (版本|特典)\d+$")
+        referenced = set()
+
+        def add_reference(rel: Any) -> None:
+            if isinstance(rel, str) and rel:
+                candidate = os.path.abspath(
+                    os.path.join(lib_dir, os.path.normpath(rel)))
+                if is_within(candidate, lib_dir, include_root=False):
+                    referenced.add(candidate)
+
+        for rel in referenced_rels:
+            add_reference(rel)
+        for path in extra_protected:
+            if isinstance(path, str) and path:
+                if os.path.isabs(path):
+                    referenced.add(os.path.abspath(path))
+                else:
+                    add_reference(path)
+        snapshot = self.store.snapshot()
+        for row in (snapshot.get("items") or {}).values():
+            if not isinstance(row, dict) or row.get("status") != "done":
+                continue
+            if str(row.get("code") or "") != code:
+                continue
+            row_lib = row.get("lib_dir")
+            if not isinstance(row_lib, str) or os.path.normcase(
+                    os.path.abspath(row_lib)) != os.path.normcase(os.path.abspath(lib_dir)):
+                continue
+            files = row.get("files")
+            if isinstance(files, dict):
+                for rel in files.values():
+                    add_reference(rel)
+        if not referenced:
+            return 0
+        live_ids = set()
+        for path in referenced:
+            try:
+                info = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+                live_ids.add((info.st_dev, info.st_ino))
+        if not live_ids:
+            return 0
+        removed = 0
+        for path, _size in _library_videos(lib_dir):
+            stem = os.path.splitext(os.path.basename(path))[0]
+            if version_re.match(stem) is None:
+                continue
+            absolute = os.path.abspath(path)
+            if absolute in referenced:
+                continue
+            try:
+                info = os.lstat(path)
+                if (info.st_dev, info.st_ino) not in live_ids:
+                    continue
+                validate_path(path, root, include_root=False)
+                if not is_within(path, lib_dir, include_root=False):
+                    continue
+                os.unlink(path)
+            except (OSError, SafetyError) as exc:
+                self._log(f"{code}：重复版本副本清理失败（{type(exc).__name__}），已保留",
+                          "warning")
+                continue
+            removed += 1
+            base = os.path.splitext(path)[0]
+            for suffix in (".nfo", "-poster.jpg", ".jpg", "-fanart.jpg",
+                           "-thumb.jpg", "-thumb.png"):
+                companion = os.path.abspath(base + suffix)
+                if companion in referenced:
+                    continue
+                try:
+                    validate_path(companion, root, include_root=False)
+                    if not is_within(companion, lib_dir, include_root=False):
+                        continue
+                    info = os.lstat(companion)
+                    if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                        continue
+                    os.unlink(companion)
+                except FileNotFoundError:
+                    continue
+                except (OSError, SafetyError) as exc:
+                    self._log(f"{code}：重复版本附属文件清理失败（{type(exc).__name__}），已保留",
+                              "warning")
+        if removed:
+            self._log(f"{code}：已清理 {removed} 个未引用的同内容重复版本副本", "info")
+        return removed
