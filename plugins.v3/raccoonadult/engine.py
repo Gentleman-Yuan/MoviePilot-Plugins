@@ -976,6 +976,55 @@ def _library_videos(lib_dir: str) -> List[Tuple[str, int]]:
     return found
 
 
+def _version_stem_parts(stem: str, code: str) -> Optional[Tuple[str, int]]:
+    """Return (kind, number) for a library stem owned by ``code``.
+
+    ``kind`` is ``main`` or ``special``.  Legacy single-file and SxxExx
+    layouts count as the first main version so a later delivery can append
+    instead of colliding with them.
+    """
+    text = str(stem or "")
+    if text == code:
+        return "main", 1
+    for prefix, kind in ((f"{code} - 版本", "main"), (f"{code} - 特典", "special")):
+        if text.startswith(prefix):
+            tail = text[len(prefix):]
+            if tail.isdigit():
+                return kind, int(tail)
+    parsed = parse_episode_stem(text)
+    if parsed and parsed[0] == code:
+        return ("special" if parsed[1] == 0 else "main"), max(1, parsed[2])
+    return None
+
+
+def _library_version_offsets(lib_dir: str, code: str,
+                             profile: str) -> Tuple[int, int]:
+    """Largest occupied main/special version numbers in one work folder."""
+    main = special = 0
+    for path, _size in _library_videos(lib_dir):
+        stem = os.path.splitext(os.path.basename(path))[0]
+        if profile != "emby":
+            if stem == code:
+                main = max(main, 1)
+                continue
+            parsed = parse_episode_stem(stem)
+            if parsed and parsed[0] == code:
+                if parsed[1] == 0:
+                    special = max(special, parsed[2])
+                else:
+                    main = max(main, parsed[2])
+            continue
+        part = _version_stem_parts(stem, code)
+        if part is None:
+            continue
+        kind, number = part
+        if kind == "special":
+            special = max(special, number)
+        else:
+            main = max(main, number)
+    return main, special
+
+
 def code_for_entry(entry: DownloadEntry) -> str:
     """Resolve exactly one catalogue code; never guess between conflicting codes."""
     conflict = adult_code_conflict(entry.name)
@@ -1023,8 +1072,16 @@ def _mkdir_safe(path: str, root: str) -> None:
     validate_path(target, base, include_root=False)
 
 
-def plan_destination(binding: Binding, entry: DownloadEntry, code: str) -> DestinationPlan:
-    """Map source files to normalized library names for one code."""
+def plan_destination(binding: Binding, entry: DownloadEntry, code: str,
+                     *, version_offsets: Tuple[int, int] = (0, 0),
+                     force_episodes: bool = False) -> DestinationPlan:
+    """Map source files to normalized library names for one code.
+
+    ``version_offsets`` lets a later download append versions after files
+    already present in the work folder.  ``force_episodes`` keeps a
+    single-video Feiniu/other-profile delivery in episode form when an
+    existing work is already a multi-episode folder.
+    """
     root = binding.library_root
     if not code or any(ch in code for ch in "/\\\x00"):
         raise EngineError("番号含有不允许的路径字符")
@@ -1040,7 +1097,8 @@ def plan_destination(binding: Binding, entry: DownloadEntry, code: str) -> Desti
     new_stems: Dict[str, str] = {}
     episode_map: Optional[Dict[str, Tuple[int, int]]] = None
     ordered_videos = sorted(videos, key=lambda p: src_rel(p).replace(os.sep, "/"))
-    if len(ordered_videos) == 1:
+    if len(ordered_videos) == 1 and not force_episodes and not (
+            binding.media_profile == "emby" and any(version_offsets)):
         new_stems[ordered_videos[0]] = code
         stems = (code,)
     elif binding.media_profile == "emby":
@@ -1052,21 +1110,29 @@ def plan_destination(binding: Binding, entry: DownloadEntry, code: str) -> Desti
         names = [os.path.splitext(os.path.basename(p))[0] for p in ordered_videos]
         labels = version_labels(names)
         version_stems: List[str] = []
-        for index, (path, label) in enumerate(zip(ordered_videos, labels)):
+        main_offset, special_offset = version_offsets
+        for path, label in zip(ordered_videos, labels):
+            if label.startswith("版本"):
+                number = int(label[2:]) + main_offset
+                label = f"版本{number}"
+                if number > MAX_EMBY_VERSIONS:
+                    new_stems[path] = os.path.join(
+                        "extras", version_stem_name(code, label))
+                    continue
+            elif label.startswith("特典"):
+                label = f"特典{int(label[2:]) + special_offset}"
             stem = version_stem_name(code, label)
-            if index < MAX_EMBY_VERSIONS:
-                version_stems.append(stem)
-            else:
-                new_stems[path] = os.path.join("extras", stem)
-                continue
+            version_stems.append(stem)
             new_stems[path] = stem
         stems = tuple(version_stems)
         episode_map = None
     else:
         names = [os.path.splitext(os.path.basename(p))[0] for p in ordered_videos]
         assignments = episode_assignments(names)
+        main_offset, special_offset = version_offsets
         episode_map = {}
         for path, (season, episode) in zip(ordered_videos, assignments):
+            episode += main_offset if season == 1 else special_offset
             stem = episode_stem_name(code, season, episode)
             if stem in episode_map:
                 raise EngineError("多视频分集命名发生冲突")
@@ -4538,6 +4604,184 @@ class ScrapeEngine:
                 })
         return rows
 
+    def _ensure_version_layout(self, plan: DestinationPlan, code: str,
+                               profile: str = "emby") -> bool:
+        """Upgrade a legacy single-file/SxxExx Emby work before appending.
+
+        Emby only groups versions when every video in the movie folder uses
+        ``<code> - 版本N`` / ``<code> - 特典N``.  A library created by older
+        builds (``<code>.mp4``) is renamed in place, together with its sidecar
+        and artwork files, and every completed state row is rebound to the new
+        relative paths.  The operation is preflighted and idempotent; a
+        conflicting target aborts before anything is moved.
+        """
+        # Only Emby needs the movie-version layout.  Other profiles keep
+        # their established episode naming and are handled by plan offsets.
+        if profile != "emby":
+            return True
+        return self._ensure_emby_version_layout(plan, code)
+
+    def _ensure_emby_version_layout(self, plan: DestinationPlan, code: str) -> bool:
+        lib_dir = plan.lib_dir
+        if not os.path.isdir(lib_dir):
+            return True
+        profile = "emby"
+        videos = _library_videos(lib_dir)
+        legacy: List[Tuple[str, str, str, Tuple[str, int]]] = []
+        occupied_main = occupied_special = 0
+        for path, _size in videos:
+            stem = os.path.splitext(os.path.basename(path))[0]
+            ext = os.path.splitext(path)[1]
+            part = _version_stem_parts(stem, code)
+            if part is None:
+                continue
+            parsed = parse_episode_stem(stem)
+            is_legacy = stem == code or bool(parsed and parsed[0] == code)
+            if is_legacy:
+                legacy.append((path, stem, ext, part))
+            elif part[0] == "special":
+                occupied_special = max(occupied_special, part[1])
+            else:
+                occupied_main = max(occupied_main, part[1])
+        if not legacy:
+            return True
+        legacy.sort(key=lambda item: (
+            item[3][0] != "main", item[3][1],
+            os.path.basename(item[0])))
+        renames: List[Tuple[str, str]] = []
+        old_to_new: Dict[str, str] = {}
+        next_main, next_special = occupied_main, occupied_special
+        for path, old_stem, ext, part in legacy:
+            kind, _number = part
+            if kind == "special":
+                next_special += 1
+                label = f"特典{next_special}"
+                new_stem = version_stem_name(code, label)
+                target_dir = lib_dir
+            else:
+                next_main += 1
+                label = f"版本{next_main}"
+                new_stem = version_stem_name(code, label)
+                target_dir = (os.path.join(lib_dir, "extras")
+                              if next_main > MAX_EMBY_VERSIONS else lib_dir)
+            new_path = os.path.join(target_dir, new_stem + ext)
+            if os.path.lexists(new_path) and not os.path.samefile(path, new_path):
+                self._log(f"{code}：多版本迁移目标已存在不同文件 "
+                          f"{os.path.relpath(new_path, lib_dir)}，已跳过", "warning")
+                return False
+            old_rel = os.path.relpath(path, lib_dir).replace(os.sep, "/")
+            new_rel = os.path.relpath(new_path, lib_dir).replace(os.sep, "/")
+            old_to_new[old_rel] = new_rel
+            renames.append((path, new_path))
+            # Move the per-version sidecars and artwork with the video.
+            for suffix in (".nfo", "-poster.jpg", "-fanart.jpg", "-thumb.jpg",
+                           "-thumb.png"):
+                old_extra = os.path.join(os.path.dirname(path), old_stem + suffix)
+                new_extra = os.path.join(target_dir, new_stem + suffix)
+                if not os.path.lexists(old_extra):
+                    continue
+                if os.path.lexists(new_extra) and not os.path.samefile(
+                        old_extra, new_extra):
+                    self._log(f"{code}：多版本迁移目标已存在不同文件 "
+                              f"{os.path.relpath(new_extra, lib_dir)}，已跳过", "warning")
+                    return False
+                old_to_new[os.path.relpath(old_extra, lib_dir).replace(os.sep, "/")] = \
+                    os.path.relpath(new_extra, lib_dir).replace(os.sep, "/")
+                renames.append((old_extra, new_extra))
+        for old, new in renames:
+            if os.path.lexists(new) and os.path.samefile(old, new):
+                continue
+            try:
+                os.makedirs(os.path.dirname(new), exist_ok=True)
+                os.rename(old, new)
+            except OSError as exc:
+                self._log(f"{code}：多版本迁移失败（{type(exc).__name__}），"
+                          "状态保留，下次扫描会继续", "warning")
+                return False
+        if old_to_new:
+            target = os.path.normcase(os.path.abspath(lib_dir))
+
+            def commit(state):
+                for row in (state.get("items") or {}).values():
+                    if not isinstance(row, dict) or row.get("status") != "done":
+                        continue
+                    row_dir = row.get("lib_dir")
+                    if not isinstance(row_dir, str) or \
+                            os.path.normcase(os.path.abspath(row_dir)) != target:
+                        continue
+                    files = row.get("files")
+                    if isinstance(files, dict):
+                        for source, relative in list(files.items()):
+                            if not isinstance(relative, str):
+                                continue
+                            normal = os.path.normpath(relative).replace(os.sep, "/")
+                            if normal in old_to_new:
+                                files[source] = old_to_new[normal]
+                    row["library_layout"] = "emby_multi_version_v1"
+            self.store.mutate(commit)
+        return True
+
+    def _existing_plan_for_entry(self, entry: DownloadEntry, code: str
+                                 ) -> Optional[DestinationPlan]:
+        """If every incoming video is already linked, reuse its version names."""
+        lib_dir = os.path.join(entry.binding.library_root, code)
+        existing: Dict[Tuple[int, int, int], str] = {}
+        for path, size in _library_videos(lib_dir):
+            try:
+                info = os.lstat(path)
+            except OSError:
+                continue
+            existing[(info.st_dev, info.st_ino, int(info.st_size))] = \
+                os.path.relpath(path, lib_dir)
+        incoming = self._entry_video_rows(entry)
+        if not incoming or not all(row["identity"] in existing for row in incoming):
+            return None
+        base = plan_destination(entry.binding, entry, code)
+        base_videos = [source for source in base.dest_rels
+                       if os.path.splitext(source)[1].lower() in VIDEO_EXTS]
+        new_stems: Dict[str, str] = {}
+        for source in base_videos:
+            row = next(item for item in incoming if item["path"] == source)
+            new_stems[source] = os.path.splitext(existing[row["identity"]])[0]
+        dest_rels: Dict[str, str] = {}
+        for source, relative in base.dest_rels.items():
+            if source in new_stems:
+                ext = os.path.splitext(source)[1]
+                dest_rels[source] = new_stems[source] + ext
+                continue
+            new_relative = relative
+            for video in base_videos:
+                base_stem = os.path.splitext(base.dest_rels[video])[0]
+                if relative == base.dest_rels[video] or relative.startswith(
+                        base_stem + ".") or relative.startswith(base_stem + "-"):
+                    new_relative = new_stems[video] + relative[len(base_stem):]
+                    break
+            dest_rels[source] = new_relative
+        stems = tuple(new_stems[source] for source in base_videos)
+        episode_map = None
+        if base.episode_map:
+            episode_map = {}
+            for stem, value in base.episode_map.items():
+                for video in base_videos:
+                    if stem == os.path.splitext(base.dest_rels[video])[0]:
+                        episode_map[new_stems[video]] = value
+                        break
+        return DestinationPlan(lib_dir=lib_dir, dest_rels=dest_rels,
+                               stems=stems, episode_map=episode_map,
+                               first_source=base.first_source)
+
+    def _plan_for_entry(self, entry: DownloadEntry, code: str) -> DestinationPlan:
+        existing = self._existing_plan_for_entry(entry, code)
+        if existing is not None:
+            return existing
+        lib_dir = os.path.join(entry.binding.library_root, code)
+        profile = entry.binding.media_profile
+        offsets = _library_version_offsets(lib_dir, code, profile)
+        force_episodes = profile != "emby" and bool(offsets[0] or offsets[1])
+        return plan_destination(entry.binding, entry, code,
+                                version_offsets=offsets,
+                                force_episodes=force_episodes)
+
     def _build_choice(self, entry: DownloadEntry, code: str,
                       items: Dict[str, Any], peers: List[DownloadEntry]
                       ) -> Tuple[Optional[Dict[str, Any]], Optional[DestinationPlan], str]:
@@ -5099,19 +5343,10 @@ class ScrapeEngine:
                         row["manifest_revision"] = MANIFEST_REVISION
             self.store.mutate(commit_manifests)
 
-        # Detect same-code candidates before any network lookup or file write.
-        # Every ambiguous candidate stays in a distinct waiting state until
-        # the user explicitly picks a source or keeps the current library.
-        groups: Dict[Tuple[str, str], List[DownloadEntry]] = {}
-        for key, (entry, _manifest, _old) in active.items():
-            try:
-                code = code_for_entry(entry)
-                plan = plan_destination(entry.binding, entry, code)
-            except Exception:
-                continue
-            group_key = (os.path.normcase(os.path.abspath(plan.lib_dir)), code)
-            groups.setdefault(group_key, []).append(entry)
-
+        # Same-code candidates are appended as additional versions instead of
+        # stopping the whole work in a use_source/keep_library choice.  Old
+        # rows that already carry an explicit use_source decision keep their
+        # legacy replace behaviour for one last migration.
         wanted = set(only_keys) if only_keys is not None else None
         todo = []
         waiting = 0
@@ -5130,18 +5365,6 @@ class ScrapeEngine:
                     and decision.get("manifest") == manifest \
                     and decision.get("action") == "use_source":
                 todo.append((entry, manifest, old))
-                continue
-            try:
-                plan = plan_destination(entry.binding, entry, code)
-            except Exception:
-                todo.append((entry, manifest, old))
-                continue
-            group_key = (os.path.normcase(os.path.abspath(plan.lib_dir)), code)
-            peers = [peer for peer in groups.get(group_key, []) if peer.key != key]
-            choice, _plan, reason = self._build_choice(entry, code, items, peers)
-            if choice:
-                self._mark_choice(entry, manifest, code, choice, reason)
-                waiting += 1
                 continue
             todo.append((entry, manifest, old))
         def _scan_order(item):
@@ -5326,6 +5549,19 @@ class ScrapeEngine:
                                    lib_dir=plan.lib_dir)
                         continue
                 try:
+                    if not self._ensure_version_layout(
+                            plan, code, entry.binding.media_profile):
+                        raise EngineError("旧版作品目录无法安全升级为多版本布局")
+                    plan = self._plan_for_entry(entry, code)
+                except Exception as exc:
+                    summary["failed"] += 1
+                    self._fail(entry, "整理入库",
+                               str(exc) if isinstance(exc, EngineError) else
+                               f"{type(exc).__name__}: {_one_line(exc)}",
+                               attempts, code=code, manifest=manifest, meta=meta,
+                               lib_dir=plan.lib_dir)
+                    continue
+                try:
                     poster = self._deliver(entry, plan, code, meta, attempts,
                                            manifest, owned_rels=old.get("files") or {})
                 except Exception as exc:
@@ -5350,6 +5586,8 @@ class ScrapeEngine:
                         if digest:
                             cover_extra["cover_fingerprint"] = digest
                 cover_extra.update(self._delivered_stats(plan))
+                if entry.binding.media_profile == "emby":
+                    cover_extra["library_layout"] = "emby_multi_version_v1"
                 self._record(entry, status="done", stage="完成", code=code, meta=meta, manifest=manifest,
                              lib_dir=plan.lib_dir, poster=poster or "", attempts=0,
                              files=rel_files, summary_cache_error=summary_diagnostics.get(
@@ -6003,15 +6241,30 @@ class ScrapeEngine:
                 if os.path.islink(lib_dir) or not os.path.isdir(lib_dir):
                     continue
                 stems = []
+                versioned = False
+                code = str(row.get("code") or "")
                 for relative in files.values():
                     if not isinstance(relative, str):
                         continue
                     relative = os.path.normpath(relative)
                     if os.path.splitext(relative)[1].lower() not in VIDEO_EXTS:
                         continue
+                    base_stem = os.path.splitext(relative)[0]
+                    # ``_version_stem_parts`` also classifies a legacy
+                    # single-file ``<code>.mp4`` as main version 1.  That is
+                    # useful for append planning, but it is not a version
+                    # group whose folder alias should be re-anchored.
+                    if base_stem != code and _version_stem_parts(base_stem, code) is not None:
+                        versioned = True
                     stem = os.path.join(lib_dir, os.path.splitext(relative)[0])
                     validate_path(stem, root, include_root=False)
                     stems.append(stem)
+                # A fresh single-file Emby work still has the legacy
+                # ``<code>.mp4`` name.  It is not a version group yet, and
+                # re-anchoring its folder alias would replace the source
+                # poster hard link with the generated per-version cover.
+                if not stems or not versioned:
+                    continue
                 anchor = artwork.primary_version_stem(stems)
                 poster = anchor + "-poster.jpg" if anchor else ""
                 if not poster or not os.path.isfile(poster):
@@ -6243,7 +6496,7 @@ class ScrapeEngine:
              for source, relative in plan.dest_rels.items()
              if (normal := _safe_relative_file(relative)) is not None))
         self._remove_stale_delivery(
-            plan, root, stale_owned, extra_protected=artwork_aliases)
+            plan, root, stale_owned, extra_protected=artwork_aliases, code=code)
         return poster
 
     @staticmethod
@@ -6268,7 +6521,8 @@ class ScrapeEngine:
 
     def _remove_stale_delivery(self, plan: DestinationPlan, root: str,
                                stale_rels: Iterable[str], *,
-                               extra_protected: Iterable[str] = ()) -> None:
+                               extra_protected: Iterable[str] = (),
+                               code: str = "") -> None:
         """Remove only this entry's superseded delivery after a full commit.
 
         A manifest change (single -> multi version, or the reverse) otherwise
@@ -6319,6 +6573,13 @@ class ScrapeEngine:
             if (os.path.isabs(normal) or normal in (".", "..")
                     or normal.startswith(".." + os.sep)):
                 continue
+            # Older versions are historical deliveries of the same work.
+            # Appending a new version must never delete them as "stale"
+            # just because the new plan only contains the incoming version.
+            if code:
+                stem_name = os.path.splitext(os.path.basename(normal))[0]
+                if _version_stem_parts(stem_name, code) is not None:
+                    continue
             target = os.path.join(lib_dir, normal)
             if os.path.abspath(target) in protected:
                 continue

@@ -1046,30 +1046,39 @@ class EngineCase(unittest.TestCase):
         self.assertEqual(row["reason"], refusal.user_message())
         self.assertNotIn("令牌被拒绝", row["reason"])
 
-    def test_existing_different_library_file_waits_for_choice(self):
+    def test_existing_different_library_file_is_appended_as_next_version(self):
         folder = self.download("SSIS-001")
         lib = self.root / "library" / "SSIS-001"
         lib.mkdir(parents=True)
         existing = lib / "SSIS-001.mp4"
         existing.write_bytes(b"another version")
+        self.config["bindings"][0]["media_profile"] = "emby"
         client = FakeClient([FOUND])
         engine = self.engine(client)
-        with patch.object(artwork, "place_metatube_cover") as place, \
-             patch.object(artwork, "extract_frame_poster") as extract, \
-             patch.object(artwork, "write_metadata_files") as write:
+        with patch.object(artwork, "place_metatube_cover", return_value=None) as place, \
+             patch.object(artwork, "extract_frame_poster", return_value=None) as extract, \
+             patch.object(artwork, "actor_thumbs", return_value={}), \
+             patch.object(artwork, "write_metadata_files", return_value=None) as write:
             run = engine.run_once()
             self.assertEqual(run["failed"], 0)
-            self.assertEqual(run["waiting"], 1)
+            self.assertEqual(run["waiting"], 0)
+            self.assertEqual(run["done"], 1)
             row = engine.status()["items"][0]
-            self.assertEqual(row["status"], "choice_required")
-            self.assertIn("无法自动判断", row["reason"])
-            self.assertEqual([o["value"] for o in row["choice"]["options"]],
-                             ["use_source", "keep_library"])
-            self.assertEqual(row["choice"]["existing"][0]["size"], len(b"another version"))
-            self.assertEqual(client.calls, [])
-            self.assertEqual(existing.read_bytes(), b"another version")
+            self.assertEqual(row["status"], "done")
+            stored = engine.store.snapshot()["items"][row["key"]]
+            self.assertEqual(stored["library_layout"], "emby_multi_version_v1")
+            self.assertEqual(len(client.calls), 1)
+            first = lib / "SSIS-001 - 版本1.mp4"
+            second = lib / "SSIS-001 - 版本2.mp4"
+            self.assertEqual(first.read_bytes(), b"another version")
+            self.assertEqual(second.read_bytes(), b"video-movie.mp4")
+            self.assertFalse(existing.exists())
+            self.assertEqual(set(row["files"].values()),
+                             {"SSIS-001 - 版本2.mp4"})
             self.assertEqual((folder / "movie.mp4").read_bytes(), b"video-movie.mp4")
-            place.assert_not_called(); extract.assert_not_called(); write.assert_not_called()
+            place.assert_called_once()
+            extract.assert_called_once()
+            write.assert_called_once()
 
     def test_existing_same_inode_is_idempotent_after_partial_delivery(self):
         folder = self.download("SSIS-001")
@@ -1095,7 +1104,8 @@ class EngineCase(unittest.TestCase):
              patch.object(artwork, "actor_thumbs", return_value={}):
             second = engine.run_once()
             self.assertEqual(second["done"], 1)
-        self.assertEqual(os.stat(folder / "movie.mp4").st_ino, os.stat(lib / "SSIS-001.mp4").st_ino)
+        self.assertEqual(os.stat(folder / "movie.mp4").st_ino,
+                         os.stat(lib / "SSIS-001 - 版本1.mp4").st_ino)
 
     def test_manual_search_and_selected_provider_match(self):
         folder = self.download("MIDA-649", "movie.mp4")
@@ -2685,7 +2695,7 @@ class CoverRefreshTest(EngineCase):
         entry = next(e for e in discover_downloads(binding)[0] if e.key == key)
         manifest = engine_mod.manifest_of(entry)
 
-        client = FakeClient([])
+        client = FakeClient([FOUND])
         rescan = self.engine(client)
         run = rescan.run_once(force=True)
         migrated = rescan.store.snapshot()["items"][key]
@@ -3875,66 +3885,79 @@ class ChoiceFlowTest(unittest.TestCase):
         folder.mkdir(parents=True)
         (folder / "movie.mp4").write_bytes(payload)
 
-    def test_keep_library_skips_new_source_without_touching_files(self):
+    def test_new_source_after_complete_is_appended_and_old_library_kept(self):
         engine, folder, key, lib = self.complete()
         old_library = (lib / "SSIS-001.mp4").read_bytes()
         self._replace_source(folder, b"new-version-bytes")
-        run = engine.run_once()
-        self.assertEqual((run["waiting"], run["done"]), (1, 0))
+        patches = self._artwork()
+        with patches[0], patches[1], patches[2], patches[3]:
+            run = engine.run_once()
+        self.assertEqual((run["waiting"], run["done"], run["failed"]), (0, 1, 0))
         row = next(r for r in engine.status()["items"] if r["key"] == key)
-        self.assertEqual(row["status"], "choice_required")
-        self.assertIn("无法自动判断", row["reason"])
-        with patch.object(engine, "start_run", return_value={"started": False}):
-            chosen = engine.choose(key, "keep_library")
-        self.assertTrue(chosen["success"])
-        self.assertTrue(chosen["saved"])
-        with patch.object(engine, "start_run", return_value={"started": False}):
-            result = engine.run_once()
-        row = next(r for r in engine.status()["items"] if r["key"] == key)
-        self.assertEqual(result["done"], 0)
-        self.assertEqual(row["status"], "skipped")
-        self.assertIn("已选择", row["reason"])
-        self.assertEqual((lib / "SSIS-001.mp4").read_bytes(), old_library)
+        self.assertEqual(row["status"], "done")
+        self.assertEqual(
+            engine.store.snapshot()["items"][key]["library_layout"],
+            "emby_multi_version_v1")
+        self.assertEqual((lib / "SSIS-001 - 版本1.mp4").read_bytes(), old_library)
+        self.assertEqual((lib / "SSIS-001 - 版本2.mp4").read_bytes(), b"new-version-bytes")
         self.assertEqual((folder / "movie.mp4").read_bytes(), b"new-version-bytes")
+        self.assertEqual(os.stat(folder / "movie.mp4").st_ino,
+                         os.stat(lib / "SSIS-001 - 版本2.mp4").st_ino)
 
-    def test_use_source_quarantines_old_library_and_delivers_new_hardlink(self):
+    def test_repeated_source_changes_append_version3_without_touching_older_versions(self):
         engine, folder, key, lib = self.complete()
         old_library = (lib / "SSIS-001.mp4").read_bytes()
         self._replace_source(folder, b"new-version-bytes-longer")
-        engine.run_once()
-        with patch.object(engine, "start_run", return_value={"started": False}):
-            chosen = engine.choose(key, "use_source")
-        self.assertTrue(chosen["success"])
+        patches = self._artwork()
+        with patches[0], patches[1], patches[2], patches[3]:
+            result = engine.run_once()
+        self.assertEqual(result["done"], 1)
+        self._replace_source(folder, b"third-version-bytes")
         patches = self._artwork()
         with patches[0], patches[1], patches[2], patches[3]:
             result = engine.run_once()
         row = next(r for r in engine.status()["items"] if r["key"] == key)
         self.assertEqual(result["done"], 1)
         self.assertEqual(row["status"], "done")
-        self.assertEqual((lib / "SSIS-001.mp4").read_bytes(), b"new-version-bytes-longer")
+        self.assertEqual((lib / "SSIS-001 - 版本1.mp4").read_bytes(), old_library)
+        self.assertEqual((lib / "SSIS-001 - 版本2.mp4").read_bytes(), b"new-version-bytes-longer")
+        self.assertEqual((lib / "SSIS-001 - 版本3.mp4").read_bytes(), b"third-version-bytes")
         self.assertEqual(os.stat(folder / "movie.mp4").st_ino,
-                         os.stat(lib / "SSIS-001.mp4").st_ino)
-        recovery = self.root / ".raccoonadult-recovery"
-        recovered = list(recovery.glob("*-SSIS-001-*"))
-        self.assertEqual(len(recovered), 1)
-        self.assertEqual((recovered[0] / "SSIS-001.mp4").read_bytes(), old_library)
+                         os.stat(lib / "SSIS-001 - 版本3.mp4").st_ino)
 
-    def test_same_code_multiple_sources_wait_before_network_or_write(self):
+    def test_same_code_multiple_sources_are_delivered_as_versions(self):
         first = self.download("SSIS-001", "movie.mp4")
         second = self.download("SSIS-001 副本", "movie.mp4")
         (first / "movie.mp4").write_bytes(b"first-source")
         (second / "movie.mp4").write_bytes(b"second-source-is-longer")
         client = FakeClient([FOUND])
         engine = self.engine(client)
-        run = engine.run_once()
-        self.assertEqual((run["waiting"], run["done"], run["failed"]), (2, 0, 0))
-        self.assertEqual(client.calls, [])
+        patches = self._artwork()
+        with patches[0], patches[1], patches[2], patches[3]:
+            run = engine.run_once()
+        self.assertEqual((run["waiting"], run["done"], run["failed"]), (0, 2, 0))
+        # Same code in one scan shares the metadata lookup; both sources still
+        # get their own delivery plan.
+        self.assertEqual(len(client.calls), 1)
         rows = engine.status()["items"]
-        self.assertEqual({r["status"] for r in rows}, {"choice_required"})
-        self.assertTrue(all([o["value"] for o in r["choice"]["options"]] == ["use_source"]
-                            for r in rows))
-        self.assertTrue(all(len(r["choice"]["peers"]) == 1 for r in rows))
-        self.assertFalse((self.root / "library" / "SSIS-001").exists())
+        self.assertEqual({r["status"] for r in rows}, {"done"})
+        lib = self.root / "library" / "SSIS-001"
+        self.assertEqual({(lib / "SSIS-001 - 版本1.mp4").read_bytes(),
+                          (lib / "SSIS-001 - 版本2.mp4").read_bytes()},
+                         {b"first-source", b"second-source-is-longer"})
+
+    def test_feiniu_legacy_single_is_kept_when_second_version_arrives(self):
+        self.config["bindings"][0]["media_profile"] = "feiniu"
+        engine, folder, key, lib = self.complete()
+        old_library = (lib / "SSIS-001.mp4").read_bytes()
+        self._replace_source(folder, b"feiniu-new-version")
+        patches = self._artwork()
+        with patches[0], patches[1], patches[2], patches[3]:
+            run = engine.run_once()
+        self.assertEqual((run["waiting"], run["done"], run["failed"]), (0, 1, 0))
+        self.assertEqual((lib / "SSIS-001.mp4").read_bytes(), old_library)
+        self.assertEqual(
+            (lib / "SSIS-001 S01E02.mp4").read_bytes(), b"feiniu-new-version")
 
 
 class ActionQueueTest(EngineCase):
@@ -4153,22 +4176,27 @@ class ManifestUpgradeAndBacklogTest(EngineCase):
         source_file.unlink()
         source_file.write_bytes(b"new download content")
         self.assertNotEqual(source_file.stat().st_ino, old_inode)
-        self.assertEqual(library.joinpath("MIDE-001.mp4").stat().st_ino, old_inode)
+        self.assertEqual(
+            library.joinpath("MIDE-001.mp4").stat().st_ino, old_inode)
 
-        client = FakeClient([])
+        client = FakeClient([FOUND])
         rescan = self.engine(client)
         run = rescan.run_once(force=True)
         row = rescan.store.snapshot()["items"][key]
-        # 源文件已换成新 inode，不能当历史清单迁移；引擎也不能擅自覆盖
-        # 媒体库旧文件，而是进入用户决策并保留媒体库旧 inode。
-        self.assertEqual(client.calls, [])
-        self.assertEqual(run["processed"], 0)
-        self.assertEqual(row["status"], "choice_required")
+        # 源文件已换成新 inode，不能当历史清单迁移；新内容应作为版本2
+        # 追加，媒体库旧版本及其 inode 保持不变。
+        self.assertEqual(client.calls, ["MIDE-001"])
+        self.assertEqual(run["processed"], 1)
+        self.assertEqual(row["status"], "done")
         self.assertEqual(row["manifest_revision"], engine_mod.MANIFEST_REVISION)
         self.assertEqual(row["manifest"], engine_mod.manifest_of(
             next(e for e in discover_downloads(compile_bindings(
                 rescan.config["bindings"]).bindings[0])[0] if e.key == key)))
-        self.assertEqual(library.joinpath("MIDE-001.mp4").stat().st_ino, old_inode)
+        self.assertEqual(
+            library.joinpath("MIDE-001 - 版本1.mp4").stat().st_ino, old_inode)
+        self.assertEqual(
+            library.joinpath("MIDE-001 - 版本2.mp4").read_bytes(),
+            b"new download content")
 
     def test_new_download_is_scraped_before_changed_history(self):
         self.download("OLD-001")
