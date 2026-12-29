@@ -1046,39 +1046,32 @@ class EngineCase(unittest.TestCase):
         self.assertEqual(row["reason"], refusal.user_message())
         self.assertNotIn("令牌被拒绝", row["reason"])
 
-    def test_existing_different_library_file_is_appended_as_next_version(self):
+    def test_existing_different_library_file_waits_for_choice(self):
         folder = self.download("SSIS-001")
         lib = self.root / "library" / "SSIS-001"
         lib.mkdir(parents=True)
         existing = lib / "SSIS-001.mp4"
         existing.write_bytes(b"another version")
-        self.config["bindings"][0]["media_profile"] = "emby"
         client = FakeClient([FOUND])
         engine = self.engine(client)
-        with patch.object(artwork, "place_metatube_cover", return_value=None) as place, \
-             patch.object(artwork, "extract_frame_poster", return_value=None) as extract, \
-             patch.object(artwork, "actor_thumbs", return_value={}), \
-             patch.object(artwork, "write_metadata_files", return_value=None) as write:
+        with patch.object(artwork, "place_metatube_cover") as place, \
+             patch.object(artwork, "extract_frame_poster") as extract, \
+             patch.object(artwork, "write_metadata_files") as write:
             run = engine.run_once()
             self.assertEqual(run["failed"], 0)
-            self.assertEqual(run["waiting"], 0)
-            self.assertEqual(run["done"], 1)
+            self.assertEqual(run["waiting"], 1)
             row = engine.status()["items"][0]
-            self.assertEqual(row["status"], "done")
-            stored = engine.store.snapshot()["items"][row["key"]]
-            self.assertEqual(stored["library_layout"], "emby_multi_version_v1")
-            self.assertEqual(len(client.calls), 1)
-            first = lib / "SSIS-001 - 版本1.mp4"
-            second = lib / "SSIS-001 - 版本2.mp4"
-            self.assertEqual(first.read_bytes(), b"another version")
-            self.assertEqual(second.read_bytes(), b"video-movie.mp4")
-            self.assertFalse(existing.exists())
-            self.assertEqual(set(row["files"].values()),
-                             {"SSIS-001 - 版本2.mp4"})
+            self.assertEqual(row["status"], "choice_required")
+            self.assertIn("无法自动判断", row["reason"])
+            self.assertEqual([o["value"] for o in row["choice"]["options"]],
+                             ["use_source", "keep_library"])
+            self.assertEqual(row["choice"]["existing"][0]["size"], len(b"another version"))
+            self.assertEqual(client.calls, [])
+            self.assertEqual(existing.read_bytes(), b"another version")
             self.assertEqual((folder / "movie.mp4").read_bytes(), b"video-movie.mp4")
-            place.assert_called_once()
-            extract.assert_called_once()
-            write.assert_called_once()
+            place.assert_not_called()
+            extract.assert_not_called()
+            write.assert_not_called()
 
     def test_existing_same_inode_is_idempotent_after_partial_delivery(self):
         folder = self.download("SSIS-001")
@@ -3925,26 +3918,38 @@ class ChoiceFlowTest(unittest.TestCase):
         self.assertEqual(os.stat(folder / "movie.mp4").st_ino,
                          os.stat(lib / "SSIS-001 - 版本3.mp4").st_ino)
 
-    def test_same_code_multiple_sources_are_delivered_as_versions(self):
+    def test_same_code_multiple_sources_wait_before_network_or_write(self):
         first = self.download("SSIS-001", "movie.mp4")
         second = self.download("SSIS-001 副本", "movie.mp4")
         (first / "movie.mp4").write_bytes(b"first-source")
         (second / "movie.mp4").write_bytes(b"second-source-is-longer")
         client = FakeClient([FOUND])
         engine = self.engine(client)
-        patches = self._artwork()
-        with patches[0], patches[1], patches[2], patches[3]:
-            run = engine.run_once()
-        self.assertEqual((run["waiting"], run["done"], run["failed"]), (0, 2, 0))
-        # Same code in one scan shares the metadata lookup; both sources still
-        # get their own delivery plan.
-        self.assertEqual(len(client.calls), 1)
+        run = engine.run_once()
+        self.assertEqual((run["waiting"], run["done"], run["failed"]), (2, 0, 0))
+        self.assertEqual(client.calls, [])
         rows = engine.status()["items"]
-        self.assertEqual({r["status"] for r in rows}, {"done"})
-        lib = self.root / "library" / "SSIS-001"
-        self.assertEqual({(lib / "SSIS-001 - 版本1.mp4").read_bytes(),
-                          (lib / "SSIS-001 - 版本2.mp4").read_bytes()},
-                         {b"first-source", b"second-source-is-longer"})
+        self.assertEqual({r["status"] for r in rows}, {"choice_required"})
+        self.assertTrue(all([o["value"] for o in r["choice"]["options"]] == ["use_source"]
+                            for r in rows))
+        self.assertTrue(all(len(r["choice"]["peers"]) == 1 for r in rows))
+        self.assertFalse((self.root / "library" / "SSIS-001").exists())
+
+    def test_same_code_from_another_download_folder_after_complete_waits_for_choice(self):
+        engine, folder, key, lib = self.complete()
+        original = (lib / "SSIS-001.mp4").read_bytes()
+        self.download("SSIS-001 副本", "movie.mp4")
+        other = self.root / "downloads" / "SSIS-001 副本"
+        (other / "movie.mp4").write_bytes(b"second-source-is-longer")
+        run = engine.run_once()
+        self.assertEqual((run["waiting"], run["done"], run["failed"]), (1, 0, 0))
+        second_row = next(r for r in engine.status()["items"] if r["name"] == "SSIS-001 副本")
+        self.assertEqual(second_row["status"], "choice_required")
+        self.assertEqual([o["value"] for o in second_row["choice"]["options"]],
+                         ["use_source", "keep_library"])
+        self.assertIn("另一个下载文件夹", second_row["reason"])
+        self.assertEqual((lib / "SSIS-001.mp4").read_bytes(), original)
+        self.assertEqual((folder / "movie.mp4").read_bytes(), b"video-movie.mp4")
 
     def test_feiniu_legacy_single_is_kept_when_second_version_arrives(self):
         self.config["bindings"][0]["media_profile"] = "feiniu"

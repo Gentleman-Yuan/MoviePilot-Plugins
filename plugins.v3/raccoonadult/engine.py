@@ -4807,6 +4807,8 @@ class ScrapeEngine:
                 continue
             if os.path.normcase(os.path.abspath(lib_dir)) == target_key:
                 existing_rows.append((key, row))
+        existing_keys = {key for key, _row in existing_rows}
+        same_source = bool(existing_keys) and existing_keys == {entry.key}
         existing: List[Dict[str, Any]] = []
         existing_ids = []
         for path, size in _library_videos(target):
@@ -4820,7 +4822,14 @@ class ScrapeEngine:
         active_peers = [peer for peer in peers if peer.key != entry.key]
         if not existing and not active_peers:
             return None, plan, ""
-        if existing and same_identity and not active_peers:
+        # A partial delivery from this same source is idempotent.  Once a done
+        # row from another download folder exists, even an identical inode must
+        # go through the choice prompt instead of being silently accepted.
+        if existing and same_identity and (not existing_keys or same_source) and not active_peers:
+            return None, plan, ""
+        # 同一个下载文件夹（同一个 entry.key）里新增或替换的版本直接追加；
+        # 只有其它下载文件夹里再次出现同番号才是重复下载，必须让用户选择。
+        if existing and same_source and not active_peers:
             return None, plan, ""
         options: List[Dict[str, str]] = [{
             "value": "use_source",
@@ -4836,7 +4845,8 @@ class ScrapeEngine:
         incoming_sizes = "、".join(f"{row['name']}（{row['size']} 字节）" for row in incoming)
         if existing:
             existing_sizes = "、".join(f"{row['name']}（{row['size']} 字节）" for row in existing)
-            reason = (f"番号 {code} 的媒体库已有视频：{existing_sizes}；"
+            source_hint = "当前下载文件夹" if same_source else "另一个下载文件夹"
+            reason = (f"番号 {code} 在{source_hint}又出现了新下载，媒体库已有视频：{existing_sizes}；"
                       f"新下载源为：{incoming_sizes}。文件大小或文件身份不同，"
                       "无法自动判断应保留哪一个，请选择“使用此下载源替换媒体库”或“保留媒体库现有版本”。")
         else:
@@ -5343,10 +5353,21 @@ class ScrapeEngine:
                         row["manifest_revision"] = MANIFEST_REVISION
             self.store.mutate(commit_manifests)
 
-        # Same-code candidates are appended as additional versions instead of
-        # stopping the whole work in a use_source/keep_library choice.  Old
-        # rows that already carry an explicit use_source decision keep their
-        # legacy replace behaviour for one last migration.
+        # Detect same-code candidates before any network lookup or file write.
+        # A single download folder (one entry.key) may contain several versions
+        # of the same code and is allowed to append them.  The same code in a
+        # different download folder is a duplicate delivery and must wait for
+        # the user to pick use_source or keep_library.
+        groups: Dict[Tuple[str, str], List[DownloadEntry]] = {}
+        for key, (entry, _manifest, _old) in active.items():
+            try:
+                code = code_for_entry(entry)
+                plan = plan_destination(entry.binding, entry, code)
+            except Exception:
+                continue
+            group_key = (os.path.normcase(os.path.abspath(plan.lib_dir)), code)
+            groups.setdefault(group_key, []).append(entry)
+
         wanted = set(only_keys) if only_keys is not None else None
         todo = []
         waiting = 0
@@ -5365,6 +5386,18 @@ class ScrapeEngine:
                     and decision.get("manifest") == manifest \
                     and decision.get("action") == "use_source":
                 todo.append((entry, manifest, old))
+                continue
+            try:
+                plan = plan_destination(entry.binding, entry, code)
+            except Exception:
+                todo.append((entry, manifest, old))
+                continue
+            group_key = (os.path.normcase(os.path.abspath(plan.lib_dir)), code)
+            peers = [peer for peer in groups.get(group_key, []) if peer.key != key]
+            choice, _plan, reason = self._build_choice(entry, code, items, peers)
+            if choice:
+                self._mark_choice(entry, manifest, code, choice, reason)
+                waiting += 1
                 continue
             todo.append((entry, manifest, old))
         def _scan_order(item):
