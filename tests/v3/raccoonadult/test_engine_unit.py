@@ -1146,7 +1146,7 @@ class EngineCase(unittest.TestCase):
         item = engine.status()["items"][0]
         self.assertEqual(item["status"], "done")
         self.assertEqual(item["stage"], "手动匹配完成")
-        self.assertEqual(item["title"], "示例作品")
+        self.assertEqual(item["title"], "MIDA-649 示例作品")
         self.assertEqual(item["code"], "MIDA-649")
         self.assertFalse((folder / "unexpected").exists())
         linked = self.root / "library" / "MIDA-649" / "MIDA-649.mp4"
@@ -3310,7 +3310,7 @@ class SummaryEnrichmentTest(EngineCase):
             meta, types.SimpleNamespace(files=("/dl/SSIS-001.mp4",)), "SSIS-001")
         self.assertEqual(out["plot"], "统一清洗翻译后的中文简介。")
         self.assertEqual((out["title"], out["source"], out["director"]),
-                         ("Original Title", "javdb", "导演"))
+                         ("SSIS-001 Original Title", "javdb", "导演"))
         self.assertEqual(out["actors"], ["演员甲"])
         self.assertEqual(client.cache_calls, [])
         self.assertGreater(len(client.translate_calls), 0)
@@ -3327,7 +3327,7 @@ class SummaryEnrichmentTest(EngineCase):
         out = engine._prepare_meta(
             meta, types.SimpleNamespace(files=("/dl/SSIS-001.mp4",)), "SSIS-001")
         self.assertEqual(out["plot"], "缓存补全并翻译的中文简介。")
-        self.assertEqual((out["source"], out["title"]), ("javdb", "Original Title"))
+        self.assertEqual((out["source"], out["title"]), ("javdb", "SSIS-001 Original Title"))
         self.assertEqual(len(client.cache_calls), 1)
         self.assertEqual(client.cache_calls[0][0], "SSIS-001")
         self.assertEqual(len(client.translate_calls), 1)
@@ -3356,7 +3356,7 @@ class SummaryEnrichmentTest(EngineCase):
         self.assertEqual(writer.call_count, 1)
         written = writer.call_args.args[2]
         self.assertEqual(written["plot"], "普通巡检自动补全的中文简介。")
-        self.assertEqual(written["title"], "Original Title")
+        self.assertEqual(written["title"], "SSIS-001 Original Title")
         self.assertGreater(len(client.translate_calls), 0)
         self.assertEqual(client.cache_calls, [])
         row = engine.store.snapshot()["items"][key]
@@ -3494,14 +3494,14 @@ class SummaryEnrichmentTest(EngineCase):
         self.assertEqual((run["summary_attempted"], run["summary_updated"]), (0, 0))
         written = writer.call_args.args[2]
         self.assertEqual(written["plot"], "新刮削即翻译的中文简介。")
-        self.assertEqual(written["title"], "Original JavDB Title")
+        self.assertEqual(written["title"], "SSIS-001 Original JavDB Title")
         self.assertGreater(len(client.translate_calls), 0)
         for bad in ("<p>", "<script>", "AbCd", "カート"):
             self.assertNotIn(bad, client.translate_calls[0][0])
         row = engine.status()["items"][0]
         stored = engine.store.snapshot()["items"][row["key"]]
         self.assertEqual((stored["meta"]["source"], stored["title"]),
-                         ("javdb", "Original JavDB Title"))
+                         ("javdb", "SSIS-001 Original JavDB Title"))
         self.assertEqual(stored["summary_enrich_status"], "translated")
         self.assertEqual(stored["summary_enriched_at"], 10000)
         self.assertEqual(stored["meta"]["plot"], "新刮削即翻译的中文简介。")
@@ -3874,7 +3874,7 @@ class TitleLocalizationTest(EngineCase):
 
         def seed(state):
             state["items"][key]["meta"].update(
-                title="已有中文标题", plot="English original plot.",
+                title="SSIS-001 已有中文标题", plot="English original plot.",
                 source="javbus")
             return True
 
@@ -3894,10 +3894,135 @@ class TitleLocalizationTest(EngineCase):
                           result["attempted"]), (0, 0, 1, 0))
         self.assertEqual(result["results"][0]["status"], "title_only")
         row = engine.store.snapshot()["items"][key]
-        self.assertEqual(row["meta"]["title"], "已有中文标题")
+        self.assertEqual(row["meta"]["title"], "SSIS-001 已有中文标题")
         self.assertEqual(row["meta"]["plot"], "English original plot.")
         self.assertNotIn("summary_enriched_at", row)
         writer.assert_not_called()
+
+    def test_number_first_title_applies_to_all_catalogue_sources(self):
+        self.config.update(translation_mode="title",
+                           translation_engine="googlefree")
+        engine, translator = self._engine({"WELCOME BACK": "欢迎回来"})
+        for source in ("metatube", "javdb", "javbus"):
+            with self.subTest(source=source):
+                out = engine._prepare_meta(
+                    {"source": source, "title": "WELCOME BACK 吉高宁々",
+                     "actors": ["演员甲"], "tags": ["剧情"]},
+                    types.SimpleNamespace(files=("/dl/SNOS-491.mp4",)),
+                    "SNOS-491")
+                self.assertEqual(out["title"], "SNOS-491 欢迎回来 吉高宁宁")
+        self.assertTrue(translator.calls)
+
+    def test_title_number_is_not_duplicated_and_missing_template_number_is_added(self):
+        self.config.update(enable_template=True, name_template="{title}")
+        engine = self.engine(FakeClient([FOUND]))
+        features = engine_mod.normalize_features(self.config)
+        meta = {"source": "javdb", "title": "SSIS-001 SSIS001 标题"}
+        self.assertEqual(
+            engine._strip_title_number(
+                "SSIS-001 SSIS001 标题", "SSIS-001", "SSIS001"),
+            "标题")
+        self.assertEqual(
+            engine._strip_title_number("SSIS-0012 标题", "SSIS-001"),
+            "SSIS-0012 标题")
+        self.assertEqual(
+            engine._render_title(meta["title"], meta, "SSIS-001", features),
+            "SSIS-001 标题")
+        self.assertEqual(
+            engine._render_title("纯标题", meta, "SSIS-001", features),
+            "SSIS-001 纯标题")
+
+    def test_title_prefix_uses_full_stored_code_over_provider_alias(self):
+        self.config.update(enable_template=True, name_template="{title}")
+        engine = self.engine(FakeClient([FOUND]))
+        features = engine_mod.normalize_features(self.config)
+        cases = (
+            ("FC2-PPV-5030655", "FC2-5030655", "5030655", "示例标题"),
+            ("259LUXU-891", "LUXU-891", "259luxu-891", "示例标题"),
+        )
+        for code, alias, movie_id, body in cases:
+            with self.subTest(code=code):
+                meta = {"source": "metatube", "metatube_number": alias,
+                        "metatube_movie_id": movie_id}
+                expected = f"{code} {body}"
+                self.assertEqual(
+                    engine._render_title(f"{alias} {body}", meta, code, features),
+                    expected)
+                self.assertEqual(
+                    engine._render_title(expected, meta, code, features),
+                    expected)
+
+    def test_title_only_refresh_repairs_missing_number_without_translating(self):
+        initial, _folder, key, _library = self.complete()
+
+        def seed(state):
+            state["items"][key]["meta"].update(
+                title="已有中文标题", plot="已有中文简介。", source="javbus")
+            state["items"][key]["title"] = "已有中文标题"
+            # A recently successful synopsis refresh must not put the local
+            # deterministic title repair into a seven-day cooldown.
+            state["items"][key]["summary_enriched_at"] = self.now
+            state["items"][key]["summary_enrich_status"] = "translated"
+            return True
+
+        self.assertTrue(initial.store.mutate(seed))
+        self.config.update(translation_mode="title",
+                           translation_engine="googlefree")
+
+        class Translator:
+            def translate(self, text, **kwargs):
+                raise AssertionError("仅缺番号时不应调用翻译")
+
+        engine = self.engine(Translator())
+        with patch.object(artwork, "prepare_actor_thumbs", return_value=({}, [])), \
+             patch.object(artwork, "write_metadata_files") as writer:
+            result = engine.refresh_summaries(keys=[key])
+        self.assertTrue(result["success"])
+        self.assertEqual((result["updated"], result["failed"]), (1, 0))
+        self.assertEqual(result["results"][0]["status"], "title_localized")
+        row = engine.store.snapshot()["items"][key]
+        self.assertEqual(row["meta"]["title"], "SSIS-001 已有中文标题")
+        self.assertEqual(row["title"], "SSIS-001 已有中文标题")
+        self.assertEqual(row["meta"]["plot"], "已有中文简介。")
+        self.assertEqual(writer.call_args.args[2]["title"],
+                         "SSIS-001 已有中文标题")
+
+    def test_title_prefix_repair_bypasses_translation_cooldown_for_provider_alias(self):
+        code = "FC2-PPV-5030655"
+        old_title = "FC2-5030655 FIGURE STAR 示例"
+        expected = "FC2-PPV-5030655 FIGURE STAR 示例"
+        initial, _folder, key, _library = self.complete(code)
+
+        def seed(state):
+            row = state["items"][key]
+            row["title"] = old_title
+            row["meta"].update(
+                title=old_title, plot="已有中文简介。", source="metatube",
+                metatube_number="FC2-5030655", metatube_movie_id="5030655")
+            row["summary_enriched_at"] = self.now
+            row["summary_enrich_status"] = "translated"
+            return True
+
+        self.assertTrue(initial.store.mutate(seed))
+        self.config.update(translation_mode="title",
+                           translation_engine="googlefree")
+
+        class Translator:
+            def translate(self, text, **kwargs):
+                return text
+
+        engine = self.engine(Translator())
+        with patch.object(artwork, "prepare_actor_thumbs", return_value=({}, [])), \
+             patch.object(artwork, "write_metadata_files") as writer:
+            result = engine.refresh_summaries(keys=[key])
+        self.assertTrue(result["success"])
+        self.assertEqual((result["updated"], result["failed"],
+                          result["skipped"]), (1, 0, 0))
+        self.assertEqual(result["results"][0]["status"], "title_localized")
+        row = engine.store.snapshot()["items"][key]
+        self.assertEqual(row["meta"]["title"], expected)
+        self.assertEqual(row["title"], expected)
+        self.assertEqual(writer.call_args.args[2]["title"], expected)
 
 
 class ChoiceFlowTest(unittest.TestCase):

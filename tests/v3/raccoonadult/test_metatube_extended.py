@@ -177,9 +177,8 @@ class ExtendedPrepareMetaTest(unittest.TestCase):
         self.assertEqual(client.calls, [("abc123", "AVBASE")])
 
     def test_non_metatube_sources_keep_fields_but_receive_universal_synopsis_hygiene(self):
-        # Title templates, actor remapping and MetaTube feature switches stay
-        # provider-specific.  Cleaning and configured synopsis translation are
-        # universal, including rows scraped before those options were enabled.
+        # Number-first titles (and title translation) are universal too, while
+        # actor remapping and MetaTube feature switches stay provider-specific.
         class Translator:
             def translate(self, text, **kwargs):
                 return "翻译后的中文简介。"
@@ -192,7 +191,7 @@ class ExtendedPrepareMetaTest(unittest.TestCase):
                 "plot": "<p>日本語の紹介です。</p><script>junk()</script>"}
         out = engine._prepare_meta(
             meta, types.SimpleNamespace(files=("/dl/ABC-123.mp4",)), "ABC-123")
-        self.assertEqual(out["title"], "Original")
+        self.assertEqual(out["title"], "ABC-123 翻译后的中文简介。")
         self.assertEqual(out["source"], "javdb")
         self.assertEqual(out["director"], "导演")
         self.assertEqual(out["plot"], "翻译后的中文简介。")
@@ -201,7 +200,7 @@ class ExtendedPrepareMetaTest(unittest.TestCase):
         cleaned = self._engine(enable_template=True)._prepare_meta(
             meta, types.SimpleNamespace(files=("/dl/ABC-123.mp4",)), "ABC-123")
         self.assertEqual(cleaned["plot"], "日本語の紹介です。")
-        self.assertEqual(cleaned["title"], "Original")
+        self.assertEqual(cleaned["title"], "ABC-123 Original")
 
 
 class _FakeMeta:

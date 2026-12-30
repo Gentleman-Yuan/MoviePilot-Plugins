@@ -2414,6 +2414,78 @@ class ScrapeEngine:
         item["localization"] = "partial" if pending else "complete"
         return item
 
+    @staticmethod
+    def _title_number_pattern(number: str):
+        """Compile a tolerant leading-number pattern for a catalogue code."""
+        tokens = [token for token in re.split(r"[^A-Za-z0-9]+", str(number or ""))
+                  if token]
+        if not tokens:
+            return None
+        return re.compile(
+            r"^\s*" + r"[\s._-]*".join(re.escape(token) for token in tokens)
+            + r"(?![A-Za-z0-9])", re.IGNORECASE)
+
+    @classmethod
+    def _strip_title_number(cls, title: Any, *numbers: Any) -> str:
+        """Remove one or more leading code aliases without touching the title."""
+        value = str(title or "").strip()
+        patterns = []
+        seen = set()
+        for number in numbers:
+            raw = str(number or "").strip()
+            key = "".join(char for char in raw.casefold() if char.isalnum())
+            if not raw or not key or key in seen:
+                continue
+            seen.add(key)
+            pattern = cls._title_number_pattern(raw)
+            if pattern is not None:
+                patterns.append((len(key), pattern))
+        patterns.sort(key=lambda item: item[0], reverse=True)
+        changed = True
+        while value and changed:
+            changed = False
+            for _length, pattern in patterns:
+                match = pattern.match(value)
+                if match is None:
+                    continue
+                value = value[match.end():].lstrip(" \t\r\n\u3000:：-–—_|/")
+                changed = True
+                break
+        return value.strip()
+
+    def _render_title(self, title: Any, meta: Dict[str, Any], code: str,
+                      features: Dict[str, Any]) -> str:
+        """Render a number-first title for every catalogue source.
+
+        The catalogue code is the identity shown to the user.  A provider can
+        return a shorter alias (``LUXU-891`` for ``259LUXU-891``, or
+        ``FC2-5030655`` for ``FC2-PPV-5030655``); use the full stored code as
+        the prefix and strip those aliases to avoid duplicating a number.
+        """
+        stored_code = str(code or "").strip()
+        number = stored_code or str(
+            template_values(meta, code).get("number") or "").strip()
+        aliases = (number, stored_code, meta.get("metatube_number"),
+                   meta.get("metatube_movie_id"))
+        base = self._strip_title_number(title, *aliases)
+        values_meta = dict(meta)
+        values_meta["title"] = base
+        values = template_values(values_meta, code)
+        values["number"] = number
+        template = (features["name_template"] if features["enable_template"]
+                    else DEFAULT_NAME_TEMPLATE)
+        rendered = str(render_template(template, values) or "").strip()
+        if not number:
+            return self._strip_title_number(rendered, *aliases)
+        if not rendered:
+            return number
+        starts_with_number = any(
+            pattern is not None and pattern.match(rendered)
+            for pattern in (self._title_number_pattern(alias) for alias in aliases))
+        if starts_with_number:
+            return rendered
+        return f"{number} {rendered}".strip()
+
     def _prepare_meta(self, meta: Dict[str, Any], entry: DownloadEntry,
                       code: str, *,
                       diagnostics: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
@@ -2423,7 +2495,8 @@ class ScrapeEngine:
         every source uses them for newly scraped works and later maintenance.
         Translation only ever changes the title and synopsis; performer,
         studio, label, series, director and genre fields remain verbatim.
-        Title/template and other feature switches remain MetaTube-only.
+        Title translation and number-first templates apply to every source.
+        The remaining provider-specific feature switches stay MetaTube-only.
         """
         out = copy.deepcopy(dict(meta or {}))
         cache_state: Optional[Dict[str, str]] = {} if diagnostics is not None else None
@@ -2442,45 +2515,48 @@ class ScrapeEngine:
         if diagnostics is not None:
             diagnostics["summary_cache_error"] = str(
                 (cache_state or {}).get("summary_cache_error") or "")
-        if source != "metatube":
-            self._prepare_plot(out, code)
-            return out
         original_title = str(out.get("original_title") or "").strip()
         raw_title = str(out.get("title") or "").strip()
-        if features["enable_real_actor_names"]:
-            real_names = self._real_actor_names(out)
-            if real_names:
-                out["actors"] = real_names
-        if features["enable_title_substitution"] and raw_title:
-            replaced_title = apply_substitutions(
-                raw_title, features["title_substitution_table"]) or raw_title
-            out["title"] = replaced_title
-            if replaced_title != raw_title and not original_title:
-                original_title = raw_title
-        if features["enable_actor_substitution"]:
-            actors = out.get("actors")
-            if isinstance(actors, str):
-                actors = [actors]
-            if isinstance(actors, (list, tuple)):
-                out["actors"] = [
-                    replaced for actor in actors
-                    for replaced in [apply_substitutions(
-                        actor, features["actor_substitution_table"])]
-                    if replaced
-                ]
-        if features["enable_genre_substitution"]:
-            genres = out.get("tags")
-            if isinstance(genres, str):
-                genres = [genres]
-            if isinstance(genres, (list, tuple)):
-                replaced = [
-                    value for genre in genres
-                    for value in [apply_substitutions(
-                        genre, features["genre_substitution_table"])]
-                    if value
-                ]
-                # Preserve order while avoiding duplicate genre tags.
-                out["tags"] = list(dict.fromkeys(replaced))
+        if not raw_title and original_title:
+            raw_title = original_title
+        raw_title = self._strip_title_number(
+            raw_title, code, out.get("metatube_number"))
+        out["title"] = raw_title
+        if source == "metatube":
+            if features["enable_real_actor_names"]:
+                real_names = self._real_actor_names(out)
+                if real_names:
+                    out["actors"] = real_names
+            if features["enable_title_substitution"] and raw_title:
+                replaced_title = apply_substitutions(
+                    raw_title, features["title_substitution_table"]) or raw_title
+                out["title"] = replaced_title
+                if replaced_title != raw_title and not original_title:
+                    original_title = raw_title
+            if features["enable_actor_substitution"]:
+                actors = out.get("actors")
+                if isinstance(actors, str):
+                    actors = [actors]
+                if isinstance(actors, (list, tuple)):
+                    out["actors"] = [
+                        replaced for actor in actors
+                        for replaced in [apply_substitutions(
+                            actor, features["actor_substitution_table"])]
+                        if replaced
+                    ]
+            if features["enable_genre_substitution"]:
+                genres = out.get("tags")
+                if isinstance(genres, str):
+                    genres = [genres]
+                if isinstance(genres, (list, tuple)):
+                    replaced = [
+                        value for genre in genres
+                        for value in [apply_substitutions(
+                            genre, features["genre_substitution_table"])]
+                        if value
+                    ]
+                    # Preserve order while avoiding duplicate genre tags.
+                    out["tags"] = list(dict.fromkeys(replaced))
 
         # Performer names and tags are displayed verbatim on the dashboard.
         # Localize the final values after real-name/substitution features so
@@ -2498,6 +2574,9 @@ class ScrapeEngine:
                     # the scrape when a translation engine is unavailable.
                     self._log(f"{code}：标题翻译失败，保留原文（{exc}）", "warning")
                     translated = ""
+                if translated:
+                    translated = self._strip_title_number(
+                        translated, code, out.get("metatube_number")).strip()
                 if translated and translated != current:
                     if not original_title:
                         original_title = current
@@ -2510,27 +2589,30 @@ class ScrapeEngine:
         # Mirror the official MetaTube provider: templates are always
         # rendered; EnableTemplate selects custom templates versus the
         # official defaults, rather than disabling templating altogether.
-        values = template_values(out, code)
-        name_template = (features["name_template"] if features["enable_template"]
-                         else DEFAULT_NAME_TEMPLATE)
-        tagline_template = (features["tagline_template"] if features["enable_template"]
-                            else DEFAULT_TAGLINE_TEMPLATE)
-        rendered_name = render_template(name_template, values)
+        rendered_name = self._render_title(
+            str(out.get("title") or "").strip(), out, code, features)
         current = str(out.get("title") or "").strip()
         if rendered_name and rendered_name != current:
             if not original_title and current:
                 original_title = current
             out["title"] = rendered_name
             out.pop("title_zh", None)
-        rendered_tagline = render_template(tagline_template, values)
-        if rendered_tagline:
-            out["tagline"] = rendered_tagline
-        else:
-            out.pop("tagline", None)
+        if source == "metatube":
+            values = template_values(out, code)
+            tagline_template = (features["tagline_template"]
+                                if features["enable_template"]
+                                else DEFAULT_TAGLINE_TEMPLATE)
+            rendered_tagline = render_template(tagline_template, values)
+            if rendered_tagline:
+                out["tagline"] = rendered_tagline
+            else:
+                out.pop("tagline", None)
 
         if original_title:
             out["original_title"] = original_title
 
+        if source != "metatube":
+            return out
         if not features["enable_collections"]:
             out.pop("series", None)
         if not features["enable_trailers"]:
@@ -3150,11 +3232,31 @@ class ScrapeEngine:
                 old_is_chinese = bool(old_plot) and is_chinese_plot(old_plot)
                 old_plot_ready = (bool(old_plot) and not needs_translation(old_plot)
                                   and old_is_chinese)
+                code = str(row.get("code") or "").strip()
                 old_title = str(old_meta.get("title") or "").strip()
-                title_pending = bool(
-                    old_title
-                    and features["translation_mode"] in ("title", "both")
-                    and self._title_needs_localization(old_title))
+                title_mode = features["translation_mode"] in ("title", "both")
+                title_base = self._strip_title_number(
+                    old_title, code, old_meta.get("metatube_number"))
+                title_translation_needed = bool(
+                    old_title and title_base and title_mode
+                    and self._title_needs_localization(title_base))
+                title_repair_needed = bool(
+                    old_title and self._render_title(
+                        title_base, old_meta, code, features) != old_title)
+                full_number_pattern = self._title_number_pattern(code)
+                has_full_number = bool(
+                    old_title and full_number_pattern is not None
+                    and full_number_pattern.match(old_title))
+                title_pending = title_translation_needed or title_repair_needed
+                # Adding/replacing the stored catalogue code is a local,
+                # deterministic rewrite.  It must not be held back for days
+                # by a successfully refreshed synopsis or a translation
+                # cooldown left on the old title.  A provider alias containing
+                # Latin words can still need translation, but the missing
+                # final prefix is independent of that translation and should
+                # be repaired in the same pass.
+                local_title_repair = title_repair_needed and (
+                    not title_translation_needed or not has_full_number)
                 title_only = features["translation_mode"] == "title"
                 if title_only and not title_pending:
                     skipped += 1
@@ -3174,7 +3276,7 @@ class ScrapeEngine:
                                     "message": "简介已是中文，保留原文"})
                     continue
                 checked_at = int(row.get("summary_enriched_at") or 0)
-                if not force and checked_at:
+                if not force and checked_at and not local_title_repair:
                     bad = row.get("summary_enrich_status") in (
                         "translation_failed", "error")
                     if now - checked_at < (6 * 3600 if bad else 7 * 86400):
@@ -3189,7 +3291,6 @@ class ScrapeEngine:
                 if attempted >= max_rows:
                     break
                 attempted += 1
-                code = str(row.get("code") or "").strip()
                 try:
                     binding = self._binding_for_row(compiled, row)
                     lib_dir = row.get("lib_dir")
@@ -3200,20 +3301,23 @@ class ScrapeEngine:
                     stems = _row_library_stems(row, lib_dir, binding.library_root)
                     if not stems:
                         raise EngineError("记录中缺少可验证的视频文件名")
-                    title_changed = False
-                    localized_title = old_title
                     title_error: Optional[EngineError] = None
-                    if title_pending:
+                    candidate = copy.deepcopy(old_meta)
+                    normalized_title = title_base
+                    if title_translation_needed:
                         try:
-                            localized = self._localize_title(old_title).strip()
-                            if localized and localized != old_title:
-                                localized_title = localized
-                                title_changed = True
+                            localized = self._localize_title(title_base).strip()
                         except EngineError as exc:
                             title_error = exc
-                    candidate = copy.deepcopy(old_meta)
+                            localized = ""
+                        localized = self._strip_title_number(
+                            localized, code, candidate.get("metatube_number")).strip()
+                        if localized:
+                            normalized_title = localized
+                    candidate["title"] = self._render_title(
+                        normalized_title, candidate, code, features)
+                    title_changed = candidate["title"] != old_title
                     if title_changed:
-                        candidate["title"] = localized_title
                         if not str(candidate.get("original_title") or "").strip():
                             candidate["original_title"] = old_title
                         candidate.pop("title_zh", None)
