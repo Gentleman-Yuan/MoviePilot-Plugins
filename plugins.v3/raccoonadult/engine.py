@@ -104,6 +104,32 @@ def _download_hashes_for_source(
     return hashes
 
 
+def _linked_deletion_guard_plugins() -> List[str]:
+    """Return enabled sibling plugins that turn media-library deletes into
+    download-source deletes.
+
+    ScrapeFileClean watches the library for deleted videos, removes every
+    hardlink of the same inode, and broadcasts ``DownloadFileDeleted``.
+    Our own cleanup of an unreferenced version copy then looks exactly like
+    a user deleting the source, so the whole work (including its torrent)
+    can be removed.  When such a plugin is active, keep our automatic video
+    cleanup hands-off instead of unlinking anything in the library.
+    """
+    try:
+        from app.sdk.plugin.manager import PluginManager
+        manager = PluginManager()
+    except Exception:  # 纯单元测试或插件管理器尚未装配
+        return []
+    active: List[str] = []
+    for plugin_id in ("ScrapeFileClean",):
+        try:
+            if manager.get_plugin_state(plugin_id):
+                active.append(plugin_id)
+        except Exception:
+            continue
+    return active
+
+
 def _notify_download_file_deleted(src: str) -> None:
     """下载源删除后通知 MoviePilot（下载器助手据此删种）。
 
@@ -6586,6 +6612,8 @@ class ScrapeEngine:
         cleanup failures: the new delivery is already complete.
         """
         removed_video = False
+        retained_video = 0
+        guard_plugins = _linked_deletion_guard_plugins()
         lib_dir = os.path.normpath(plan.lib_dir)
         # Companion cleanup is based on the *old* video stem.  When only the
         # container changes (mp4 -> mkv) that is also the new stem, so guard
@@ -6637,9 +6665,14 @@ class ScrapeEngine:
             target = os.path.join(lib_dir, normal)
             if os.path.abspath(target) in protected:
                 continue
+            ext = os.path.splitext(target)[1].lower()
+            if ext in VIDEO_EXTS and guard_plugins:
+                # Never unlink library videos while a sibling plugin turns
+                # that unlink into a source-file deletion cascade.
+                retained_video += 1
+                continue
             if not unlink_owned(target):
                 continue
-            ext = os.path.splitext(target)[1].lower()
             if ext in VIDEO_EXTS:
                 removed_video = True
                 stem = target[:-len(ext)]
@@ -6653,6 +6686,12 @@ class ScrapeEngine:
             # Leaving a series descriptor next to a now-single movie makes
             # scanners keep interpreting the folder as a TV show.
             unlink_owned(os.path.join(lib_dir, "tvshow.nfo"))
+        if retained_video:
+            self._log(
+                f"{code or os.path.basename(lib_dir)}：检测到 "
+                f"{'、'.join(guard_plugins)} 已启用，保留 {retained_video} 个"
+                "被新交付替换的旧视频，跳过会触发源文件联动清理的自动删除",
+                "warning")
 
     def _remove_orphan_version_copies(self, binding: Binding, lib_dir: str,
                                       code: str, referenced_rels: Iterable[str],
@@ -6708,12 +6747,17 @@ class ScrapeEngine:
         if not live_ids:
             return 0
         removed = 0
+        retained_linked = 0
+        guard_plugins = _linked_deletion_guard_plugins()
         for path, _size in _library_videos(lib_dir):
             stem = os.path.splitext(os.path.basename(path))[0]
             if version_re.match(stem) is None:
                 continue
             absolute = os.path.abspath(path)
             if absolute in referenced:
+                continue
+            if guard_plugins:
+                retained_linked += 1
                 continue
             try:
                 info = os.lstat(path)
@@ -6749,4 +6793,9 @@ class ScrapeEngine:
                               "warning")
         if removed:
             self._log(f"{code}：已清理 {removed} 个未引用的同内容重复版本副本", "info")
+        if retained_linked:
+            self._log(
+                f"{code}：检测到 {'、'.join(guard_plugins)} 已启用，保留 "
+                f"{retained_linked} 个同内容重复版本副本，跳过会触发源文件"
+                "联动清理的自动删除", "warning")
         return removed

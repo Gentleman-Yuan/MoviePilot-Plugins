@@ -3990,6 +3990,67 @@ class ChoiceFlowTest(unittest.TestCase):
         self.assertTrue(live.exists())
         self.assertTrue((lib / "SSIS-001 - 版本1.mp4").exists())
 
+    def test_scrape_file_clean_guard_keeps_unreferenced_version_copy(self):
+        engine, folder, key, lib = self.complete()
+        self._replace_source(folder, b"new-version-bytes")
+        patches = self._artwork()
+        with patches[0], patches[1], patches[2], patches[3]:
+            self.assertEqual(engine.run_once()["done"], 1)
+        live = lib / "SSIS-001 - 版本2.mp4"
+        ghost = lib / "SSIS-001 - 版本3.mp4"
+        os.link(live, ghost)
+        ghost.with_suffix(".nfo").write_bytes(b"ghost-sidecar")
+        patches = self._artwork()
+        with patch.object(engine_mod, "_linked_deletion_guard_plugins",
+                          return_value=["ScrapeFileClean"]), \
+             patches[0], patches[1], patches[2], patches[3]:
+            run = engine.run_once()
+        self.assertEqual((run["waiting"], run["done"], run["failed"]), (0, 0, 0))
+        # ScrapeFileClean would turn this unlink into a source-deletion
+        # cascade; the guard keeps the duplicate (and its sidecar) intact.
+        self.assertTrue(ghost.exists())
+        self.assertEqual(ghost.with_suffix(".nfo").read_bytes(), b"ghost-sidecar")
+        self.assertTrue(live.exists())
+
+    def test_scrape_file_clean_guard_keeps_stale_video_on_replaced_delivery(self):
+        engine = self.engine(FakeClient([FOUND]))
+        lib = self.root / "library" / "SSIS-001"
+        lib.mkdir(parents=True)
+        stale = lib / "SSIS-001.mp4"
+        stale.write_bytes(b"old-delivery")
+        stale.with_suffix(".nfo").write_bytes(b"old-nfo")
+        plan = types.SimpleNamespace(
+            lib_dir=str(lib), dest_rels={}, stems=(), episode_map=None)
+        with patch.object(engine_mod, "_linked_deletion_guard_plugins",
+                          return_value=["ScrapeFileClean"]):
+            engine._remove_stale_delivery(
+                plan, str(self.root / "library"), {"SSIS-001.mp4"},
+                code="SSIS-001")
+        self.assertEqual(stale.read_bytes(), b"old-delivery")
+        self.assertEqual(stale.with_suffix(".nfo").read_bytes(), b"old-nfo")
+
+    def test_linked_deletion_guard_queries_plugin_manager(self):
+        class FakeManager:
+            def get_plugin_state(self, pid):
+                return pid == "ScrapeFileClean"
+
+        manager_module = types.ModuleType("app.sdk.plugin.manager")
+        manager_module.PluginManager = FakeManager
+        app = types.ModuleType("app")
+        sdk = types.ModuleType("app.sdk")
+        plugin = types.ModuleType("app.sdk.plugin")
+        app.__path__ = []
+        sdk.__path__ = []
+        plugin.__path__ = []
+        app.sdk = sdk
+        sdk.plugin = plugin
+        plugin.manager = manager_module
+        with patch.dict(sys.modules, {
+                "app": app, "app.sdk": sdk, "app.sdk.plugin": plugin,
+                "app.sdk.plugin.manager": manager_module}):
+            self.assertEqual(engine_mod._linked_deletion_guard_plugins(),
+                             ["ScrapeFileClean"])
+
     def test_feiniu_legacy_single_is_kept_when_second_version_arrives(self):
         self.config["bindings"][0]["media_profile"] = "feiniu"
         engine, folder, key, lib = self.complete()
