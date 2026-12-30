@@ -246,6 +246,66 @@ class PlaceMetatubeCoverTest(TempDirCase):
             self.assertEqual(fh.read(), old)
         self.assertFalse(os.path.lexists(stem + ".jpg"))
 
+    def test_legacy_folder_cleanup_never_unlinks_live_name(self):
+        lib_dir = self.make_lib()
+        stem = os.path.join(lib_dir, "ABC-123")
+        live = stem + ".jpg"
+        legacy = os.path.join(lib_dir, "folder.jpg")
+        with open(live, "wb") as fh:
+            fh.write(b"live-art")
+        os.link(live, legacy)
+        unlinked = []
+        real_unlink = os.unlink
+
+        def record_unlink(path, *args, **kwargs):
+            unlinked.append(path)
+            return real_unlink(path, *args, **kwargs)
+
+        with mock.patch.object(artwork.os, "unlink",
+                               side_effect=record_unlink):
+            artwork._cleanup_feiniu_folder(lib_dir, self.root, "feiniu")
+        self.assertFalse(os.path.lexists(legacy))
+        self.assertTrue(os.path.isfile(live))
+        with open(live, "rb") as fh:
+            self.assertEqual(fh.read(), b"live-art")
+        self.assertEqual(len(unlinked), 1)
+        self.assertNotEqual(unlinked[0], legacy)
+        self.assertTrue(
+            os.path.basename(unlinked[0]).startswith(".raccoon-unlink-"))
+        self.assertEqual(
+            [name for name in os.listdir(lib_dir)
+             if name.startswith(".raccoon-unlink-")], [])
+
+    def test_preview_refresh_replaces_existing_fallback_art(self):
+        lib_dir = self.make_lib()
+        stem = os.path.join(lib_dir, "ABC-123")
+        with open(stem + "-poster.jpg", "wb") as fh:
+            fh.write(b"old-poster")
+        with open(stem + ".jpg", "wb") as fh:
+            fh.write(b"old-jacket")
+        for alias in ("poster.jpg", "folder.jpg"):
+            with open(os.path.join(lib_dir, alias), "wb") as fh:
+                fh.write(b"old-alias")
+        preview = jpeg_bytes((640, 480), (150, 140, 130))
+        with mock.patch.object(
+                artwork, "_preview_poster",
+                return_value=(preview, "original-preview", {})) as pick:
+            source = artwork.place_preview_poster(
+                None, lib_dir, [stem], self.root, "emby",
+                previews=["https://example.invalid/preview.jpg"],
+                refresh_existing=True)
+        self.assertEqual(source, "original-preview")
+        pick.assert_called_once()
+        with open(stem + "-poster.jpg", "rb") as fh:
+            self.assertEqual(fh.read(), preview)
+        self.assertFalse(os.path.lexists(stem + ".jpg"))
+        for alias in ("poster.jpg", "folder.jpg"):
+            path = os.path.join(lib_dir, alias)
+            with open(path, "rb") as fh:
+                self.assertEqual(fh.read(), preview)
+            self.assertEqual(os.stat(path).st_ino,
+                             os.stat(stem + "-poster.jpg").st_ino)
+
     def test_generated_special_never_anchors_emby_folder_cover_even_when_listed_first(self):
         lib_dir = self.make_lib("FC2-PPV-4818123")
         special = os.path.join(lib_dir, "FC2-PPV-4818123 - 特典1")
@@ -609,6 +669,39 @@ class OfficialCoverPosterTest(unittest.TestCase):
         detect.assert_called_once_with(cover)
         detail.assert_called_once_with(cover, "ABC-123", None)
 
+    def test_unknown_face_state_with_positive_wrap_still_crops(self):
+        """No onnxruntime means detect_faces is None, not []; a
+        positively located wrap must still yield its front panel."""
+        cover = jpeg_bytes((800, 565), (120, 130, 140))
+        poster = jpeg_bytes((396, 565), (70, 80, 90))
+        with mock.patch.object(artwork, "detect_faces",
+                               return_value=None) as detect, \
+                mock.patch.object(
+                    artwork._metadata, "jacket_layout",
+                    return_value={"suspect": False, "front_left": 404,
+                                  "confident": True, "estimated": False}), \
+                mock.patch.object(artwork._metadata, "front_panel_left",
+                                  return_value=(404, True)), \
+                mock.patch.object(
+                    artwork, "build_poster_detail",
+                    return_value=(poster, "wrap",
+                                  {"window": [404, 800],
+                                   "panel_confident": True})) as detail:
+            result = artwork._official_cover_poster(cover, "START-664")
+        self.assertEqual(result, (poster, "wrap"))
+        detect.assert_called_once_with(cover)
+        detail.assert_called_once_with(cover, "START-664", None)
+
+    def test_confident_panel_skips_redundant_spine_veto(self):
+        detail = {}
+        with mock.patch.object(
+                artwork._metadata, "poster_spine_veto") as veto:
+            result = artwork._metadata._veto_checked(
+                b"poster-bytes", "wrap", (432, 800), detail, trusted=True)
+        self.assertEqual(result, (b"poster-bytes", "wrap", (432, 800)))
+        self.assertIsNone(detail["veto"])
+        veto.assert_not_called()
+
 
 class FrameExtractionTest(TempDirCase):
     def _tools(self):
@@ -747,6 +840,46 @@ class FrameExtractionTest(TempDirCase):
         with open(stem + "-poster.jpg", "rb") as fh:
             self.assertEqual(fh.read(), b"existing-poster")
         with open(stem + ".jpg", "rb") as fh:
+            self.assertEqual(fh.read(), frame)
+
+    def test_frame_refresh_overwrites_existing_fallback_art(self):
+        lib_dir = self.make_lib()
+        stem = os.path.join(lib_dir, "ABC-123")
+        source_video = os.path.join(self.root, "source.mp4")
+        with open(source_video, "wb") as fh:
+            fh.write(b"video")
+        with open(stem + "-poster.jpg", "wb") as fh:
+            fh.write(b"old-poster")
+        frame = jpeg_bytes((640, 360), (150, 150, 150))
+
+        def runner(argv, timeout):
+            if os.path.basename(argv[0]) == "ffprobe":
+                return subprocess.CompletedProcess(argv, 0, b"1000.0\n", b"")
+            target = argv[argv.index("-y") + 1]
+            with open(target, "wb") as fh:
+                fh.write(frame)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        with self._tools(), \
+                mock.patch.object(artwork, "detect_faces", return_value=None):
+            result = artwork.extract_frame_poster(
+                source_video, lib_dir, [stem], self.root, "emby",
+                tool_runner=runner, refresh_existing=True)
+        self.assertEqual(result, {"face": False})
+        with open(stem + "-poster.jpg", "rb") as fh:
+            poster = fh.read()
+        self.assertNotEqual(poster, b"old-poster")
+        with mock.patch.object(artwork, "detect_faces", return_value=None):
+            expected = artwork._frame_poster_images(frame, None)
+        self.assertEqual(poster, expected[0])
+        self.assertFalse(os.path.lexists(stem + ".jpg"))
+        for alias in ("poster.jpg", "folder.jpg"):
+            path = os.path.join(lib_dir, alias)
+            with open(path, "rb") as fh:
+                self.assertEqual(fh.read(), poster)
+            self.assertEqual(os.stat(path).st_ino,
+                             os.stat(stem + "-poster.jpg").st_ino)
+        with open(stem + "-fanart.jpg", "rb") as fh:
             self.assertEqual(fh.read(), frame)
 
     def test_missing_tools_or_source_returns_none(self):

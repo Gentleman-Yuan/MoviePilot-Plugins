@@ -2101,8 +2101,10 @@ class ScrapeEngine:
                 self._log("手动匹配已停止，原记录保持不变")
                 return
             try:
-                poster = self._deliver(entry, plan, code, meta, attempts,
-                                       manifest, owned_rels=row.get("files") or {})
+                poster = self._deliver(
+                    entry, plan, code, meta, attempts, manifest,
+                    owned_rels=row.get("files") or {},
+                    refresh_artwork=bool(row.get("refresh_artwork")))
             except Exception as exc:
                 self._fail(entry, "整理入库",
                            str(exc) if isinstance(exc, EngineError)
@@ -2118,7 +2120,8 @@ class ScrapeEngine:
                          poster=poster or "", attempts=0, files=rel_files,
                          summary_cache_error=summary_diagnostics.get(
                              "summary_cache_error", ""),
-                         extra=self._delivered_stats(plan))
+                         extra={**self._delivered_stats(plan),
+                                "refresh_artwork": False})
             self._log(f"{entry.label} → {code}：手动匹配入库，标题《"
                       f"{_one_line(meta.get('title'), 80)}》"
                       + (f"，海报 {poster}" if poster else ""))
@@ -3734,6 +3737,7 @@ class ScrapeEngine:
                 row["updated_at"] = now
                 row["retryable"] = False
                 row["retry_manifest"] = ""
+                row["refresh_artwork"] = True
                 changed += 1
             return changed
 
@@ -4686,7 +4690,7 @@ class ScrapeEngine:
             # rewriting its source alias and producing a fresh manifest.
             for field in ("library_layout", "cover_refreshed_at", "cover_source",
                           "cover_managed_by", "cover_pipeline_rev",
-                          "cover_fingerprint",
+                          "cover_fingerprint", "refresh_artwork",
                           "summary_enriched_at", "summary_enrich_status",
                           "summary_enrich_error"):
                 if field in old and field not in row:
@@ -4756,6 +4760,26 @@ class ScrapeEngine:
         if profile != "emby":
             return True
         return self._ensure_emby_version_layout(plan, code)
+
+    @staticmethod
+    def _plan_is_already_delivered(plan: DestinationPlan) -> bool:
+        """Return True when every planned file is already the same inode.
+
+        A retry or artwork-only reprocess of an existing delivery adds no new
+        version.  Such runs must not trigger the legacy-to-multi-version
+        layout migration, otherwise a single-file work is renamed to
+        ``<code> - 版本1`` merely because its cover is being refreshed.
+        """
+        if not plan.dest_rels:
+            return False
+        for source, rel in plan.dest_rels.items():
+            try:
+                if not os.path.samefile(
+                        source, os.path.join(plan.lib_dir, rel)):
+                    return False
+            except OSError:
+                return False
+        return True
 
     def _ensure_emby_version_layout(self, plan: DestinationPlan, code: str) -> bool:
         lib_dir = plan.lib_dir
@@ -5736,10 +5760,12 @@ class ScrapeEngine:
                                    lib_dir=plan.lib_dir)
                         continue
                 try:
-                    if not self._ensure_version_layout(
-                            plan, code, entry.binding.media_profile):
-                        raise EngineError("旧版作品目录无法安全升级为多版本布局")
-                    plan = self._plan_for_entry(entry, code)
+                    reuse_existing = self._plan_is_already_delivered(plan)
+                    if not reuse_existing:
+                        if not self._ensure_version_layout(
+                                plan, code, entry.binding.media_profile):
+                            raise EngineError("旧版作品目录无法安全升级为多版本布局")
+                        plan = self._plan_for_entry(entry, code)
                 except Exception as exc:
                     summary["failed"] += 1
                     self._fail(entry, "整理入库",
@@ -5749,8 +5775,10 @@ class ScrapeEngine:
                                lib_dir=plan.lib_dir)
                     continue
                 try:
-                    poster = self._deliver(entry, plan, code, meta, attempts,
-                                           manifest, owned_rels=old.get("files") or {})
+                    poster = self._deliver(
+                        entry, plan, code, meta, attempts, manifest,
+                        owned_rels=old.get("files") or {},
+                        refresh_artwork=bool(old.get("refresh_artwork")))
                 except Exception as exc:
                     summary["failed"] += 1
                     self._fail(entry, "整理入库", str(exc) if isinstance(exc, EngineError) else
@@ -5773,6 +5801,7 @@ class ScrapeEngine:
                         if digest:
                             cover_extra["cover_fingerprint"] = digest
                 cover_extra.update(self._delivered_stats(plan))
+                cover_extra["refresh_artwork"] = False
                 if entry.binding.media_profile == "emby":
                     cover_extra["library_layout"] = "emby_multi_version_v1"
                 self._record(entry, status="done", stage="完成", code=code, meta=meta, manifest=manifest,
@@ -6488,7 +6517,8 @@ class ScrapeEngine:
 
     def _deliver(self, entry: DownloadEntry, plan: DestinationPlan, code: str,
                  meta: Dict[str, Any], attempts: int, manifest: str, *,
-                 owned_rels: Optional[Dict[str, str]] = None) -> Optional[str]:
+                 owned_rels: Optional[Dict[str, str]] = None,
+                 refresh_artwork: bool = False) -> Optional[str]:
         binding = entry.binding
         root = binding.library_root
         _mkdir_safe(plan.lib_dir, root)
@@ -6634,24 +6664,29 @@ class ScrapeEngine:
         # Remember which ones this run published so stale-delivery cleanup
         # cannot immediately delete the replacement it just created.
         artwork_aliases: List[str] = []
+        has_official_art = bool(cover_override or backdrop_override or cover)
+        # 重新整理时官方封面刷新失败，绝不能退而用预览图/抽帧覆盖旧官方图。
+        allow_fallback_refresh = not (refresh_artwork and has_official_art)
         poster = artwork.place_metatube_cover(
             self.requester, plan.lib_dir, stems, root, profile,
             cover_url=cover if isinstance(cover, str) and cover else None,
             previews=meta.get("previews") or [], code=code, name=meta.get("title"),
             source_video=plan.first_source, tool_runner=self.tool_runner,
             cover_override=cover_override, backdrop_override=backdrop_override,
-            alias_out=artwork_aliases)
-        if poster is None and not cover_override:
+            refresh_existing=refresh_artwork, alias_out=artwork_aliases)
+        if poster is None and not cover_override and allow_fallback_refresh:
             # Only the no-primary-artwork branch: use a preview still when
             # available, with face-guarded cropping and whole-image fallback.
             poster = artwork.place_preview_poster(
                 self.requester, plan.lib_dir, stems, root, profile,
                 previews=meta.get("previews") or [], code=code,
-                alias_out=artwork_aliases)
-        if poster is None:
+                alias_out=artwork_aliases,
+                refresh_existing=refresh_artwork)
+        if poster is None and allow_fallback_refresh:
             extracted = artwork.extract_frame_poster(
                 plan.first_source, plan.lib_dir, stems, root, profile,
-                tool_runner=self.tool_runner, alias_out=artwork_aliases)
+                tool_runner=self.tool_runner, alias_out=artwork_aliases,
+                refresh_existing=refresh_artwork)
             if extracted:
                 poster = "frame"
         profiles = self._actor_profiles_for_meta(meta)

@@ -329,15 +329,44 @@ def _link_verified(source, target, root, *, replace=True):
     return True
 
 
-def _write_new_image(target, payload, root):
-    """Atomic, verified write that never replaces an existing path."""
+def _write_new_image(target, payload, root, *, replace=False):
+    """原子写入并校验图片；默认绝不覆盖已有路径。
+
+    ``replace=True`` 仅用于用户明确触发的重新整理：只覆盖普通文件，符号链接、
+    目录或其他特殊路径一律拒绝，避免沿链接写出允许目录之外。
+    """
     _validate(target, root)
     if os.path.lexists(target):
-        return False
+        if not replace:
+            return False
+        if os.path.islink(target) or not os.path.isfile(target):
+            raise SafetyError("拒绝覆盖非普通封面文件：" + target)
     os.makedirs(os.path.dirname(target), exist_ok=True)
     atomic_write_bytes(target, payload)
     verify_written_file(target, root)
     return True
+
+
+def _unlink_disguised(path, root):
+    """移除旧别名，但先改成 .tmp 再删除，避免下载源联动清理误删同 inode 新图。
+
+    某些下载监控插件按 inode 记录文件。封面刷新时新图会复用旧别名的 inode，
+    直接 unlink 其中一个名字会被误判为“源文件被删除”，进而清掉同 inode 的
+    全部别名。先在同一目录改名成被监控插件忽略的临时后缀，再删除临时名，
+    就不再产生针对正式文件名的删除事件。
+    """
+    _validate(path, root)
+    temp = os.path.join(
+        os.path.dirname(path),
+        ".raccoon-unlink-" + uuid.uuid4().hex + ".tmp")
+    try:
+        os.rename(path, temp)
+    except FileNotFoundError:
+        return
+    try:
+        os.unlink(temp)
+    except FileNotFoundError:
+        pass
 
 
 _GENERATED_SPECIAL_STEM_RE = re.compile(r"(?: - 特典\d+| S00E\d+)$")
@@ -413,8 +442,9 @@ def _alias_emby_images(lib_dir, stem, root, profile, *, folder_aliases=True,
             if alias_out is not None:
                 alias_out.append(folder_backdrop)
         # Emby prefers Feiniu's same-name jacket in the Primary slot.
-        _validate(jacket, root)
-        os.unlink(jacket)
+        # Remove it through a temporary name: a direct unlink can trigger a
+        # source-file watcher to purge the new aliases sharing this inode.
+        _unlink_disguised(jacket, root)
     elif folder_aliases and os.path.lexists(fanart):
         # The caller passes the main-version anchor first.  Its backdrop
         # replaces a stale special/episode backdrop from an older layout;
@@ -433,8 +463,7 @@ def _cleanup_feiniu_folder(lib_dir, root, profile):
     if not os.path.lexists(legacy):
         return
     try:
-        _validate(legacy, root)
-        os.unlink(legacy)
+        _unlink_disguised(legacy, root)
     except (OSError, SafetyError):
         logger.warning("旧 folder.jpg 清理失败: %s", legacy)
 
@@ -511,8 +540,6 @@ def _official_cover_poster(data, code=None):
             image.load()
             rgb = image.convert("RGB")
         faces = detect_faces(data)
-        if faces is None:
-            return data, "original"
 
         # Only a positively located front panel is allowed to produce a
         # faceless poster.  A plain landscape still with no face stays whole.
@@ -525,15 +552,16 @@ def _official_cover_poster(data, code=None):
         if not faces and not positive_wrap:
             return data, "original"
 
-        candidate, kind, _detail = build_poster_detail(data, code, faces or None)
+        candidate, kind, detail = build_poster_detail(data, code, faces or None)
         if kind in ("asis", "original", "nocrop"):
             return data, "original"
         # build_poster_detail already vetoes windows; the still path is not
         # veto-checked, so apply the extra guard before accepting it here.
-        with Image.open(io.BytesIO(candidate)) as candidate_image:
-            if _metadata.poster_spine_veto(
-                    candidate_image.convert("RGB")) is not None:
-                return data, "original"
+        if not (detail or {}).get("panel_confident"):
+            with Image.open(io.BytesIO(candidate)) as candidate_image:
+                if _metadata.poster_spine_veto(
+                        candidate_image.convert("RGB")) is not None:
+                    return data, "original"
         if faces and kind != "asis":
             poster_faces = detect_faces(candidate)
             if not poster_faces:
@@ -680,13 +708,15 @@ def place_metatube_cover(requester, lib_dir, stems, root, profile="feiniu",
 
 
 def place_preview_poster(requester, lib_dir, stems, root, profile="feiniu",
-                         previews=None, code=None, *, alias_out=None):
+                         previews=None, code=None, *, alias_out=None,
+                         refresh_existing=False):
     """Place a preview still only when no official MetaTube cover exists.
 
     Face-bearing previews may be cropped to a portrait poster by
     :func:`_preview_poster`; an explicitly faceless preview or a failed
     post-crop face check falls back to the complete still.  Nothing is
-    written when no preview can be downloaded.
+    written when no preview can be downloaded.  ``refresh_existing`` allows
+    an explicit reprocess to replace previously placed fallback artwork.
     """
     stems = _primary_version_first(stems)
     if not stems:
@@ -701,6 +731,10 @@ def place_preview_poster(requester, lib_dir, stems, root, profile="feiniu",
         for suffix in ("-poster.jpg", ".jpg"):
             target = stem + suffix
             _validate(target, root)
+            if refresh_existing:
+                _write_new_image(target, poster_bytes, root, replace=True)
+                wrote_any = True
+                continue
             if os.path.lexists(target):
                 continue
             os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -960,7 +994,8 @@ def _frame_poster_bytes(source_video, tool_runner=None):
 
 
 def extract_frame_poster(source_video, lib_dir, stems, root, profile="feiniu",
-                         *, tool_runner=None, alias_out=None):
+                         *, tool_runner=None, alias_out=None,
+                         refresh_existing=False):
     """Extract a frame from an explicit source video and write its artwork.
 
     The caller passes the download-side source path, so this works even
@@ -991,8 +1026,12 @@ def extract_frame_poster(source_video, lib_dir, stems, root, profile="feiniu",
         poster, fanart, has_face = built
         wrote_any = False
         for stem in stems:
-            wrote_any = _write_new_image(stem + "-poster.jpg", poster, root) or wrote_any
-            wrote_any = _write_new_image(stem + ".jpg", fanart, root) or wrote_any
+            wrote_any = _write_new_image(
+                stem + "-poster.jpg", poster, root,
+                replace=refresh_existing) or wrote_any
+            wrote_any = _write_new_image(
+                stem + ".jpg", fanart, root,
+                replace=refresh_existing) or wrote_any
         for index, stem in enumerate(stems):
             _alias_emby_images(lib_dir, stem, root, profile,
                                folder_aliases=(index == 0), alias_out=alias_out)

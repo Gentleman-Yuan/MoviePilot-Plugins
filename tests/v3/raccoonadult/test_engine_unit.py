@@ -1112,7 +1112,8 @@ class EngineCase(unittest.TestCase):
             second = engine.run_once()
             self.assertEqual(second["done"], 1)
         self.assertEqual(os.stat(folder / "movie.mp4").st_ino,
-                         os.stat(lib / "SSIS-001 - 版本1.mp4").st_ino)
+                         os.stat(lib / "SSIS-001.mp4").st_ino)
+        self.assertFalse((lib / "SSIS-001 - 版本1.mp4").exists())
 
     def test_manual_search_and_selected_provider_match(self):
         folder = self.download("MIDA-649", "movie.mp4")
@@ -1938,6 +1939,122 @@ class ReprocessAndStartTest(EngineCase):
         self.assertEqual(items[key]["status"], "done")
         self.assertEqual(items[key]["title"], "SSIS-001 重新整理后的标题")
         self.assertEqual(items[untouched_key], untouched_before)
+
+    def test_reprocess_refreshes_preview_and_clears_flag(self):
+        _, _, key, _ = self.complete()
+        second = self.engine(FakeClient([FOUND]))
+        self.assertEqual(second.reprocess([key])["changed"], 1)
+        with patch.object(
+                artwork, "place_metatube_cover", return_value=None) as cover, \
+                patch.object(
+                    artwork, "place_preview_poster",
+                    return_value="original-preview") as preview, \
+                patch.object(
+                    artwork, "extract_frame_poster",
+                    return_value=None) as frame, \
+                patch.object(artwork, "actor_thumbs", return_value={}), \
+                patch.object(artwork, "write_metadata_files"), \
+                patch.object(artwork, "canonicalize_work_assets"):
+            run = second.run_once(force=True, only_keys=[key])
+        self.assertEqual((run["processed"], run["done"]), (1, 1))
+        self.assertTrue(cover.call_args.kwargs["refresh_existing"])
+        self.assertTrue(preview.call_args.kwargs["refresh_existing"])
+        frame.assert_not_called()
+        row = second.store.snapshot()["items"][key]
+        self.assertEqual(row["status"], "done")
+        self.assertFalse(row.get("refresh_artwork", False))
+
+    def test_reprocess_keeps_legacy_single_version_filename(self):
+        _, _, key, lib_dir = self.complete()
+        legacy = lib_dir / "SSIS-001.mp4"
+        self.assertTrue(legacy.is_file())
+        second = self.engine(FakeClient([FOUND]))
+        self.assertEqual(second.reprocess([key])["changed"], 1)
+        with patch.object(
+                artwork, "place_metatube_cover", return_value="primary") as cover, \
+                patch.object(artwork, "actor_thumbs", return_value={}), \
+                patch.object(artwork, "write_metadata_files"), \
+                patch.object(artwork, "canonicalize_work_assets"):
+            run = second.run_once(force=True, only_keys=[key])
+        self.assertEqual((run["processed"], run["done"]), (1, 1))
+        self.assertTrue(cover.call_args.kwargs["refresh_existing"])
+        self.assertTrue(legacy.is_file())
+        self.assertFalse((lib_dir / "SSIS-001 - 版本1.mp4").exists())
+        row = second.store.snapshot()["items"][key]
+        self.assertEqual(row["files"]["movie.mp4"], "SSIS-001.mp4")
+        self.assertFalse(row.get("refresh_artwork", False))
+
+    def test_reprocess_refreshes_frame_and_clears_flag(self):
+        _, _, key, _ = self.complete()
+        second = self.engine(FakeClient([FOUND]))
+        second.reprocess([key])
+        with patch.object(
+                artwork, "place_metatube_cover", return_value=None) as cover, \
+                patch.object(
+                    artwork, "place_preview_poster",
+                    return_value=None) as preview, \
+                patch.object(
+                    artwork, "extract_frame_poster",
+                    return_value={"face": False}) as frame, \
+                patch.object(artwork, "actor_thumbs", return_value={}), \
+                patch.object(artwork, "write_metadata_files"), \
+                patch.object(artwork, "canonicalize_work_assets"):
+            run = second.run_once(force=True, only_keys=[key])
+        self.assertEqual((run["processed"], run["done"]), (1, 1))
+        self.assertTrue(cover.call_args.kwargs["refresh_existing"])
+        self.assertTrue(preview.call_args.kwargs["refresh_existing"])
+        self.assertTrue(frame.call_args.kwargs["refresh_existing"])
+        row = second.store.snapshot()["items"][key]
+        self.assertEqual(row["status"], "done")
+        self.assertFalse(row.get("refresh_artwork", False))
+
+    def test_reprocess_keeps_refresh_flag_after_failed_delivery(self):
+        _, _, key, _ = self.complete()
+        second = self.engine(FakeClient([FOUND]))
+        second.reprocess([key])
+        with patch.object(
+                artwork, "place_metatube_cover", return_value=None) as cover, \
+                patch.object(
+                    artwork, "place_preview_poster",
+                    return_value="original-preview"), \
+                patch.object(artwork, "actor_thumbs", return_value={}), \
+                patch.object(
+                    artwork, "write_metadata_files",
+                    side_effect=RuntimeError("disk full")), \
+                patch.object(artwork, "canonicalize_work_assets"):
+            run = second.run_once(force=True, only_keys=[key])
+        self.assertEqual((run["processed"], run["failed"]), (1, 1))
+        self.assertTrue(cover.call_args.kwargs["refresh_existing"])
+        row = second.store.snapshot()["items"][key]
+        self.assertEqual(row["status"], "failed")
+        self.assertIs(row.get("refresh_artwork"), True)
+
+    def test_reprocess_official_cover_failure_does_not_downgrade_to_fallback(self):
+        _, _, key, _ = self.complete()
+        official_meta = dict(FOUND.metadata)
+        official_meta["cover"] = "https://example.invalid/official.jpg"
+        client = FakeClient([
+            MetatubeOutcome(MetatubeOutcomeKind.FOUND, official_meta)
+        ])
+        second = self.engine(client)
+        second.reprocess([key])
+        with patch.object(
+                artwork, "place_metatube_cover", return_value=None) as cover, \
+                patch.object(
+                    artwork, "place_preview_poster") as preview, \
+                patch.object(
+                    artwork, "extract_frame_poster") as frame, \
+                patch.object(artwork, "actor_thumbs", return_value={}), \
+                patch.object(artwork, "write_metadata_files"), \
+                patch.object(artwork, "canonicalize_work_assets"):
+            run = second.run_once(force=True, only_keys=[key])
+        self.assertEqual((run["processed"], run["done"]), (1, 1))
+        self.assertTrue(cover.call_args.kwargs["refresh_existing"])
+        preview.assert_not_called()
+        frame.assert_not_called()
+        row = second.store.snapshot()["items"][key]
+        self.assertEqual(row["status"], "done")
+        self.assertFalse(row.get("refresh_artwork", False))
 
     def test_reprocess_marks_selected_row_without_download_source_failed(self):
         engine = self.engine(FakeClient([FOUND]))

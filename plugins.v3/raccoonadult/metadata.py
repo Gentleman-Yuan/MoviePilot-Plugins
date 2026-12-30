@@ -1022,9 +1022,13 @@ def jacket_layout(image):
     Returns None when the image shows no wrap signature (legacy
     windowing applies), else a dict:
 
-    - ``front_left``: the front panel's left edge, positively
-      established, safety margin already included; ``confident``
-      is True for every positively established edge.
+    - ``front_left``: the front panel's left edge, safety margin
+      already included when positively established (``confident``
+      True).  When no crease/mirror/quiet-zone proof exists but
+      the back|spine signature is sound, the physical prior
+      (width - 0.70*height) may be returned as an ``estimated``
+      candidate with ``confident`` False; downstream must still
+      verify it before shipping.
     - ``floor``: a lower bound for any crop window's left edge
       (BD-class wraps whose panel edge itself was not measured:
       the panel cannot start right of width - 0.87*height).
@@ -1097,14 +1101,24 @@ def jacket_layout(image):
                 if smean >= 3.0 and qmean >= 3.0 \
                         and qmean <= PANEL_QUIET_MAX * smean:
                     front = prior + margin
+        estimated = False
+        if front is None:
+            # Physical-prior fallback: some wraps (e.g. START-664)
+            # have a clear back|spine edge but no measurable crease
+            # at the front boundary.  The standard DVD panel is
+            # 0.70*height wide, so the prior gives a candidate; it
+            # stays non-confident and is still veto-checked downstream.
+            if 0.05 * height <= prior - bs <= 0.16 * height:
+                front = prior
+                estimated = True
         if front is None or not (0.05 * height <= front - bs
                                  <= 0.16 * height):
             return {"front_left": None, "confident": False,
                     "spine": (bs, None), "floor": None,
                     "suspect": True}
-        return {"front_left": front, "confident": True,
+        return {"front_left": front, "confident": not estimated,
                 "spine": (bs, front), "floor": None,
-                "suspect": False}
+                "suspect": False, "estimated": estimated}
     # BD / AVE class: the strip step leads, spine-checked.
     step = _strip_step_left(image)
     if step is not None and not (
@@ -1399,13 +1413,19 @@ def _build_poster_inside(rgb, data, code, faces, panel_left=0):
 _CROP_KINDS = ("face", "face-wide", "panel", "center", "wrap")
 
 
-def _veto_checked(poster, kind, window, detail):
+def _veto_checked(poster, kind, window, detail, *, trusted=False):
     """Gate 3 (RT18) applied to one built poster: returns
     (poster, kind, window) unchanged when the poster passes, or
     None when the spine veto fires — the caller then falls to
     the next branch. The veto record lands in ``detail`` either
-    way, so the provenance log shows the check ran."""
+    way, so the provenance log shows the check ran.  A positively
+    located front panel (``trusted``) by definition starts at the
+    front edge, so the legacy spine-veto heuristics cannot add
+    anything and must not reject a correct panel crop."""
     if kind not in _CROP_KINDS:
+        return poster, kind, window
+    if trusted:
+        detail["veto"] = None
         return poster, kind, window
     try:
         import io
@@ -1546,7 +1566,7 @@ def build_poster_detail(data, code=None, faces=None):
                 panel_left, confident = panel
                 detail["panel_left"] = panel_left
                 detail["panel_confident"] = confident
-                if not confident:
+                if not confident and not (layout and layout.get("estimated")):
                     # The prior is a lower bound for the panel's
                     # edge — the spine can run a few pixels past
                     # it (SMBD-115: 4px of spine at the prior).
@@ -1575,7 +1595,7 @@ def build_poster_detail(data, code=None, faces=None):
                         detail["window"] = [panel_left, width]
                         checked = _veto_checked(
                             poster, "wrap", (panel_left, width),
-                            detail)
+                            detail, trusted=confident)
                         if checked is not None:
                             return poster, "wrap", detail
                         return data, "original", detail
@@ -1593,7 +1613,8 @@ def build_poster_detail(data, code=None, faces=None):
                     panel_rgb, data, code, sub_faces, panel_left)
                 if window is not None:
                     detail["window"] = list(window)
-                checked = _veto_checked(poster, kind, window, detail)
+                checked = _veto_checked(
+                    poster, kind, window, detail, trusted=confident)
                 if checked is not None:
                     return poster, kind, detail
                 return data, "original", detail
