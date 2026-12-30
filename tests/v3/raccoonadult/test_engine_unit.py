@@ -15,6 +15,13 @@ from unittest.mock import patch
 
 from PIL import Image
 
+
+def _jpeg_bytes(size, color):
+    buffer = io.BytesIO()
+    Image.new("RGB", size, color).save(buffer, "JPEG")
+    return buffer.getvalue()
+
+
 ROOT = Path(__file__).resolve().parents[3]
 PLUGIN_DIR = ROOT / "plugins.v3" / "raccoonadult"
 # Load the package directory without executing its MoviePilot-facing __init__.py.
@@ -2232,8 +2239,8 @@ class OfficialClient:
 
 
 class CoverRefreshTest(EngineCase):
-    PRIMARY = b"\xff\xd8\xff\xe0" + b"official-primary" * 2
-    BACKDROP = b"\xff\xd8\xff\xe0" + b"official-backdrop" * 2
+    PRIMARY = _jpeg_bytes((60, 90), (40, 120, 160))
+    BACKDROP = _jpeg_bytes((160, 90), (160, 80, 40))
 
     class LookupArtworkClient(FakeClient, OfficialClient):
         """对真实命中选择与底层官方图查询分别建模，不绕过生产交付流程。"""
@@ -2267,6 +2274,32 @@ class CoverRefreshTest(EngineCase):
         # The repair endpoint is only for explicit selection; normal scans
         # and the fixture's prior delivery remain untouched.
         self.assertEqual(os.listdir(str(library_dir)), ["SSIS-001.mp4"])
+
+    def test_refresh_canonicalizes_artwork_before_releasing_aliases(self):
+        engine, _folder, key, library_dir = self.complete()
+        client = OfficialClient(self.PRIMARY, self.BACKDROP)
+        engine = self.engine(client)
+        poster_bytes = _jpeg_bytes((72, 108), (90, 50, 140))
+
+        def place_with_aliases(*args, **kwargs):
+            lib_dir = Path(args[1])
+            stems = [Path(stem) for stem in args[2]]
+            poster = lib_dir / "poster.jpg"
+            poster.write_bytes(poster_bytes)
+            os.link(poster, lib_dir / "folder.jpg")
+            os.link(poster, Path(str(stems[0]) + "-poster.jpg"))
+            return "primary"
+
+        with patch.object(artwork, "place_metatube_cover",
+                          side_effect=place_with_aliases):
+            result = engine.refresh_covers(keys=[key])
+        self.assertTrue(result["success"], result)
+        self.assertEqual((result["updated"], result["failed"]), (1, 0))
+        poster = library_dir / "poster.jpg"
+        self.assertEqual(poster.read_bytes(), poster_bytes)
+        self.assertEqual(poster.stat().st_nlink, 1)
+        self.assertFalse((library_dir / "folder.jpg").exists())
+        self.assertFalse((library_dir / "SSIS-001-poster.jpg").exists())
 
     def test_refresh_failure_keeps_row_poster_and_reports_failure(self):
         engine, _folder, key, _library_dir = self.complete()
@@ -2458,7 +2491,8 @@ class CoverRefreshTest(EngineCase):
         self.assertEqual((result["updated"], result["failed"]), (1, 0))
         self.assertEqual(again["attempted"], 0)
         self.assertEqual(place.call_count, 1)
-        self.assertEqual(cover.read_bytes(), self.PRIMARY)
+        self.assertEqual((library_dir / "poster.jpg").read_bytes(), self.PRIMARY)
+        self.assertFalse(cover.exists())
         row = engine.store.snapshot()["items"][key]
         self.assertEqual(row["cover_pipeline_rev"], engine_mod.COVER_PIPELINE_REVISION)
         self.assertEqual(row["cover_managed_by"], "raccoonadult")
@@ -2498,7 +2532,8 @@ class CoverRefreshTest(EngineCase):
                           side_effect=self._write_official(library_dir)):
             retried = engine.refresh_covers(limit=1, _automatic=True)
         self.assertEqual((retried["updated"], retried["failed"]), (1, 0))
-        self.assertEqual(cover.read_bytes(), self.PRIMARY)
+        self.assertEqual((library_dir / "poster.jpg").read_bytes(), self.PRIMARY)
+        self.assertFalse(cover.exists())
 
     def test_automatic_refresh_does_not_overwrite_user_cover(self):
         self.now = 20000.0
@@ -2588,7 +2623,7 @@ class CoverRefreshTest(EngineCase):
         self.assertEqual(place.call_count, 3)
         for name in names:
             self.assertEqual(
-                (self.root / "library" / name / (name + "-poster.jpg")).read_bytes(),
+                (self.root / "library" / name / "poster.jpg").read_bytes(),
                 self.PRIMARY,
             )
             row = engine.store.snapshot()["items"][

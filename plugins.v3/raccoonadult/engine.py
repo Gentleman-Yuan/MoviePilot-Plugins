@@ -175,20 +175,22 @@ COVER_REPAIR_BATCH_SIZE = 20
 def _poster_digest(stems: Iterable[str]) -> str:
     """返回作品主海报内容指纹；用于确认内置图未被用户自行替换。"""
     for stem in stems:
-        target = str(stem) + "-poster.jpg"
-        if not os.path.isfile(target):
-            continue
-        digest = hashlib.sha256()
-        try:
-            with open(target, "rb") as handle:
-                while True:
-                    chunk = handle.read(128 * 1024)
-                    if not chunk:
-                        break
-                    digest.update(chunk)
-        except OSError:
-            continue
-        return "sha256:" + digest.hexdigest()
+        stem = str(stem)
+        for target in (stem + "-poster.jpg",
+                       os.path.join(os.path.dirname(stem), "poster.jpg")):
+            if not os.path.isfile(target):
+                continue
+            digest = hashlib.sha256()
+            try:
+                with open(target, "rb") as handle:
+                    while True:
+                        chunk = handle.read(128 * 1024)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+            except OSError:
+                continue
+            return "sha256:" + digest.hexdigest()
     return ""
 
 
@@ -2998,6 +3000,10 @@ class ScrapeEngine:
                             refresh_existing=True)
                         if poster is None:
                             raise EngineError("没有可用的官方封面，保留现有封面")
+                        # 刷新也要收敛为独立的规范主图；只写别名会让后续任何
+                        # 一次别名清理通过共享 inode 波及主图。
+                        artwork.canonicalize_work_assets(
+                            lib_dir, stems, binding.library_root)
                         if isinstance(files, dict):
                             source_paths, source_problem = _row_source_paths(
                                 binding, row, files)

@@ -7,6 +7,7 @@ Video files, subtitles and unknown user artwork are never touched.
 import io
 import logging
 import os
+import stat
 
 try:
     from .naming import atomic_write_bytes
@@ -71,6 +72,45 @@ def _unlink_owned(path, root, removed):
     except (OSError, SafetyError) as exc:
         logger.warning("旧别名清理失败 %s: %s", path, exc)
         return False
+
+
+def _same_inode(first, second):
+    try:
+        left = os.lstat(first)
+        right = os.lstat(second)
+        return (stat.S_ISREG(left.st_mode) and stat.S_ISREG(right.st_mode)
+                and left.st_dev == right.st_dev
+                and left.st_ino == right.st_ino)
+    except OSError:
+        return False
+
+
+def _detach_canonical_inode(path, aliases, root):
+    """Give a surviving canonical image its own inode before deleting aliases.
+
+    Folder artwork is commonly hard-linked to an episode image.  Deleting
+    such an alias is observed by file-watching plugins as a source-file
+    deletion; they may then follow the shared inode and remove the canonical
+    ``poster.jpg``/``backdrop.jpg`` too.  Replacing the canonical path with an
+    independent copy before unlinking aliases keeps the deletion local to the
+    retired names.  On failure, return the shared aliases so the caller does
+    not delete them and leave the canonical image exposed.
+    """
+    shared = {alias for alias in aliases if _same_inode(path, alias)}
+    if not shared:
+        return set()
+    try:
+        validate_path(path, root, include_root=False)
+        with open(path, "rb") as stream:
+            data = stream.read()
+        atomic_write_bytes(path, data)
+        verify_written_file(path, root)
+        if any(_same_inode(path, alias) for alias in shared):
+            raise OSError("canonical image still shares an inode with an alias")
+        return set()
+    except (OSError, SafetyError) as exc:
+        logger.warning("规范图片 %s 脱离旧别名失败，保留关联别名: %s", path, exc)
+        return shared
 
 
 def canonicalize_work_assets(lib_dir, stems, root, *, removed=None):
@@ -154,8 +194,18 @@ def canonicalize_work_assets(lib_dir, stems, root, *, removed=None):
         for stem in stem_paths:
             aliases.update({stem + "-poster.jpg", stem + ".jpg",
                             stem + "-fanart.jpg"})
+        # Hard-linked aliases must be detached from the canonical paths before
+        # any unlink.  Other plugins watching file deletions otherwise follow
+        # the common inode and erase poster.jpg/backdrop.jpg as well.
+        protected = set()
+        if poster_ok:
+            protected.update(_detach_canonical_inode(poster_path, aliases, root))
+        if backdrop_ok:
+            protected.update(_detach_canonical_inode(backdrop_path, aliases, root))
         for alias in sorted(aliases):
             if os.path.abspath(alias) in (poster_path, backdrop_path):
+                continue
+            if alias in protected:
                 continue
             _unlink_owned(alias, root, removed)
 

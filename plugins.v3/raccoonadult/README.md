@@ -1,7 +1,13 @@
-# 浣熊成人刮削增强版 RaccoonAdult 0.3.75 · MoviePilot V3 插件
+# 浣熊成人刮削增强版 RaccoonAdult 0.3.77 · MoviePilot V3 插件
 
 作者：Gentleman-Yuan · 基于 amufeng 与 Muse 的 RaccoonAdult 继续增强维护。
 
+> **0.3.77**
+> - 修复刷新封面后仍残留硬链接别名的问题：刷新路径现在同样规范化封面并重建记录指纹，只保留独立的 poster.jpg，不再留下 folder.jpg 等共享 inode 别名。
+>
+> **0.3.76**
+> - **修复多版本封面被联动清理误删**：规范化封面时先让 `poster.jpg` / `backdrop.jpg` 脱离与旧别名的共享硬链接 inode，再清理旧别名，避免 ScrapeFileClean 等文件删除联动插件沿 inode 删除媒体库根封面；脱离失败时保留共享别名以保护封面。
+>
 > **0.3.75**
 > - **修复与 ScrapeFileClean 的联动误删**：检测到“源文件联动清理”（ScrapeFileClean）已启用时，自动整理不再删除媒体库中的旧交付视频或未被记录引用的重复版本副本，避免把自动清理误判为源文件删除，进而联动删除下载器种子、转移记录和全部版本；文件会保留并记录警告日志。显式删除操作不受影响。
 >
