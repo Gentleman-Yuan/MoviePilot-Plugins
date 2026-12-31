@@ -2591,7 +2591,7 @@ class CoverRefreshTest(EngineCase):
         self.assertEqual(row["cover_refreshed_at"], 0)
         self.assertTrue((Path(library_dir) / "poster.jpg").is_file())
 
-    def test_automatic_refresh_repairs_legacy_fallback_with_inherited_fingerprint(self):
+    def test_automatic_refresh_preserves_fingerprint_mismatched_fallback_cover(self):
         self.now = 20000.0
         engine, _folder, key, library_dir = self.complete()
 
@@ -2609,9 +2609,17 @@ class CoverRefreshTest(EngineCase):
         engine = self.engine(client)
         with patch.object(artwork, "place_metatube_cover",
                           side_effect=self._write_official(library_dir)) as place:
-            result = engine.refresh_covers(limit=1, _automatic=True)
-        self.assertEqual((result["attempted"], result["processed"],
-                          result["updated"], result["failed"]), (1, 1, 1, 0))
+            automatic = engine.refresh_covers(limit=1, _automatic=True)
+            row = engine.store.snapshot()["items"][key]
+            self.assertEqual((automatic["attempted"], automatic["processed"],
+                              automatic["updated"], automatic["failed"]), (0, 0, 0, 0))
+            self.assertEqual(place.call_count, 0)
+            self.assertEqual(row["poster"], "frame")
+            self.assertEqual(row["cover_pipeline_rev"], 3)
+            self.assertEqual(row["cover_fingerprint"], "sha256:" + "0" * 64)
+            manual = engine.refresh_covers(keys=[key])
+        self.assertEqual((manual["attempted"], manual["processed"],
+                          manual["updated"], manual["failed"]), (1, 1, 1, 0))
         self.assertEqual(place.call_count, 1)
         row = engine.store.snapshot()["items"][key]
         self.assertEqual(row["poster"], "primary")
@@ -2651,6 +2659,23 @@ class CoverRefreshTest(EngineCase):
                     "cover_fingerprint": "",
                 })
                 state["items"][key + "-" + name] = row
+            # A legacy library can contain more local re-wraps than the
+            # provider quota.  They get their own budget, but it is bounded
+            # as well: only max_rows local rows may be processed per pass.
+            for name in ("SSIS-004", "SSIS-005"):
+                folder = self.root / "library" / name
+                folder.mkdir()
+                (folder / (name + ".mp4")).write_bytes(b"video")
+                row = copy.deepcopy(original)
+                row.update({
+                    "name": name,
+                    "code": name,
+                    "lib_dir": str(folder),
+                    "files": {"movie.mp4": name + ".mp4"},
+                    "poster": "original",
+                    "cover_fingerprint": "",
+                })
+                state["items"][key + "-" + name] = row
             # Put the local re-wrap after the MetaTube rows so a quota check
             # that stops the whole loop would starve it.
             local = state["items"].pop(key)
@@ -2666,8 +2691,9 @@ class CoverRefreshTest(EngineCase):
                              return_value="original") as place:
             result = engine.refresh_covers(limit=2, _automatic=True)
         self.assertEqual((result["attempted"], result["processed"],
-                          result["updated"], result["failed"]), (2, 3, 3, 0))
-        self.assertEqual(place.call_count, 3)
+                          result["updated"], result["failed"]), (2, 4, 4, 0))
+        self.assertEqual(result["total"], 4)
+        self.assertEqual(place.call_count, 4)
         self.assertEqual([c[0] for c in client.calls].count("primary"), 2)
         self.assertEqual([c[0] for c in client.calls].count("backdrop"), 2)
 

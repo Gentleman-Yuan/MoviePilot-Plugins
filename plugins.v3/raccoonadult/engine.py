@@ -3004,6 +3004,7 @@ class ScrapeEngine:
             updated = failed = skipped = 0
             attempted = 0
             processed = 0
+            local_processed = 0
             stopped = bool(_automatic and self._stop.is_set())
             client = None
             for key, row in (snapshot.get("items") or {}).items():
@@ -3014,8 +3015,12 @@ class ScrapeEngine:
                     continue
                 if not isinstance(row, dict) or row.get("status") != "done":
                     continue
+                # MetaTube provider requests and local re-wraps each get their
+                # own bounded budget.  Without a total cap, a large legacy
+                # library could make one automatic pass write without limit.
+                if processed >= max_rows * 2:
+                    break
                 name = str(row.get("name") or row.get("code") or key)
-                stale_fallback_stamp = False
                 try:
                     meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
                     source = str(meta.get("source") or "").lower()
@@ -3033,6 +3038,8 @@ class ScrapeEngine:
                         skipped += 1
                         results.append({"key": key, "success": False,
                                         "skipped": True, "message": "非 MetaTube 且无原始封面，保持原封面"})
+                        continue
+                    if not metatube_source and local_processed >= max_rows:
                         continue
                     if _automatic and not force:
                         if row.get("cover_managed_by") not in (None, "", "raccoonadult"):
@@ -3052,13 +3059,6 @@ class ScrapeEngine:
                             and not metatube_source
                             and poster == "original"
                         )
-                        # Older releases could leave a frame/preview fallback
-                        # carrying a non-empty fingerprint inherited from the
-                        # previously delivered primary poster.  Such a stamp
-                        # describes a file that is no longer the current cover;
-                        # it must not keep a fallback eligible for repair
-                        # permanently stuck in the automatic queue.
-                        stale_fallback_stamp = transient_fallback
                         if revision >= COVER_PIPELINE_REVISION:
                             continue
                         if (revision >= COVER_PIPELINE_LEGACY_REVISION
@@ -3073,8 +3073,7 @@ class ScrapeEngine:
                     stems = _row_library_stems(row, lib_dir, binding.library_root)
                     if not stems:
                         raise EngineError("记录中缺少可验证的视频文件名")
-                    if (_automatic and not force and row.get("cover_fingerprint")
-                            and not stale_fallback_stamp):
+                    if (_automatic and not force and row.get("cover_fingerprint")):
                         if row.get("cover_fingerprint") != _poster_digest(stems):
                             # 用户替换过内置海报：不再自动覆盖。
                             continue
@@ -3084,6 +3083,8 @@ class ScrapeEngine:
                     add_badge = bool(metatube_source and features["enable_badges"]
                                      and has_chinese_subtitles(labels))
                     processed += 1
+                    if not metatube_source:
+                        local_processed += 1
                     primary = b""
                     backdrop = b""
                     raw_cover_bytes = b""
@@ -3132,6 +3133,11 @@ class ScrapeEngine:
                                     raw_backdrop, self.requester))
                             except Exception:
                                 backdrop = b""
+                            # Only this fallback path fetched the backdrop
+                            # from the raw-cover URL itself.  A backdrop
+                            # returned by fetch_backdrop_image is a separate
+                            # landscape asset and must not be reused as the
+                            # raw poster source.
                             if backdrop and raw_cover and raw_backdrop == raw_cover:
                                 raw_cover_bytes = backdrop
                     with self._delivery_commit(ignore_stop=not _automatic) as accepted:
