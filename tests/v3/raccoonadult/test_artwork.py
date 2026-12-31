@@ -89,6 +89,23 @@ class FetchCoverTest(unittest.TestCase):
 
 
 class PlaceMetatubeCoverTest(TempDirCase):
+    def test_prefetched_cover_bytes_skips_second_download(self):
+        lib_dir = self.make_lib()
+        stem = os.path.join(lib_dir, "ABC-123")
+        cover = jpeg_bytes((800, 438), (70, 90, 110))
+        with mock.patch.object(artwork, "fetch_cover") as fetch, \
+                mock.patch.object(artwork, "_official_cover_poster",
+                                  return_value=(cover, "original")) as post:
+            source = artwork.place_metatube_cover(
+                None, lib_dir, [stem], self.root, "feiniu",
+                cover_url="https://pics.dmm.co.jp/a.jpg",
+                cover_bytes=cover, code="ABC-123")
+        self.assertEqual(source, "original")
+        fetch.assert_not_called()
+        post.assert_called_once_with(cover, "ABC-123")
+        with open(stem + "-poster.jpg", "rb") as fh:
+            self.assertEqual(fh.read(), cover)
+
     def test_emby_writes_stems_and_aliases_from_metatube_url_only(self):
         lib_dir = self.make_lib()
         stem1 = os.path.join(lib_dir, "ABC-123")

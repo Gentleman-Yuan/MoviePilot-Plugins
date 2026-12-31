@@ -3003,6 +3003,7 @@ class ScrapeEngine:
             results: List[Dict[str, Any]] = []
             updated = failed = skipped = 0
             attempted = 0
+            processed = 0
             stopped = bool(_automatic and self._stop.is_set())
             client = None
             for key, row in (snapshot.get("items") or {}).items():
@@ -3013,13 +3014,17 @@ class ScrapeEngine:
                     continue
                 if not isinstance(row, dict) or row.get("status") != "done":
                     continue
-                if attempted >= max_rows:
-                    break
                 name = str(row.get("name") or row.get("code") or key)
+                stale_fallback_stamp = False
                 try:
                     meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
                     source = str(meta.get("source") or "").lower()
                     metatube_source = source == "metatube"
+                    if metatube_source and attempted >= max_rows:
+                        # The batch quota only limits actual MetaTube provider
+                        # requests.  Local re-wraps later in the snapshot must
+                        # still be reachable after the quota is exhausted.
+                        continue
                     raw_cover = meta.get("cover")
                     raw_cover = raw_cover.strip() if isinstance(raw_cover, str) else ""
                     if not metatube_source and not raw_cover:
@@ -3047,6 +3052,13 @@ class ScrapeEngine:
                             and not metatube_source
                             and poster == "original"
                         )
+                        # Older releases could leave a frame/preview fallback
+                        # carrying a non-empty fingerprint inherited from the
+                        # previously delivered primary poster.  Such a stamp
+                        # describes a file that is no longer the current cover;
+                        # it must not keep a fallback eligible for repair
+                        # permanently stuck in the automatic queue.
+                        stale_fallback_stamp = transient_fallback
                         if revision >= COVER_PIPELINE_REVISION:
                             continue
                         if (revision >= COVER_PIPELINE_LEGACY_REVISION
@@ -3061,7 +3073,8 @@ class ScrapeEngine:
                     stems = _row_library_stems(row, lib_dir, binding.library_root)
                     if not stems:
                         raise EngineError("记录中缺少可验证的视频文件名")
-                    if _automatic and not force and row.get("cover_fingerprint"):
+                    if (_automatic and not force and row.get("cover_fingerprint")
+                            and not stale_fallback_stamp):
                         if row.get("cover_fingerprint") != _poster_digest(stems):
                             # 用户替换过内置海报：不再自动覆盖。
                             continue
@@ -3070,14 +3083,10 @@ class ScrapeEngine:
                               else list(files) if isinstance(files, list) else [])
                     add_badge = bool(metatube_source and features["enable_badges"]
                                      and has_chinese_subtitles(labels))
-                    # Only an actual provider request consumes the quota.
-                    # Non-MetaTube rows and locally rejected rows are skipped
-                    # or failed without starving later eligible rows.
-                    if attempted >= max_rows:
-                        break
-                    attempted += 1
+                    processed += 1
                     primary = b""
                     backdrop = b""
+                    raw_cover_bytes = b""
                     if metatube_source:
                         provider, movie_id = _metatube_image_identity(meta)
                         if not provider or not movie_id:
@@ -3093,6 +3102,10 @@ class ScrapeEngine:
                             options["badge"] = features["badge_url"]
                         if features["primary_image_ratio"] != -1.0:
                             options["ratio"] = features["primary_image_ratio"]
+                        # Only an actual MetaTube provider request consumes
+                        # the batch quota.  Local re-wraps must not starve
+                        # later MetaTube rows out of the same pass.
+                        attempted += 1
                         try:
                             primary = self._image_payload(
                                 client.fetch_primary_image(
@@ -3113,11 +3126,14 @@ class ScrapeEngine:
                     if not backdrop:
                         raw_backdrop = meta.get("metatube_backdrop_url") or meta.get("cover")
                         if isinstance(raw_backdrop, str) and raw_backdrop.strip():
+                            raw_backdrop = raw_backdrop.strip()
                             try:
                                 backdrop = self._image_payload(artwork.fetch_cover(
-                                    raw_backdrop.strip(), self.requester))
+                                    raw_backdrop, self.requester))
                             except Exception:
                                 backdrop = b""
+                            if backdrop and raw_cover and raw_backdrop == raw_cover:
+                                raw_cover_bytes = backdrop
                     with self._delivery_commit(ignore_stop=not _automatic) as accepted:
                         if not accepted:
                             stopped = True
@@ -3125,6 +3141,7 @@ class ScrapeEngine:
                         poster = artwork.place_metatube_cover(
                             self.requester, lib_dir, stems, binding.library_root,
                             binding.media_profile, cover_url=meta.get("cover") or None,
+                            cover_bytes=raw_cover_bytes or None,
                             code=row.get("code") or None, name=meta.get("title"),
                             cover_override=primary or None,
                             backdrop_override=backdrop or None,
@@ -3205,7 +3222,8 @@ class ScrapeEngine:
             return {"success": failed == 0, "message": message,
                     "updated": updated, "skipped": skipped,
                     "failed": failed, "attempted": attempted,
-                    "stopped": stopped, "total": len(results), "results": results}
+                    "processed": processed, "stopped": stopped,
+                    "total": len(results), "results": results}
         finally:
             if not _acquired:
                 self._active.release()

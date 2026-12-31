@@ -2517,8 +2517,8 @@ class CoverRefreshTest(EngineCase):
                              return_value="original") as place:
             result = engine.refresh_covers(limit=1, _automatic=True)
             again = engine.refresh_covers(limit=1, _automatic=True)
-        self.assertEqual((result["attempted"], result["updated"],
-                          result["failed"]), (1, 1, 0))
+        self.assertEqual((result["attempted"], result["processed"],
+                          result["updated"], result["failed"]), (0, 1, 1, 0))
         self.assertEqual(again["attempted"], 0)
         self.assertEqual(client.calls, [])
         fetch.assert_called_once_with(raw_url, engine.requester)
@@ -2590,6 +2590,86 @@ class CoverRefreshTest(EngineCase):
         self.assertEqual(row["cover_fingerprint"], "")
         self.assertEqual(row["cover_refreshed_at"], 0)
         self.assertTrue((Path(library_dir) / "poster.jpg").is_file())
+
+    def test_automatic_refresh_repairs_legacy_fallback_with_inherited_fingerprint(self):
+        self.now = 20000.0
+        engine, _folder, key, library_dir = self.complete()
+
+        def age(state):
+            row = state["items"][key]
+            row["poster"] = "frame"
+            row["cover_pipeline_rev"] = 3
+            row["cover_managed_by"] = "raccoonadult"
+            row["cover_fingerprint"] = "sha256:" + "0" * 64
+            row.pop("cover_refresh_failed_at", None)
+            return True
+
+        self.assertTrue(engine.store.mutate(age))
+        client = OfficialClient(self.PRIMARY, self.BACKDROP)
+        engine = self.engine(client)
+        with patch.object(artwork, "place_metatube_cover",
+                          side_effect=self._write_official(library_dir)) as place:
+            result = engine.refresh_covers(limit=1, _automatic=True)
+        self.assertEqual((result["attempted"], result["processed"],
+                          result["updated"], result["failed"]), (1, 1, 1, 0))
+        self.assertEqual(place.call_count, 1)
+        row = engine.store.snapshot()["items"][key]
+        self.assertEqual(row["poster"], "primary")
+        self.assertEqual(row["cover_pipeline_rev"],
+                         engine_mod.COVER_PIPELINE_REVISION)
+        self.assertEqual(row["cover_fingerprint"],
+                         engine_mod._poster_digest(
+                             [str(library_dir / "SSIS-001")]))
+
+    def test_automatic_refresh_quota_counts_only_metatube_requests(self):
+        self.now = 20000.0
+        _engine, _folder, key, library_dir = self.complete()
+        raw_url = "https://img.example/javdb-cover.jpg"
+
+        def add_rows(state):
+            original = state["items"][key]
+            original["meta"]["source"] = "javdb"
+            original["meta"]["cover"] = raw_url
+            original["poster"] = "original"
+            original["cover_pipeline_rev"] = 3
+            original["cover_managed_by"] = "raccoonadult"
+            original["cover_fingerprint"] = ""
+            original.pop("cover_refresh_failed_at", None)
+            original.pop("cover_refresh_error", None)
+            for name in ("SSIS-002", "SSIS-003"):
+                folder = self.root / "library" / name
+                folder.mkdir()
+                row = copy.deepcopy(original)
+                row["meta"]["source"] = "metatube"
+                row["meta"]["cover"] = ""
+                row.update({
+                    "name": name,
+                    "code": name,
+                    "lib_dir": str(folder),
+                    "files": {"movie.mp4": name + ".mp4"},
+                    "poster": "frame",
+                    "cover_fingerprint": "",
+                })
+                state["items"][key + "-" + name] = row
+            # Put the local re-wrap after the MetaTube rows so a quota check
+            # that stops the whole loop would starve it.
+            local = state["items"].pop(key)
+            state["items"][key] = local
+            return True
+
+        self.assertTrue(_engine.store.mutate(add_rows))
+        client = OfficialClient(self.PRIMARY, self.BACKDROP)
+        engine = self.engine(client)
+        with patch.object(artwork, "fetch_cover",
+                          return_value=b"\xff\xd8\xff\xe0raw-cover"), \
+                patch.object(artwork, "place_metatube_cover",
+                             return_value="original") as place:
+            result = engine.refresh_covers(limit=2, _automatic=True)
+        self.assertEqual((result["attempted"], result["processed"],
+                          result["updated"], result["failed"]), (2, 3, 3, 0))
+        self.assertEqual(place.call_count, 3)
+        self.assertEqual([c[0] for c in client.calls].count("primary"), 2)
+        self.assertEqual([c[0] for c in client.calls].count("backdrop"), 2)
 
     def test_legacy_binding_row_is_rebound_and_uses_matching_root_for_cover(self):
         engine, _folder, key, library_dir = self.complete()

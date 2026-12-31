@@ -581,7 +581,8 @@ def place_metatube_cover(requester, lib_dir, stems, root, profile="feiniu",
                          cover_url=None, previews=None, code=None, name=None,
                          *, source_video=None, tool_runner=None,
                          cover_override=None, backdrop_override=None,
-                         refresh_existing=False, alias_out=None):
+                         cover_bytes=None, refresh_existing=False,
+                         alias_out=None):
     """Place artwork for one work using ONLY its MetaTube cover/previews.
 
     Returns the poster provenance string (``prop``, ``face``, ``original``,
@@ -598,6 +599,8 @@ def place_metatube_cover(requester, lib_dir, stems, root, profile="feiniu",
                 if isinstance(cover_override, (bytes, bytearray)) else b"")
     backdrop = (bytes(backdrop_override)
                 if isinstance(backdrop_override, (bytes, bytearray)) else b"")
+    prefetched_cover = (bytes(cover_bytes)
+                        if isinstance(cover_bytes, (bytes, bytearray)) else b"")
 
     if override:
         # MetaTube's processed primary endpoint already returns the final
@@ -645,15 +648,18 @@ def place_metatube_cover(requester, lib_dir, stems, root, profile="feiniu",
         # 普通投递遇到已有海报时一个字节都没写，不能把旧图（可能是抽帧）
         # 重新标记成官方 primary。只有调用方要求刷新或确实写入才报告来源。
         return poster_source if (refresh_existing or wrote_poster) else None
-    if not isinstance(cover_url, str) or not cover_url.strip():
-        return None
-    cover_url = cover_url.strip()
-    try:
-        cover_bytes = fetch_cover(cover_url, requester)
-    except Exception as exc:
-        logger.warning("MetaTube 封面下载失败 (%s): %s",
-                       type(exc).__name__, exc)
-        return None
+    if prefetched_cover:
+        cover_bytes = prefetched_cover
+    else:
+        if not isinstance(cover_url, str) or not cover_url.strip():
+            return None
+        cover_url = cover_url.strip()
+        try:
+            cover_bytes = fetch_cover(cover_url, requester)
+        except Exception as exc:
+            logger.warning("MetaTube 封面下载失败 (%s): %s",
+                           type(exc).__name__, exc)
+            return None
     if not cover_bytes:
         return None
 
