@@ -159,8 +159,10 @@ DEFAULT_RUN_LIMIT = 20
 MAX_RUN_LIMIT = 200
 
 # 封面管线版本：旧版本曾把抽帧误记为 primary，且 raw 失败也会覆盖已有图。
-# 缺少该版本戳的 MetaTube 历史记录由巡检分批换成官方成品图。
-COVER_PIPELINE_REVISION = 3
+# v4 修复重新整理后旧版本戳残留，并允许旧版非 MetaTube 原图自动重裁为竖版。
+# 缺少该版本戳的历史记录由巡检分批换成官方成品图或裁剪后的竖版封面。
+COVER_PIPELINE_REVISION = 4
+COVER_PIPELINE_LEGACY_REVISION = 3
 # 下载清单语义版本。v3 只记录实际交付的内容，不再把插件会维护的封面
 # 和不会交付的源 NFO 算作作品身份；否则刷新封面就会让下一轮扫描误以为
 # 原片变了。旧完成记录在已交付内容仍与媒体库同硬链接时只迁移清单。
@@ -192,6 +194,28 @@ def _poster_digest(stems: Iterable[str]) -> str:
                 continue
             return "sha256:" + digest.hexdigest()
     return ""
+
+
+def _cover_record_fields(poster: Optional[str], lib_dir: str,
+                         stems: Iterable[str]) -> Dict[str, Any]:
+    """返回一次成功交付应写入的封面维护标记。
+
+    抽帧和预览只是兜底：必须显式清掉从旧记录继承的版本戳，否则重新整理
+    降级后会被误判为已修复，后续巡检不再升级成竖版成品图。
+    """
+    if not poster:
+        return {}
+    fields: Dict[str, Any] = {"cover_managed_by": "raccoonadult"}
+    if poster != "frame" and not str(poster).endswith("-preview"):
+        fields["cover_pipeline_rev"] = COVER_PIPELINE_REVISION
+        digest = _poster_digest(os.path.join(lib_dir, name) for name in stems)
+        if digest:
+            fields["cover_fingerprint"] = digest
+    else:
+        fields["cover_pipeline_rev"] = 0
+        fields["cover_fingerprint"] = ""
+        fields["cover_refreshed_at"] = 0
+    return fields
 
 
 class EngineError(Exception):
@@ -2120,7 +2144,9 @@ class ScrapeEngine:
                          poster=poster or "", attempts=0, files=rel_files,
                          summary_cache_error=summary_diagnostics.get(
                              "summary_cache_error", ""),
-                         extra={**self._delivered_stats(plan),
+                         extra={**_cover_record_fields(poster, plan.lib_dir,
+                                                       plan.stems),
+                                **self._delivered_stats(plan),
                                 "refresh_artwork": False})
             self._log(f"{entry.label} → {code}：手动匹配入库，标题《"
                       f"{_one_line(meta.get('title'), 80)}》"
@@ -2992,12 +3018,16 @@ class ScrapeEngine:
                 name = str(row.get("name") or row.get("code") or key)
                 try:
                     meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
-                    if str(meta.get("source") or "").lower() != "metatube":
+                    source = str(meta.get("source") or "").lower()
+                    metatube_source = source == "metatube"
+                    raw_cover = meta.get("cover")
+                    raw_cover = raw_cover.strip() if isinstance(raw_cover, str) else ""
+                    if not metatube_source and not raw_cover:
                         if _automatic:
                             continue
                         skipped += 1
                         results.append({"key": key, "success": False,
-                                        "skipped": True, "message": "非 MetaTube 条目，保持原封面"})
+                                        "skipped": True, "message": "非 MetaTube 且无原始封面，保持原封面"})
                         continue
                     if _automatic and not force:
                         if row.get("cover_managed_by") not in (None, "", "raccoonadult"):
@@ -3007,7 +3037,20 @@ class ScrapeEngine:
                             failed_at = int(row.get("cover_refresh_failed_at") or 0)
                         except (TypeError, ValueError):
                             revision, failed_at = 0, 0
+                        poster = str(row.get("poster") or "")
+                        transient_fallback = (
+                            poster in ("frame", "preview")
+                            or poster.endswith("-preview")
+                        )
+                        legacy_rewrap = (
+                            revision >= COVER_PIPELINE_LEGACY_REVISION
+                            and not metatube_source
+                            and poster == "original"
+                        )
                         if revision >= COVER_PIPELINE_REVISION:
+                            continue
+                        if (revision >= COVER_PIPELINE_LEGACY_REVISION
+                                and not transient_fallback and not legacy_rewrap):
                             continue
                         if failed_at and int(self.clock()) - failed_at < COVER_REPAIR_RETRY_SECONDS:
                             continue
@@ -3022,25 +3065,11 @@ class ScrapeEngine:
                         if row.get("cover_fingerprint") != _poster_digest(stems):
                             # 用户替换过内置海报：不再自动覆盖。
                             continue
-                    provider, movie_id = _metatube_image_identity(meta)
-                    if not provider or not movie_id:
-                        raise EngineError("记录缺少 MetaTube 图像来源标识")
-                    if client is None:
-                        client = self._client_for_config()
-                    if not hasattr(client, "fetch_primary_image"):
-                        raise EngineError("当前 MetaTube 客户端不支持官方封面")
                     files = row.get("files")
                     labels = (list(files.values()) if isinstance(files, dict)
                               else list(files) if isinstance(files, list) else [])
-                    add_badge = bool(features["enable_badges"]
+                    add_badge = bool(metatube_source and features["enable_badges"]
                                      and has_chinese_subtitles(labels))
-                    options: Dict[str, Any] = {
-                        "quality": features["default_image_quality"],
-                    }
-                    if add_badge:
-                        options["badge"] = features["badge_url"]
-                    if features["primary_image_ratio"] != -1.0:
-                        options["ratio"] = features["primary_image_ratio"]
                     # Only an actual provider request consumes the quota.
                     # Non-MetaTube rows and locally rejected rows are skipped
                     # or failed without starving later eligible rows.
@@ -3048,22 +3077,39 @@ class ScrapeEngine:
                         break
                     attempted += 1
                     primary = b""
-                    try:
-                        primary = self._image_payload(
-                            client.fetch_primary_image(provider, movie_id, **options))
-                    except Exception as exc:
-                        self._log(
-                            f"{name}：官方竖版主图获取失败，回退官方原始封面"
-                            f"（{type(exc).__name__}）", "warning")
                     backdrop = b""
-                    if hasattr(client, "fetch_backdrop_image"):
+                    if metatube_source:
+                        provider, movie_id = _metatube_image_identity(meta)
+                        if not provider or not movie_id:
+                            raise EngineError("记录缺少 MetaTube 图像来源标识")
+                        if client is None:
+                            client = self._client_for_config()
+                        if not hasattr(client, "fetch_primary_image"):
+                            raise EngineError("当前 MetaTube 客户端不支持官方封面")
+                        options: Dict[str, Any] = {
+                            "quality": features["default_image_quality"],
+                        }
+                        if add_badge:
+                            options["badge"] = features["badge_url"]
+                        if features["primary_image_ratio"] != -1.0:
+                            options["ratio"] = features["primary_image_ratio"]
                         try:
-                            backdrop = self._image_payload(
-                                client.fetch_backdrop_image(
+                            primary = self._image_payload(
+                                client.fetch_primary_image(
                                     provider, movie_id,
-                                    quality=features["default_image_quality"]))
-                        except Exception:
-                            backdrop = b""
+                                    **options))
+                        except Exception as exc:
+                            self._log(
+                                f"{name}：官方竖版主图获取失败，回退官方原始封面"
+                                f"（{type(exc).__name__}）", "warning")
+                        if hasattr(client, "fetch_backdrop_image"):
+                            try:
+                                backdrop = self._image_payload(
+                                    client.fetch_backdrop_image(
+                                        provider, movie_id,
+                                        quality=features["default_image_quality"]))
+                            except Exception:
+                                backdrop = b""
                     if not backdrop:
                         raw_backdrop = meta.get("metatube_backdrop_url") or meta.get("cover")
                         if isinstance(raw_backdrop, str) and raw_backdrop.strip():
@@ -5789,17 +5835,8 @@ class ScrapeEngine:
                 summary["done"] += 1
                 rel_files = {os.path.relpath(src, entry.path if entry.is_dir else os.path.dirname(entry.path)):
                              rel for src, rel in plan.dest_rels.items()}
-                cover_extra: Dict[str, Any] = {}
-                if poster:
-                    cover_extra["cover_managed_by"] = "raccoonadult"
-                    # 官方成品图/官方原图才视为当前封面管线产物；预览与抽帧
-                    # 只是临时兜底，不盖版本戳，后续巡检会继续换成官方图。
-                    if poster != "frame" and not str(poster).endswith("-preview"):
-                        cover_extra["cover_pipeline_rev"] = COVER_PIPELINE_REVISION
-                        digest = _poster_digest(
-                            os.path.join(plan.lib_dir, name) for name in plan.stems)
-                        if digest:
-                            cover_extra["cover_fingerprint"] = digest
+                cover_extra: Dict[str, Any] = _cover_record_fields(
+                    poster, plan.lib_dir, plan.stems)
                 cover_extra.update(self._delivered_stats(plan))
                 cover_extra["refresh_artwork"] = False
                 if entry.binding.media_profile == "emby":

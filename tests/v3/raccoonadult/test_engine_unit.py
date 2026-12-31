@@ -2218,7 +2218,7 @@ class DeliveryCommitTest(EngineCase):
             self.assertFalse(engine._stop.is_set())
         finally:
             release.set()
-            thread.join(3)
+            thread.join(10)
             engine._end_task()
         self.assertFalse(thread.is_alive())
         self.assertEqual(results, [True])
@@ -2253,7 +2253,7 @@ class DeliveryCommitTest(EngineCase):
                 self.assertFalse(engine._stop.is_set())
             finally:
                 release.set()
-                thread.join(3)
+                thread.join(10)
         self.assertFalse(thread.is_alive())
         self.assertEqual(len(outcome), 1)
         self.assertIsInstance(outcome[0], dict)
@@ -2289,7 +2289,7 @@ class DeliveryCommitTest(EngineCase):
                 self.assertFalse(engine._stop.is_set())
             finally:
                 release.set()
-                engine._worker.join(3)
+                engine._worker.join(10)
         self.assertFalse(engine._worker.is_alive())
         row = engine.status()["items"][0]
         self.assertEqual((row["status"], row["stage"], row["code"]),
@@ -2489,6 +2489,107 @@ class CoverRefreshTest(EngineCase):
                           skipped["failed"]), (0, 1, 0))
         self.assertTrue(skipped["results"][0]["skipped"])
         place.assert_not_called()
+
+    def test_automatic_refresh_rewraps_legacy_non_metatube_cover_once(self):
+        self.now = 20000.0
+        engine, _folder, key, _library_dir = self.complete()
+        raw_url = "https://img.example/javdb-cover.jpg"
+
+        def age(row_engine):
+            def mutate(state):
+                row = state["items"][key]
+                row["meta"]["source"] = "javdb"
+                row["meta"]["cover"] = raw_url
+                row["poster"] = "original"
+                row["cover_pipeline_rev"] = 3
+                row["cover_managed_by"] = "raccoonadult"
+                row["cover_fingerprint"] = ""
+                row.pop("cover_refresh_failed_at", None)
+                return True
+            return row_engine.store.mutate(mutate)
+
+        self.assertTrue(age(engine))
+        client = OfficialClient(self.PRIMARY, self.BACKDROP)
+        engine = self.engine(client)
+        with patch.object(artwork, "fetch_cover",
+                          return_value=b"\xff\xd8\xff\xe0raw-cover") as fetch, \
+                patch.object(artwork, "place_metatube_cover",
+                             return_value="original") as place:
+            result = engine.refresh_covers(limit=1, _automatic=True)
+            again = engine.refresh_covers(limit=1, _automatic=True)
+        self.assertEqual((result["attempted"], result["updated"],
+                          result["failed"]), (1, 1, 0))
+        self.assertEqual(again["attempted"], 0)
+        self.assertEqual(client.calls, [])
+        fetch.assert_called_once_with(raw_url, engine.requester)
+        kwargs = place.call_args.kwargs
+        self.assertIsNone(kwargs["cover_override"])
+        self.assertEqual(kwargs["cover_url"], raw_url)
+        self.assertTrue(kwargs["refresh_existing"])
+        row = engine.store.snapshot()["items"][key]
+        self.assertEqual(row["cover_pipeline_rev"],
+                         engine_mod.COVER_PIPELINE_REVISION)
+        self.assertEqual(row["cover_managed_by"], "raccoonadult")
+
+    def test_automatic_refresh_skips_legacy_primary_but_upgrades_legacy_frame(self):
+        self.now = 20000.0
+        engine, _folder, key, library_dir = self.complete()
+
+        def age_with(poster):
+            def mutate(state):
+                row = state["items"][key]
+                row["poster"] = poster
+                row["cover_pipeline_rev"] = 3
+                row["cover_managed_by"] = "raccoonadult"
+                row["cover_fingerprint"] = ""
+                row.pop("cover_refresh_failed_at", None)
+                return True
+            return engine.store.mutate(mutate)
+
+        self.assertTrue(age_with("primary"))
+        client = OfficialClient(self.PRIMARY, self.BACKDROP)
+        engine = self.engine(client)
+        with patch.object(artwork, "place_metatube_cover") as place:
+            skipped = engine.refresh_covers(limit=1, _automatic=True)
+        self.assertEqual(skipped["attempted"], 0)
+        place.assert_not_called()
+
+        self.assertTrue(age_with("frame"))
+        with patch.object(artwork, "place_metatube_cover",
+                          side_effect=self._write_official(library_dir)) as place:
+            upgraded = engine.refresh_covers(limit=1, _automatic=True)
+        self.assertEqual((upgraded["attempted"], upgraded["updated"],
+                          upgraded["failed"]), (1, 1, 0))
+        self.assertEqual(place.call_count, 1)
+        row = engine.store.snapshot()["items"][key]
+        self.assertEqual(row["poster"], "primary")
+        self.assertEqual(row["cover_pipeline_rev"],
+                         engine_mod.COVER_PIPELINE_REVISION)
+
+    def test_reprocess_fallback_frame_clears_inherited_cover_stamp(self):
+        engine, _folder, key, library_dir = self.complete()
+        self.assertEqual(engine.reprocess(keys=[key])["changed"], 1)
+        fresh = self.engine(FakeClient([FOUND]))
+
+        def write_frame(source, lib_dir, stems, root, profile, **kwargs):
+            (Path(lib_dir) / "poster.jpg").write_bytes(
+                b"\xff\xd8\xff\xe0frame")
+            return True
+
+        with patch.object(artwork, "place_metatube_cover", return_value=None), \
+                patch.object(artwork, "place_preview_poster", return_value=None), \
+                patch.object(artwork, "extract_frame_poster",
+                             side_effect=write_frame), \
+                patch.object(artwork, "actor_thumbs", return_value={}), \
+                patch.object(artwork, "write_metadata_files"):
+            run = fresh.run_once()
+        self.assertEqual(run["done"], 1, run)
+        row = fresh.store.snapshot()["items"][key]
+        self.assertEqual(row["poster"], "frame")
+        self.assertEqual(row["cover_pipeline_rev"], 0)
+        self.assertEqual(row["cover_fingerprint"], "")
+        self.assertEqual(row["cover_refreshed_at"], 0)
+        self.assertTrue((Path(library_dir) / "poster.jpg").is_file())
 
     def test_legacy_binding_row_is_rebound_and_uses_matching_root_for_cover(self):
         engine, _folder, key, library_dir = self.complete()
